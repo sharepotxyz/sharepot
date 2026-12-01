@@ -7,9 +7,11 @@ skip-lint = false
 
 [programs.localnet]
 sharepot = "8TzdVXpqa52o3fBvYynSxHTWP4zuWfZmTvSkpdLT9rWW"
+sharepot_perp = "HyjRRsY22B6WBYqUH44ztH2J77E7kMNQ4A24rYcVzQ7X"
 
 [programs.devnet]
 sharepot = "8TzdVXpqa52o3fBvYynSxHTWP4zuWfZmTvSkpdLT9rWW"
+sharepot_perp = "HyjRRsY22B6WBYqUH44ztH2J77E7kMNQ4A24rYcVzQ7X"
 
 [registry]
 url = "https://api.apr.dev"
@@ -19,4 +21,4 @@ cluster = "localnet"
 wallet = "/root/stocklana/secrets/localnet-admin.json"
 
 [scripts]
-test = "npx ts-mocha -p ./tsconfig.json -t 120000 tests/**/*.ts"
+test = "npx ts-mocha -p ./tsconfig.json -t 300000 tests/**/*.ts"

@@ -22,4 +22,5 @@ for _ in $(seq 1 60); do
   sleep 1
 done
 
-ANCHOR_PROVIDER_URL="$RPC" ANCHOR_WALLET="$WALLET" npx ts-mocha -p ./tsconfig.json -t 180000 "tests/**/*.ts"
+# only the daily pools: this validator has only sharepot.so loaded (the perp program has scripts/test-perp-local.sh)
+ANCHOR_PROVIDER_URL="$RPC" ANCHOR_WALLET="$WALLET" npx ts-mocha -p ./tsconfig.json -t 180000 tests/sharepot.ts
