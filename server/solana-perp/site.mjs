@@ -21,6 +21,7 @@ import { Connection, Keypair, LAMPORTS_PER_SOL, PublicKey, SystemProgram, Transa
 import { getAssociatedTokenAddressSync, createAssociatedTokenAccountIdempotentInstruction, createTransferCheckedInstruction } from "@solana/spl-token";
 import { CHAIN_KEY, NET, POOLS, RPC, cfg, conn, dataDir, eventsOfLogs, programId, readDays, readPool, tokenProgramOf } from "./chain.mjs";
 import { sourcesFor } from "./sources.mjs";
+import { clientNet } from "./client-net.mjs";
 import { sendSigned } from "../tx.mjs";
 import { notify } from "../notify.mjs";
 
@@ -191,7 +192,7 @@ async function faucetClaim(req, res) {
   const day = new Date().toISOString().slice(0, 10); if (day !== fDay) { fDay = day; fToday = 0; fAddr.clear(); fIp.clear(); }
   let address; try { address = String(JSON.parse(await readBody(req)).address); } catch { return json(res, 400, { error: "body must be {\"address\": \"<base58>\"}" }); }
   let to; try { if (!isB58(address)) throw 0; to = new PublicKey(address); } catch { return json(res, 400, { error: "address must be a Solana address (base58)" }); }
-  const ip = clientIp(req);
+  const ip = clientNet(clientIp(req));   // an IPv6 client counts as its /64
   if (fAddr.has(address)) return json(res, 429, { error: "this address already received test tokens today" });
   if ((fIp.get(ip) ?? 0) >= 5) return json(res, 429, { error: "too many faucet requests from this network today" });
   if (fToday >= FAUCET_DAILY) return json(res, 429, { error: "the faucet is empty for today, try tomorrow" });
@@ -226,7 +227,7 @@ const FEEDBACK = path.join(DATA, "perp", CHAIN_KEY, "feedback.jsonl");
 let fbDay = "", fbToday = 0; const fbIp = new Map();
 async function feedback(req, res) {
   const day = new Date().toISOString().slice(0, 10); if (day !== fbDay) { fbDay = day; fbToday = 0; fbIp.clear(); }
-  const ip = clientIp(req); fbIp.set(ip, (fbIp.get(ip) ?? 0) + 1);
+  const ip = clientNet(clientIp(req)); fbIp.set(ip, (fbIp.get(ip) ?? 0) + 1);   // an IPv6 client counts as its /64
   if (fbIp.get(ip) > 5 || fbToday >= 200) return json(res, 429, { error: "too much feedback from this network today; email hello@sharepot.xyz instead" });
   let b; try { b = JSON.parse(await readBody(req, 16 * 1024)); } catch { return json(res, 400, { error: "bad body" }); }
   const clean = (v, n) => String(v ?? "").replace(/[\u0000-\u0008\u000b-\u001f]/g, "").trim().slice(0, n);

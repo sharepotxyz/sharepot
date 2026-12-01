@@ -49,7 +49,8 @@ export const realSources = {
   upcoming: async (now, aheadDays) => (await sessions(nyDate(now), addDays(nyDate(now), aheadDays))).map((s) => ({ date: s.date, close: s.close })),
   /** The session on `date`, or null when the NYSE does not trade that day. */
   sessionOn: async (date) => { const [s] = await sessions(date, date); return s ? { date: s.date, close: s.close } : null; },
-  closeOf: (symbol, date, now) => closeMove(symbol, date, now),
+  /** `opts.closedSessions`: sessions skipped on-chain since the last settled day (see closeMove: an unscheduled closure). */
+  closeOf: (symbol, date, now, opts = {}) => closeMove(symbol, date, now, null, opts),
   multiplierAt: (pool, ts) => mainnetMultiplierAt(pool.mainnetMint, ts),
 };
 

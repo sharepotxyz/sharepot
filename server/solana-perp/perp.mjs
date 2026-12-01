@@ -16,12 +16,16 @@
 // from the last one is beyond the operator key: the job holds the day and sends a Telegram, and
 // `PERP_SYMBOL=SPY PERP_ADMIN_KEY_FILE=<admin key> perp.mjs admin-propose <day>` (by hand) proposes it.
 // `perp.mjs status` prints each pool's state.
+// Both the job and `verify` also check the whole on-chain schedule ahead (every unsettled day's cutoff must be its
+// date's NYSE closing bell, and no upcoming session may be blocked by a later cutoff) and send a Telegram if not.
+// A `run` or `verify` still going after PERP_RUN_DEADLINE_SECS stops itself (log, Telegram, exit 3).
 //   env: SOLANA_PERP_NET (devnet), CLUSTER_RPC, SOLANA_PERP_OPERATOR_KEY_FILE (the operator key), DATA_DIR,
 //        PERP_SYMBOL, PERP_AHEAD_DAYS (14), PERP_PROPOSE_DELAY_SECS (1800), PERP_HOLD_ALERT_SECS (8 h), MAINNET_RPC,
+//        PERP_RUN_DEADLINE_SECS (480; the crontab's `timeout` is a minute longer),
 //        SECOND_SOURCE_GRACE_SECS (prices.mjs; the crontab sets 6 h), SOLANA_PERP_FAKE_FILE (localnet only: fake sessions and closes, see sources.mjs)
 import fs from "node:fs";
 import path from "node:path";
-import { CHAIN_KEY, POOLS, State, chainNow, dataDir, ix, keypairFrom, readDay, readPool, selectedPools, send } from "./chain.mjs";
+import { CHAIN_KEY, POOLS, State, chainNow, dataDir, ix, keypairFrom, readDay, readDays, readPool, selectedPools, send } from "./chain.mjs";
 import { sourcesFor } from "./sources.mjs";
 import { evidenceBytes, overCap, valueFor } from "./value.mjs";
 import { guardProcess, firstLine } from "../retry.mjs";
@@ -33,7 +37,11 @@ const REJECT_UNVERIFIED_SECS = Number(process.env.PERP_REJECT_UNVERIFIED_SECS ??
 const FAIL_ALERT_SECS = Number(process.env.PERP_FAIL_ALERT_SECS ?? 3600);
 // a day still unproposed this long after its bell is worth a human look; Solana waits for Nasdaq (hours after the bell)
 const HOLD_ALERT_SECS = Number(process.env.PERP_HOLD_ALERT_SECS ?? 8 * 3600);
+// a cron run (job or verify) that is still going after this stops itself; cron starts the next one every 10 min
+const RUN_DEADLINE_SECS = Number(process.env.PERP_RUN_DEADLINE_SECS ?? 480);
 const SCHEDULE_PER_TX = 4;
+// unsettled days whose cutoffs are checked each run (the job keeps ~10 ahead; more than this is itself reported)
+const SCAN_MAX = 200;
 const log = (pool, ...a) => console.log(new Date().toISOString(), `[perp ${CHAIN_KEY}${pool ? " " + pool.symbol : ""}]`, ...a);
 const pct = (bps) => `${bps > 0 ? "+" : ""}${(bps / 100).toFixed(2)} %`;
 const noUrl = (e) => firstLine(e).replace(/https?:\/\/\S+/g, "<url>");
@@ -41,13 +49,17 @@ const title = (pool) => `Perp ${CHAIN_KEY} ${pool.symbol}`;
 const writeAtomic = (file, text) => { const tmp = `${file}.tmp${process.pid}`; fs.writeFileSync(tmp, text); fs.renameSync(tmp, file); };
 const iso = (ts) => new Date(ts * 1000).toISOString();
 
-/** The NY date of the last day that settled with a value (skipped days carry none), or null before the first. */
-async function lastSettledDate(pool, st, src) {
+/** The NY date of the last day that settled with a value (skipped days carry none), or null before the first, and the
+ *  dates of the days skipped since (newest first). Those are the only sessions whose missing bars the price check may
+ *  accept as an unscheduled closure (value.mjs, closeMove). `read` is readDay (tests pass their own). */
+export async function settledContext(pool, st, src, read = readDay) {
+  const skipped = [];
   for (let d = st.lastSettled; d >= 1; d--) {
-    const e = await readDay(pool, d);
-    if (e?.state === State.Settled) return src.dateOf(e.cutoff);
+    const e = await read(pool, d);
+    if (e?.state === State.Settled) return { lastDate: src.dateOf(e.cutoff), skipped };
+    if (e?.state === State.Skipped) skipped.push(src.dateOf(e.cutoff));
   }
-  return null;
+  return { lastDate: null, skipped };
 }
 /** A day the operator could legitimately have scheduled: a session after the last settled one, its cutoff that
  *  session's closing bell. Anything else can never be right, whatever the sources say. */
@@ -71,10 +83,72 @@ function failStreak(pool, dataRoot, mode, err) {
   if (now - st.since >= FAIL_ALERT_SECS) notify(`${title(pool)}: ${mode} failing for ${Math.round((now - st.since) / 60)} min`, `${st.last}\n(看 log:VPS ~/logs/perp-${CHAIN_KEY}.log 或東京 /root/stocklana/logs/verify-cron-solana-perp.log)`, `perp-failing-${mode}-${pool.label}`, 360);
 }
 
+// ---------------------------------------------------------------- the schedule
+/** The Day accounts after the last settled one (at most SCAN_MAX), oldest first. */
+export async function unsettledDays(pool, st) {
+  const ds = [];
+  for (let d = st.lastSettled + 1; d <= Math.min(st.lastScheduled, st.lastSettled + SCAN_MAX); d++) ds.push(d);
+  return ds.length ? readDays(pool, ds) : [];
+}
+
+/**
+ * What is wrong with the on-chain schedule: a cutoff that is not its date's NYSE closing bell (no source can price
+ * that day: it is held when it comes up and has to be skipped), and an upcoming session that can no longer be
+ * scheduled because a later cutoff is already on-chain (the program only takes increasing cutoffs, up to 30 days
+ * ahead: one far-future day stops the job from scheduling any real session before it). Only the operator key
+ * schedules, and nothing can unschedule a day, so this is reported, never acted on.
+ * `days`: the Day accounts after the last settled one (unsettledDays), or null when not read: then only the last
+ * cutoff is checked. `cal`: the upcoming sessions (src.upcoming). Returns [{ day, text }], lowest day first.
+ */
+export async function scheduleProblems(st, days, cal, now, src) {
+  const out = [];
+  const notClose = async (cutoff) => {
+    const date = src.dateOf(cutoff), s = await src.sessionOn(date);
+    return !s ? `${iso(cutoff)} is on ${date}, not an NYSE session` : s.close !== cutoff ? `${iso(cutoff)} is not the ${date} close (${iso(s.close)})` : null;
+  };
+  const seen = new Set();
+  for (const e of days ?? []) {
+    if (!e) continue;
+    seen.add(e.day);
+    if (e.state !== State.Scheduled && e.state !== State.Proposed) continue;
+    const why = await notClose(e.cutoff);
+    if (why) out.push({ day: e.day, text: `day ${e.day}: cutoff ${why}` });
+  }
+  if (st.lastCutoff > now && !seen.has(st.lastScheduled)) {
+    const why = await notClose(st.lastCutoff);
+    if (why) out.push({ day: st.lastScheduled, text: `day ${st.lastScheduled} (the last scheduled): cutoff ${why}; no session closing before it can be scheduled any more` });
+  }
+  if (days) {
+    const onChain = days.filter(Boolean), cutoffs = new Set(onChain.map((e) => e.cutoff));
+    const top = onChain.length ? Math.max(...onChain.map((e) => e.cutoff)) : 0;
+    const blocked = cal.filter((s) => s.close > now + 60 && s.close < top && !cutoffs.has(s.close));
+    if (blocked.length) {
+      const by = onChain.find((e) => e.cutoff > blocked[0].close);
+      out.push({ day: by.day, text: `${blocked.length} upcoming session(s) can no longer be scheduled (${blocked.map((s) => s.date).join(", ")}): day ${by.day}'s cutoff ${iso(by.cutoff)} comes after them` });
+    }
+    if (st.lastScheduled - st.lastSettled > SCAN_MAX) out.push({ day: st.lastSettled + SCAN_MAX + 1, text: `${st.lastScheduled - st.lastSettled} days are scheduled after the last settled one (the job keeps about ${AHEAD_DAYS} days ahead); only the first ${SCAN_MAX} were checked` });
+  }
+  return out.sort((a, b) => a.day - b.day);
+}
+
+/** Logs every schedule problem and sends one Telegram per pool for them (keyed by the first day, every 6 h at most). */
+function reportSchedule(pool, mode, problems) {
+  if (!problems.length) return;
+  for (const p of problems) log(pool, `SCHEDULE: ${p.text}`);
+  const first = problems[0].day, shown = problems.slice(0, 6).map((p) => p.text).join("\n");
+  notify(`${title(pool)}: the on-chain schedule is wrong from day ${first}${mode === "verify" ? " (seen by verify)" : ""}`,
+    `${shown}${problems.length > 6 ? `\n… and ${problems.length - 6} more (see the log)` : ""}\n` +
+    `Only the operator key schedules days and nothing can unschedule one. If our job did not do this, treat the operator key as leaked. ` +
+    `A day that is not a session is held when it comes up (skip it then); the admin can move a future day's cutoff (reschedule). Until then entries and exits wait for it.`,
+    `perp-${mode === "verify" ? "verify-" : ""}schedule-${pool.label}-${first}`, 360);
+}
+
 // ---------------------------------------------------------------- steps
-/** Keeps the next AHEAD_DAYS of sessions scheduled (several Day accounts per transaction). */
-export async function scheduleAhead(pool, operator, st, now, src) {
+/** Keeps the next AHEAD_DAYS of sessions scheduled (several Day accounts per transaction), after checking (and
+ *  reporting) the schedule already on-chain. `days`: unsettledDays(pool, st), or null to check the last cutoff only. */
+export async function scheduleAhead(pool, operator, st, now, src, days = null) {
   const cal = await src.upcoming(now, AHEAD_DAYS);
+  reportSchedule(pool, "run", await scheduleProblems(st, days, cal, now, src));
   const todo = cal.map((s) => s.close).filter((c) => c > st.lastCutoff && c > now + 60).sort((a, b) => a - b);
   let d = st.lastScheduled, n = 0;
   for (let i = 0; i < todo.length; i += SCHEDULE_PER_TX) {
@@ -96,13 +170,13 @@ export async function advance(pool, operator, st, now, dataRoot, src) {
   const date = src.dateOf(e.cutoff);
   if (e.state === State.Scheduled) {
     if (now < e.cutoff + PROPOSE_DELAY) return `day ${day} (${date}) closes at ${iso(e.cutoff)}`;
-    const lastDate = await lastSettledDate(pool, st, src), fake = await realSession(src, date, e.cutoff, lastDate);
+    const { lastDate, skipped } = await settledContext(pool, st, src), fake = await realSession(src, date, e.cutoff, lastDate);
     if (fake) {
       notify(`${title(pool)}: day ${day} (${date}) is not a real session`, `${fake}. Nothing is proposed for it; skip it: PERP_SYMBOL=${pool.symbol} node server/solana-perp/perp.mjs skip ${day}`, `perp-fake-${pool.label}-${day}`, 360);
       return `day ${day} (${date}) held: not a real session (${fake})`;
     }
     let r;
-    try { r = await valueFor(pool, date, e.cutoff, now, src); }
+    try { r = await valueFor(pool, date, e.cutoff, now, src, { closedSessions: skipped }); }
     catch (err) { r = { ok: false, reason: `the price sources failed: ${noUrl(err)}` }; }
     if (!r.ok) {
       if (r.alert || now - e.cutoff > HOLD_ALERT_SECS) notify(`${title(pool)}: day ${day} (${date}) held`, r.reason, `perp-hold-${pool.label}-${day}`, 360);
@@ -134,14 +208,22 @@ const verifiedFile = (pool, dataRoot) => path.join(dataDir(pool, dataRoot), "ver
 const sameProposal = (m, e) => !!m && m.day === e.day && m.proposedAt === e.proposedAt && m.value === e.value.toString();
 const readVerified = (pool, dataRoot) => { try { return JSON.parse(fs.readFileSync(verifiedFile(pool, dataRoot), "utf8")); } catch { return null; } };
 
-/** Independent check: recompute the proposed value; reject (with the guardian key) or alert on any difference. */
+/** Independent check: recompute the proposed value; reject (with the guardian key) or alert on any difference. Then
+ *  the schedule ahead: every day not yet due must close at a real session's bell (alert only: nothing can unschedule). */
 export async function verify(pool, dataRoot, src) {
   const st = await readPool(pool), now = await chainNow();
+  const res = await verifyProposal(pool, dataRoot, src, st, now);
+  try { reportSchedule(pool, "verify", await scheduleProblems(st, await unsettledDays(pool, st), await src.upcoming(now, AHEAD_DAYS), now, src)); }
+  catch (e) { log(pool, res); throw new Error(`schedule check failed: ${noUrl(e)}`); }
+  return res;
+}
+
+async function verifyProposal(pool, dataRoot, src, st, now) {
   const day = st.lastSettled + 1;
   if (day > st.lastScheduled) return "nothing scheduled";
   const e = await readDay(pool, day);
   if (!e || e.state !== State.Proposed) return `day ${day} not proposed (state ${e?.state})`;
-  const date = src.dateOf(e.cutoff), lastDate = await lastSettledDate(pool, st, src);
+  const date = src.dateOf(e.cutoff), { lastDate, skipped } = await settledContext(pool, st, src);
   const deadline = iso(e.proposedAt + st.disputeWindowSecs);
   const key = `perp-verify-${pool.label}-${day}`, keyFile = process.env.PERP_GUARDIAN_KEY_FILE;
   const reject = async (why) => {
@@ -161,7 +243,7 @@ export async function verify(pool, dataRoot, src) {
     return `day ${day} NOT A SESSION: ${fake}`;
   }
   let r;
-  try { r = await valueFor(pool, date, e.cutoff, now, src); }
+  try { r = await valueFor(pool, date, e.cutoff, now, src, { closedSessions: skipped }); }
   catch (err) { r = { ok: false, reason: `the price sources failed: ${noUrl(err)}` }; }
   if (!r.ok) {
     const seen = readVerified(pool, dataRoot);
@@ -191,7 +273,7 @@ async function adminPropose(pool, day, dataRoot, src) {
   if (e?.state !== State.Scheduled) throw new Error(`day ${day} is not waiting for a proposal (state ${e?.state})`);
   const date = src.dateOf(e.cutoff);
   if (now < e.cutoff + PROPOSE_DELAY) throw new Error(`day ${day} (${date}): too soon after the bell`);
-  const r = await valueFor(pool, date, e.cutoff, now, src);
+  const r = await valueFor(pool, date, e.cutoff, now, src, { closedSessions: (await settledContext(pool, st, src)).skipped });
   if (!r.ok) throw new Error(`day ${day} (${date}) has no value on this host: ${r.reason}`);
   const mv = overCap(st.lastValue, r.value, st.maxMoveBps);
   if (mv === null) throw new Error(`day ${day} (${date}) moved within the operator's ${st.maxMoveBps / 100} % cap: the VPS job proposes it, not the admin`);
@@ -205,7 +287,7 @@ async function runPool(pool, operator, dataRoot, src) {
   const now = await chainNow();
   let st = await readPool(pool);
   if (st.operator !== operator.publicKey.toBase58() && st.admin !== operator.publicKey.toBase58()) throw new Error(`the operator key ${operator.publicKey.toBase58()} is neither the pool's operator ${st.operator} nor its admin`);
-  await scheduleAhead(pool, operator, st, now, src);
+  await scheduleAhead(pool, operator, st, now, src, await unsettledDays(pool, st));
   for (let i = 0; i < 4; i++) {
     st = await readPool(pool);
     const r = await advance(pool, operator, st, await chainNow(), dataRoot, src);
@@ -220,9 +302,27 @@ async function status(pool) {
   return `last settled ${st.lastSettled} at ${Number(st.lastValue) / 1e8}, scheduled through ${st.lastScheduled} (last cutoff ${iso(st.lastCutoff)}), next ${next ? `day ${next.day} state ${next.state} cutoff ${iso(next.cutoff)}` : "none"}; tiers ${st.tiers.map((t) => `${t.isLong ? "L" : "S"}${t.c}:${Number(t.held) / 1e8}`).join(" ")}; chain now ${iso(now)}`;
 }
 
+/** A cron run still going after `secs` (an RPC that stops answering keeps a send polling for its confirmation, with
+ *  no end of its own) logs, sends a Telegram (one per 6 h) and exits 3, instead of holding the lock — and with it every
+ *  later tick — silently. Nothing is lost by stopping: every run starts over from the chain's state. The crontab wraps
+ *  the run in `timeout` a minute longer, for a process too stuck to run this timer. */
+export function armDeadline(mode, secs = RUN_DEADLINE_SECS) {
+  if (!(secs > 0)) return null;
+  return setTimeout(async () => {
+    log(null, `FAILED: ${mode} still running after its ${secs} s deadline (PERP_RUN_DEADLINE_SECS) — stopping; the next tick starts over from the chain`);
+    try {
+      notify(`Perp ${CHAIN_KEY}: ${mode} stopped at its ${secs >= 120 ? `${Math.round(secs / 60)} min` : `${secs} s`} deadline`,
+        `A ${mode} run was still going after ${secs} s and stopped itself (exit 3); cron starts the next one. Usually the RPC is not answering (a send waits for its confirmation). Each run that hits the deadline logs it; this alert repeats every 6 h at most.\n(看 log:VPS ~/logs/perp-${CHAIN_KEY}.log 或東京 /root/stocklana/logs/verify-cron-solana-perp.log)`,
+        `perp-deadline-${CHAIN_KEY}-${mode}`, 360);
+      await notifyFlush();
+    } finally { process.exit(3); }
+  }, secs * 1000);
+}
+
 async function main() {
   guardProcess((...a) => log(null, ...a));
   const mode = process.argv[2] ?? "run";
+  if (mode === "run" || mode === "verify") armDeadline(mode);
   const dataRoot = process.env.DATA_DIR ?? path.join(process.cwd(), "data");
   const src = sourcesFor();
   const pools = selectedPools();

@@ -85,3 +85,46 @@ test("realSession: only the session's own closing bell, after the last settled o
   assert.match(await realSession(s, "2026-11-30", 1796072400 + 60, null), /is not the 2026-11-30 close/);
   assert.match(await realSession(s, "2026-11-30", 1796072400, "2026-11-30"), /not after the last settled/);
 });
+
+// ---------------------------------------------------------------- an unscheduled closure (audit 2026-12-01, R6)
+// D is in the NYSE table but the market never opened (a national day of mourning). Yahoo and Nasdaq both go straight
+// from D−1 to D+1. Once D is skipped on-chain, D+1 must be priceable; until then, or if either source has D, it holds.
+const { realSources } = await import("./sources.mjs");
+const { nyToUnix } = await import("../prices.mjs");
+const D0 = "2026-12-08", D = "2026-12-09", D1 = "2026-12-10";
+const cD1 = nyToUnix(D1, "16:00"), later = cD1 + 7 * 3600;
+const closeOn = (d) => 700 + Number(d.slice(8, 10)) / 100;   // a distinct close per date
+const sourcesWith = ({ yahoo = ["2026-12-01", "2026-12-02", "2026-12-03", "2026-12-04", "2026-12-07", D0, D1], nasdaq = yahoo, nasdaqClose = {}, nasdaqStatus = 200 } = {}) => async (url, opt) => {
+  const u = String(url);
+  if (u.includes("finance.yahoo.com")) {
+    return new Response(JSON.stringify({ chart: { result: [{ meta: { regularMarketTime: cD1 + 60 }, timestamp: yahoo.map((d) => nyToUnix(d, "09:30")), indicators: { quote: [{ close: yahoo.map(closeOn) }] }, events: {} }] } }), { status: 200 });
+  }
+  if (u.includes("api.nasdaq.com")) {
+    if (nasdaqStatus !== 200) return new Response("blocked", { status: nasdaqStatus });
+    const rows = [...nasdaq].reverse().map((d) => ({ date: `${d.slice(5, 7)}/${d.slice(8, 10)}/${d.slice(0, 4)}`, close: `$${(nasdaqClose[d] ?? closeOn(d)).toFixed(2)}` }));
+    return new Response(JSON.stringify({ data: { tradesTable: { rows } } }), { status: 200 });
+  }
+  if (opt?.method === "POST") return new Response(JSON.stringify({ result: { value: { data: { parsed: { info: { extensions: [{ extension: "scaledUiAmountConfig", state: { multiplier: "1", newMultiplier: "1", newMultiplierEffectiveTimestamp: 0 } }] } } } } } }), { status: 200 });
+  throw new Error("unexpected fetch " + u);
+};
+const priceD1 = async (stub, opts) => { const keep = globalThis.fetch; globalThis.fetch = stub; try { return await valueFor(pool, D1, cD1, later, realSources, opts); } finally { globalThis.fetch = keep; } };
+
+test("closure: with the closed day skipped on-chain and absent from both sources, the next session is priced", async () => {
+  const r = await priceD1(sourcesWith(), { closedSessions: [D] });
+  assert.equal(r.ok, true, r.reason);
+  assert.equal(r.value, valueOf(closeOn(D1), "1"));
+  assert.deepEqual(r.doc.sessions[0].closedSessions, [D]);
+  assert.equal(r.doc.sessions[0].prevDate, D0);
+  assert.equal(r.doc.sessions[0].crossCheck.agreed, true);
+});
+
+test("closure: holds unless the day is skipped on-chain AND both sources lack it; two-source agreement still applies", async () => {
+  const held = (r, re, alert) => { assert.equal(r.ok, false); assert.match(r.reason, re); if (alert !== undefined) assert.equal(!!r.alert, alert); };
+  held(await priceD1(sourcesWith()), /a session is missing/, true);                                       // not skipped
+  held(await priceD1(sourcesWith(), { closedSessions: ["2026-12-07"] }), /a session is missing/, true);   // another day skipped
+  held(await priceD1(sourcesWith({ nasdaq: ["2026-12-03", "2026-12-04", "2026-12-07", D0, D, D1] }), { closedSessions: [D] }), /Nasdaq has a close for it/, true);
+  held(await priceD1(sourcesWith({ nasdaq: ["2026-12-03", "2026-12-04", "2026-12-07", D0] }), { closedSessions: [D] }), /waiting for Nasdaq/);
+  held(await priceD1(sourcesWith({ nasdaq: [D1] }), { closedSessions: [D] }), /does not reach back/, true);
+  held(await priceD1(sourcesWith({ nasdaqStatus: 403 }), { closedSessions: [D] }), /unreachable/);
+  held(await priceD1(sourcesWith({ nasdaqClose: { [D1]: closeOn(D1) + 0.5 } }), { closedSessions: [D] }), /different ranges|only one source/, true);
+});

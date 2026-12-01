@@ -34,9 +34,11 @@ export function overCap(last, value, capBps) {
  * close and Nasdaq's official close to the cent; with Nasdaq silent past the grace period the day is held for a human
  * (Base has Chainlink as a second second source; Pyth's historical prices need an API key since 2026-12, so Solana has
  * none). `doc` is the evidence: the close, the multiplier and the raw responses; its sha256 goes on-chain.
+ * `closedSessions`: the sessions skipped on-chain since the last settled day. The primary's bars may lack them (an
+ * unscheduled closure the NYSE table cannot know) only if Nasdaq lacks them too (closeMove); anything else holds.
  */
-export async function valueFor(pool, date, cutoff, now, sources) {
-  const m = await sources.closeOf(pool.symbol, date, now);
+export async function valueFor(pool, date, cutoff, now, sources, { closedSessions = [] } = {}) {
+  const m = await sources.closeOf(pool.symbol, date, now, { closedSessions });
   if (!m.ok) return { ok: false, reason: m.reason, alert: !!m.alert };
   if (m.detail?.crossCheck?.agreed !== true) {
     return { ok: false, alert: true, reason: `only one source for ${date}: Nasdaq ${m.detail?.crossCheck?.note ?? "has not confirmed the close"} — holding until a second source agrees` };

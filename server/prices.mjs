@@ -156,7 +156,8 @@ export async function nasdaqClose(symbol, date) {
   }
   if (hist === null) throw new Error(`nasdaq: ${symbol} unknown under stocks and etf`);
   const row = hist.find((r) => usDate(r.date) === date);
-  if (row && px(row.close)) return { close: px(row.close), via: "historical" };
+  // `dates`: every session the table carries (the week up to `date`), so a caller can tell which days Nasdaq has no bar for
+  if (row && px(row.close)) return { close: px(row.close), via: "historical", dates: hist.map((r) => usDate(r.date)).filter(Boolean) };
   return null;
 }
 /** How long after the bell the resolver keeps waiting for the second source before it settles on the primary alone. */
@@ -167,8 +168,12 @@ export const SECOND_SOURCE_GRACE_SECS = Number(process.env.SECOND_SOURCE_GRACE_S
  * (close + dividend going ex that day) / previous close − 1, closes on today's share basis.
  * Integer math on 1/10,000-dollar prices, floored: a fall of any size stays negative and never rounds up onto a
  * threshold. Returns the raw API response so the caller can publish and hash it as evidence.
+ * `closedSessions`: calendar sessions the caller holds no value for (the Solana perp: days skipped on-chain since its
+ * last settled one). An unscheduled closure (a national day of mourning, a storm) leaves a gap in the bars that no
+ * table can know of; such a gap is accepted only when every missing session is in this list AND Nasdaq's table also
+ * has no row for it while carrying the bar before it — both sources agree the day never traded. Otherwise it holds.
  */
-export async function closeMove(symbol, date, now = Math.floor(Date.now() / 1000), thresholds = null) {
+export async function closeMove(symbol, date, now = Math.floor(Date.now() / 1000), thresholds = null, { closedSessions = [] } = {}) {
   // Which sessions the calendar expects: the predicted one and the one before it.
   const cal = await sessions(addDays(date, -10), date);
   const session = cal.find((x) => x.date === date), prevSession = cal.filter((x) => x.date < date).pop();
@@ -183,12 +188,27 @@ export async function closeMove(symbol, date, now = Math.floor(Date.now() / 1000
   //   2. the target bar must be final: the source's last trade time has reached that session's closing bell;
   //   3. the close must agree with Nasdaq's official close to the cent, or, if Nasdaq has nothing for the day yet,
   //      the bell must be more than SECOND_SOURCE_GRACE_SECS ago before the primary is trusted alone.
-  if (prev.date !== prevSession.date) return { ok: false, alert: true, reason: `${SOURCE} bar before ${date} is ${prev.date}, calendar expects ${prevSession.date} — a session is missing from the response` };
+  // The one gap guard 1 lets through: sessions the caller names in `closedSessions`, once Nasdaq confirms (below).
+  let closed = null;
+  if (prev.date !== prevSession.date) {
+    const gap = cal.filter((x) => x.date > prev.date && x.date < date).map((x) => x.date);
+    const vouched = gap.length > 0 && cal.some((x) => x.date === prev.date) && gap.every((d) => (closedSessions ?? []).includes(d));
+    if (!vouched) return { ok: false, alert: true, reason: `${SOURCE} bar before ${date} is ${prev.date}, calendar expects ${prevSession.date} — a session is missing from the response` };
+    closed = gap;
+  }
   if (lastTradeTs != null && lastTradeTs < session.close) return { ok: false, reason: `${SOURCE} bar for ${date} is not final yet (last trade ${new Date(lastTradeTs * 1000).toISOString()}, bell ${new Date(session.close * 1000).toISOString()})` };
   const movePpmOf = (close) => { const p0 = BigInt(Math.round(prev.close * 10_000)), p1 = BigInt(Math.round((close + cur.dividend) * 10_000)), num = (p1 - p0) * 1_000_000n, q = num / p0; return Number(num % p0 !== 0n && num < 0n ? q - 1n : q); };
+  const pastGrace = now >= session.close + SECOND_SOURCE_GRACE_SECS;
   let crossCheck;
   try {
     const nd = await nasdaqClose(symbol, date);
+    if (closed) {
+      // a closure is believed only on Nasdaq's word too: its table has this day and the bar before the gap, and none of the gap
+      const traded = nd ? closed.filter((d) => nd.dates?.includes(d)) : [];
+      if (!nd) return { ok: false, alert: pastGrace, reason: `${SOURCE} has no bar for ${closed.join(", ")} (skipped as closed); waiting for Nasdaq's ${date} close to confirm that it did not trade either` };
+      if (traded.length) return { ok: false, alert: true, reason: `${SOURCE} has no bar for ${traded.join(", ")} but Nasdaq has a close for it — a session is missing from the ${SOURCE} response, not a closure` };
+      if (!nd.dates?.includes(prev.date)) return { ok: false, alert: true, reason: `Nasdaq's table does not reach back to ${prev.date}, the bar before the closed ${closed.join(", ")}: it cannot confirm the closure` };
+    }
     // The two closes differ. If both put the day in the same range the difference decides nothing: settle on the
     // primary and say so in the evidence. If they do not, hold — and tell the caller this is a disagreement
     // (`disagree`), so it can refund the market once it has lasted a day instead of guessing a winner.
@@ -200,6 +220,7 @@ export async function closeMove(symbol, date, now = Math.floor(Date.now() / 1000
     else if (now < session.close + SECOND_SOURCE_GRACE_SECS) return { ok: false, reason: `Nasdaq has no close for ${symbol} ${date} yet — waiting for the second source (until ${new Date((session.close + SECOND_SOURCE_GRACE_SECS) * 1000).toISOString()})` };
     else crossCheck = { source: "nasdaq", agreed: null, note: "no second-source close within the grace period; primary used alone" };
   } catch (e) {
+    if (closed) return { ok: false, alert: pastGrace, reason: `second source unreachable (${String(e?.message ?? e).slice(0, 80)}): it has to confirm that ${closed.join(", ")} did not trade` };
     if (now < session.close + SECOND_SOURCE_GRACE_SECS) return { ok: false, reason: `second source unreachable (${String(e?.message ?? e).slice(0, 80)}) — retrying until ${new Date((session.close + SECOND_SOURCE_GRACE_SECS) * 1000).toISOString()}` };
     crossCheck = { source: "nasdaq", agreed: null, note: `second source unreachable after the grace period (${String(e?.message ?? e).slice(0, 80)}); primary used alone` };
   }
@@ -209,7 +230,7 @@ export async function closeMove(symbol, date, now = Math.floor(Date.now() / 1000
   const r4 = (x) => Math.round(x * 10_000) / 10_000;
   return {
     ok: true, value: Number(ppm),
-    detail: { symbol, source: SOURCE, prevDate: prev.date, prevClose: r4(prev.close), date: cur.date, close: r4(cur.close), dividend: r4(cur.dividend), split: cur.split, lastTradeTs, crossCheck },
+    detail: { symbol, source: SOURCE, prevDate: prev.date, prevClose: r4(prev.close), date: cur.date, close: r4(cur.close), dividend: r4(cur.dividend), split: cur.split, lastTradeTs, crossCheck, ...(closed ? { closedSessions: closed } : {}) },
     evidence: { source: url, response: raw },
   };
 }
