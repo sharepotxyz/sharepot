@@ -1,0 +1,13 @@
+# SharePot Perp on Solana devnet — lines for the `sharepot` user's crontab (a fragment: SHELL, PATH and S=/home/sharepot
+# come from the header of deploy/crontab.txt), once the pool is initialised and listed in server/solana-perps.json.
+# perp.mjs is idempotent: it schedules the next two weeks of NYSE sessions, proposes each value (official close x the
+# SPYx multiplier) once Nasdaq's official close matches Yahoo's to the cent, and settles after the 6 h dispute window.
+# Solana has no Chainlink-style second source, so the job waits for Nasdaq (it publishes after the after-hours
+# session): SECOND_SOURCE_GRACE_SECS=21600 keeps it waiting quietly for 6 h before the day counts as held, and
+# PERP_HOLD_ALERT_SECS=28800 sends the "held" Telegram only past 8 h. It never claims for anyone. Operator key only.
+*/10 * * * * cd $S/apps/sharepot && SOLANA_PERP_NET=devnet CLUSTER_RPC=$(cat $S/secrets/devnet/rpc-url 2>/dev/null || echo https://api.devnet.solana.com) SECOND_SOURCE_GRACE_SECS=21600 PERP_HOLD_ALERT_SECS=28800 DATA_DIR=$S/data SOLANA_PERP_OPERATOR_KEY_FILE=$S/secrets/devnet/perp-operator.json flock -n $S/locks/perp-solana-devnet.lock node server/solana-perp/perp.mjs >> $S/logs/perp-solana-devnet.log 2>&1
+# demo bots (ours, labelled on the site): every 20 minutes, each acts at most once per trading day
+7,27,47 * * * * cd $S/apps/sharepot && SOLANA_PERP_NET=devnet CLUSTER_RPC=$(cat $S/secrets/devnet/rpc-url 2>/dev/null || echo https://api.devnet.solana.com) KEYS_DIR=$S/secrets/bots-solana-perp STATE_FILE=$S/bots/solana-perp-state.json FAUCET_KEYPAIR=$S/secrets/devnet/faucet.json flock -n $S/locks/solana-perp-bot.lock node server/solana-perp/bot.mjs >> $S/logs/solana-perp-bot.log 2>&1
+#
+# The independent check runs on the OTHER host (Tokyo, root crontab), with the pool's guardian key that lives only there:
+#   5,15,25,35,45,55 * * * * /root/stocklana/verify-cron-solana-perp.sh >> /root/stocklana/logs/verify-cron-solana-perp.log 2>&1

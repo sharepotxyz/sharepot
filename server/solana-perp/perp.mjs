@@ -1,0 +1,266 @@
+// SharePot Perp daily job on Solana. One idempotent tick, run from cron every 10 minutes under flock, for every pool of
+// the network (server/solana-perps.json, SOLANA_PERP_NET), one after the other; a pool that fails is reported and the
+// next one still runs. The same three steps as the Base job (server/evm/perp.mjs):
+//   1. schedule — keeps the next PERP_AHEAD_DAYS of NYSE sessions scheduled on-chain (cutoff = that day's closing bell,
+//      early closes included), one Day account per session (the operator pays its rent).
+//   2. propose — once a session's close is final and confirmed by a second source, proposes the day's token value:
+//      the official close x the issuer's multiplier in effect at that close (value.mjs), with the sha256 of the
+//      evidence file it came from.
+//   3. settle — after the dispute window (anyone may; the operator key pays the fee).
+// Nothing is ever paid out on a user's behalf: a filled entry is the user's position, a filled exit waits for its owner.
+//
+// `node server/solana-perp/perp.mjs verify` is the independent check (run it on the other host): it recomputes a
+// proposed value from the same public sources and, with PERP_GUARDIAN_KEY_FILE (the guardian key: it can only reject a
+// proposal), rejects a value that differs; the operator's next tick proposes again from its own reading.
+// `PERP_SYMBOL=SPY … perp.mjs skip <day>` skips a day that never traded. A close more than the pool's daily cap (50 %)
+// from the last one is beyond the operator key: the job holds the day and sends a Telegram, and
+// `PERP_SYMBOL=SPY PERP_ADMIN_KEY_FILE=<admin key> perp.mjs admin-propose <day>` (by hand) proposes it.
+// `perp.mjs status` prints each pool's state.
+//   env: SOLANA_PERP_NET (devnet), CLUSTER_RPC, SOLANA_PERP_OPERATOR_KEY_FILE (the operator key), DATA_DIR,
+//        PERP_SYMBOL, PERP_AHEAD_DAYS (14), PERP_PROPOSE_DELAY_SECS (1800), PERP_HOLD_ALERT_SECS (8 h), MAINNET_RPC,
+//        SECOND_SOURCE_GRACE_SECS (prices.mjs; the crontab sets 6 h), SOLANA_PERP_FAKE_FILE (localnet only: fake sessions and closes, see sources.mjs)
+import fs from "node:fs";
+import path from "node:path";
+import { CHAIN_KEY, POOLS, State, chainNow, dataDir, ix, keypairFrom, readDay, readPool, selectedPools, send } from "./chain.mjs";
+import { sourcesFor } from "./sources.mjs";
+import { evidenceBytes, overCap, valueFor } from "./value.mjs";
+import { guardProcess, firstLine } from "../retry.mjs";
+import { notify, notifyFlush } from "../notify.mjs";
+
+const AHEAD_DAYS = Number(process.env.PERP_AHEAD_DAYS ?? 14);
+const PROPOSE_DELAY = Number(process.env.PERP_PROPOSE_DELAY_SECS ?? 1800);
+const REJECT_UNVERIFIED_SECS = Number(process.env.PERP_REJECT_UNVERIFIED_SECS ?? 3600);
+const FAIL_ALERT_SECS = Number(process.env.PERP_FAIL_ALERT_SECS ?? 3600);
+// a day still unproposed this long after its bell is worth a human look; Solana waits for Nasdaq (hours after the bell)
+const HOLD_ALERT_SECS = Number(process.env.PERP_HOLD_ALERT_SECS ?? 8 * 3600);
+const SCHEDULE_PER_TX = 4;
+const log = (pool, ...a) => console.log(new Date().toISOString(), `[perp ${CHAIN_KEY}${pool ? " " + pool.symbol : ""}]`, ...a);
+const pct = (bps) => `${bps > 0 ? "+" : ""}${(bps / 100).toFixed(2)} %`;
+const noUrl = (e) => firstLine(e).replace(/https?:\/\/\S+/g, "<url>");
+const title = (pool) => `Perp ${CHAIN_KEY} ${pool.symbol}`;
+const writeAtomic = (file, text) => { const tmp = `${file}.tmp${process.pid}`; fs.writeFileSync(tmp, text); fs.renameSync(tmp, file); };
+const iso = (ts) => new Date(ts * 1000).toISOString();
+
+/** The NY date of the last day that settled with a value (skipped days carry none), or null before the first. */
+async function lastSettledDate(pool, st, src) {
+  for (let d = st.lastSettled; d >= 1; d--) {
+    const e = await readDay(pool, d);
+    if (e?.state === State.Settled) return src.dateOf(e.cutoff);
+  }
+  return null;
+}
+/** A day the operator could legitimately have scheduled: a session after the last settled one, its cutoff that
+ *  session's closing bell. Anything else can never be right, whatever the sources say. */
+export async function realSession(src, date, cutoff, lastDate) {
+  const s = await src.sessionOn(date);
+  if (!s) return `${date} is not an NYSE session`;
+  if (s.close !== cutoff) return `its cutoff ${iso(cutoff)} is not the ${date} close (${iso(s.close)})`;
+  if (lastDate && date <= lastDate) return `${date} is not after the last settled session ${lastDate}`;
+  return null;
+}
+
+/** Consecutive failed ticks of one pool in one mode: after FAIL_ALERT_SECS in a row one Telegram every 6 h. */
+function failStreak(pool, dataRoot, mode, err) {
+  const f = path.join(dataDir(pool, dataRoot), `failing-${mode}.json`);
+  if (!err) { try { fs.unlinkSync(f); } catch {} return; }
+  let st = null; try { st = JSON.parse(fs.readFileSync(f, "utf8")); } catch {}
+  const now = Math.floor(Date.now() / 1000);
+  if (!st?.since) st = { since: now };
+  st.last = noUrl(err);
+  writeAtomic(f, JSON.stringify(st));
+  if (now - st.since >= FAIL_ALERT_SECS) notify(`${title(pool)}: ${mode} failing for ${Math.round((now - st.since) / 60)} min`, `${st.last}\n(看 log:VPS ~/logs/perp-${CHAIN_KEY}.log 或東京 /root/stocklana/logs/verify-cron-solana-perp.log)`, `perp-failing-${mode}-${pool.label}`, 360);
+}
+
+// ---------------------------------------------------------------- steps
+/** Keeps the next AHEAD_DAYS of sessions scheduled (several Day accounts per transaction). */
+export async function scheduleAhead(pool, operator, st, now, src) {
+  const cal = await src.upcoming(now, AHEAD_DAYS);
+  const todo = cal.map((s) => s.close).filter((c) => c > st.lastCutoff && c > now + 60).sort((a, b) => a - b);
+  let d = st.lastScheduled, n = 0;
+  for (let i = 0; i < todo.length; i += SCHEDULE_PER_TX) {
+    const chunk = todo.slice(i, i + SCHEDULE_PER_TX), ixs = [];
+    for (const c of chunk) ixs.push(await ix.schedule(pool, ++d, operator.publicKey, c));
+    const sig = await send(ixs, [operator]);
+    n += chunk.length;
+    log(pool, `scheduled day ${d - chunk.length + 1}…${d} through ${src.dateOf(chunk[chunk.length - 1])} (${sig})`);
+  }
+  return n;
+}
+
+/** Proposes or settles the next day in line. Returns what it did. */
+export async function advance(pool, operator, st, now, dataRoot, src) {
+  const day = st.lastSettled + 1;
+  if (day > st.lastScheduled) return "nothing scheduled";
+  const e = await readDay(pool, day);
+  if (!e) return `day ${day} has no account`;
+  const date = src.dateOf(e.cutoff);
+  if (e.state === State.Scheduled) {
+    if (now < e.cutoff + PROPOSE_DELAY) return `day ${day} (${date}) closes at ${iso(e.cutoff)}`;
+    const lastDate = await lastSettledDate(pool, st, src), fake = await realSession(src, date, e.cutoff, lastDate);
+    if (fake) {
+      notify(`${title(pool)}: day ${day} (${date}) is not a real session`, `${fake}. Nothing is proposed for it; skip it: PERP_SYMBOL=${pool.symbol} node server/solana-perp/perp.mjs skip ${day}`, `perp-fake-${pool.label}-${day}`, 360);
+      return `day ${day} (${date}) held: not a real session (${fake})`;
+    }
+    let r;
+    try { r = await valueFor(pool, date, e.cutoff, now, src); }
+    catch (err) { r = { ok: false, reason: `the price sources failed: ${noUrl(err)}` }; }
+    if (!r.ok) {
+      if (r.alert || now - e.cutoff > HOLD_ALERT_SECS) notify(`${title(pool)}: day ${day} (${date}) held`, r.reason, `perp-hold-${pool.label}-${day}`, 360);
+      return `day ${day} (${date}) held: ${r.reason}`;
+    }
+    const mv = overCap(st.lastValue, r.value, st.maxMoveBps);
+    if (mv !== null) {
+      const cap = `${st.maxMoveBps / 100} %`;
+      notify(`${title(pool)}: day ${day} (${date}) moved ${pct(mv)}, past the ${cap} cap — needs the admin`,
+        `單日 ${pct(mv)} 超過合約上限 ${cap}，營運鑰匙送不出這個收盤價。送出前這個池子不會對帳：所有進場、出場都在排隊。\n` +
+        `先確認這個漲跌是真的（不是拆股或資料錯誤），再在東京跑：\n/root/stocklana/solana-perp-admin-propose.sh ${pool.symbol} ${day}`,
+        `perp-overcap-${pool.label}-${day}`, 360);
+      return `day ${day} (${date}) held: ${pct(mv)} is past the operator's ${cap} cap; the admin has to propose it (Telegram sent)`;
+    }
+    const { text, hash } = evidenceBytes(r.doc);
+    writeAtomic(path.join(dataDir(pool, dataRoot), `evidence-${day}.json`), text);
+    const sig = await send([await ix.propose(pool, day, operator.publicKey, r.value, hash)], [operator]);
+    return { did: "proposed", text: `day ${day} (${date}) proposed ${Number(r.value) / 1e8} (close ${r.doc.close} x ${r.doc.multiplier}) (${sig})` };
+  }
+  if (e.state === State.Proposed) {
+    if (now < e.proposedAt + st.disputeWindowSecs) return `day ${day} (${date}) in dispute window until ${iso(e.proposedAt + st.disputeWindowSecs)}`;
+    const sig = await send([await ix.settle(pool, day, operator.publicKey)], [operator]);
+    return { did: "settled", text: `day ${day} (${date}) settled at ${Number(e.value) / 1e8} (${sig})` };
+  }
+  return `day ${day} in unexpected state ${e.state}`;
+}
+
+const verifiedFile = (pool, dataRoot) => path.join(dataDir(pool, dataRoot), "verified.json");
+const sameProposal = (m, e) => !!m && m.day === e.day && m.proposedAt === e.proposedAt && m.value === e.value.toString();
+const readVerified = (pool, dataRoot) => { try { return JSON.parse(fs.readFileSync(verifiedFile(pool, dataRoot), "utf8")); } catch { return null; } };
+
+/** Independent check: recompute the proposed value; reject (with the guardian key) or alert on any difference. */
+export async function verify(pool, dataRoot, src) {
+  const st = await readPool(pool), now = await chainNow();
+  const day = st.lastSettled + 1;
+  if (day > st.lastScheduled) return "nothing scheduled";
+  const e = await readDay(pool, day);
+  if (!e || e.state !== State.Proposed) return `day ${day} not proposed (state ${e?.state})`;
+  const date = src.dateOf(e.cutoff), lastDate = await lastSettledDate(pool, st, src);
+  const deadline = iso(e.proposedAt + st.disputeWindowSecs);
+  const key = `perp-verify-${pool.label}-${day}`, keyFile = process.env.PERP_GUARDIAN_KEY_FILE;
+  const reject = async (why) => {
+    let sig;
+    try { const g = keypairFrom(keyFile); sig = await send([await ix.reject(pool, day, g.publicKey)], [g]); }
+    catch (err) {
+      notify(`${title(pool)}: day ${day} (${date}) could NOT be rejected`, `${why}; the reject failed: ${noUrl(err)}. Reject it by hand before ${deadline}.`, `perp-rejectfail-${pool.label}-${day}`, 30);
+      throw err;
+    }
+    notify(`${title(pool)}: day ${day} (${date}) rejected`, `${why}; rejected on-chain (${sig}). The operator proposes again on its next run.`, `perp-reject-${pool.label}-${day}`, 30);
+    return `day ${day} ${why} → rejected (${sig})`;
+  };
+  const fake = await realSession(src, date, e.cutoff, lastDate);
+  if (fake) {
+    if (keyFile) return reject(`proposed ${Number(e.value) / 1e8} for a day that is not a real session: ${fake}`);
+    notify(`${title(pool)}: day ${day} (${date}) is not a real session — reject it`, `${fake}; proposed ${Number(e.value) / 1e8}; reject before ${deadline}`, key, 30);
+    return `day ${day} NOT A SESSION: ${fake}`;
+  }
+  let r;
+  try { r = await valueFor(pool, date, e.cutoff, now, src); }
+  catch (err) { r = { ok: false, reason: `the price sources failed: ${noUrl(err)}` }; }
+  if (!r.ok) {
+    const seen = readVerified(pool, dataRoot);
+    if (!r.alert && sameProposal(seen, e)) return `day ${day} (${date}) not recomputable right now (${r.reason}); this proposal already matched at ${seen.at}: not alerting`;
+    if (keyFile && !sameProposal(seen, e) && now >= e.proposedAt + st.disputeWindowSecs - REJECT_UNVERIFIED_SECS) {
+      return reject(`proposed ${Number(e.value) / 1e8} but this host could not recompute it before the dispute window's last hour (${r.reason})`);
+    }
+    notify(`${title(pool)}: cannot verify day ${day} (${date})`, `${r.reason}\nproposed ${Number(e.value) / 1e8}; reject before ${deadline} if in doubt`, `${key}-${e.proposedAt}`, 360);
+    return `day ${day} unverifiable: ${r.reason}`;
+  }
+  if (r.value !== e.value) {
+    if (keyFile) return reject(`MISMATCH: proposed ${e.value}, recomputed ${r.value}`);
+    notify(`${title(pool)}: day ${day} (${date}) WRONG — reject it`, `proposed ${e.value} but the sources give ${r.value}; reject before ${deadline}`, key, 30);
+    return `day ${day} MISMATCH: proposed ${e.value}, recomputed ${r.value}`;
+  }
+  writeAtomic(verifiedFile(pool, dataRoot), JSON.stringify({ day, proposedAt: e.proposedAt, value: e.value.toString(), at: new Date().toISOString() }));
+  return `day ${day} (${date}) verified ${Number(e.value) / 1e8}`;
+}
+
+/** By hand, with the admin key: proposes a day past the operator's daily cap, recomputed here under the same rules. */
+async function adminPropose(pool, day, dataRoot, src) {
+  const admin = keypairFrom(process.env.PERP_ADMIN_KEY_FILE);
+  const st = await readPool(pool), now = await chainNow();
+  if (st.admin !== admin.publicKey.toBase58()) throw new Error(`PERP_ADMIN_KEY_FILE is ${admin.publicKey.toBase58()}, not the pool's admin ${st.admin}`);
+  if (day !== st.lastSettled + 1) throw new Error(`day ${day} is not next in line (the next is ${st.lastSettled + 1})`);
+  const e = await readDay(pool, day);
+  if (e?.state !== State.Scheduled) throw new Error(`day ${day} is not waiting for a proposal (state ${e?.state})`);
+  const date = src.dateOf(e.cutoff);
+  if (now < e.cutoff + PROPOSE_DELAY) throw new Error(`day ${day} (${date}): too soon after the bell`);
+  const r = await valueFor(pool, date, e.cutoff, now, src);
+  if (!r.ok) throw new Error(`day ${day} (${date}) has no value on this host: ${r.reason}`);
+  const mv = overCap(st.lastValue, r.value, st.maxMoveBps);
+  if (mv === null) throw new Error(`day ${day} (${date}) moved within the operator's ${st.maxMoveBps / 100} % cap: the VPS job proposes it, not the admin`);
+  const { text, hash } = evidenceBytes(r.doc), file = path.join(dataDir(pool, dataRoot), `evidence-${day}.json`);
+  writeAtomic(file, text);
+  const sig = await send([await ix.propose(pool, day, admin.publicKey, r.value, hash)], [admin]);
+  return `day ${day} (${date}) proposed by the admin at ${Number(r.value) / 1e8}, ${pct(mv)} (${sig}); evidence ${file}`;
+}
+
+async function runPool(pool, operator, dataRoot, src) {
+  const now = await chainNow();
+  let st = await readPool(pool);
+  if (st.operator !== operator.publicKey.toBase58() && st.admin !== operator.publicKey.toBase58()) throw new Error(`the operator key ${operator.publicKey.toBase58()} is neither the pool's operator ${st.operator} nor its admin`);
+  await scheduleAhead(pool, operator, st, now, src);
+  for (let i = 0; i < 4; i++) {
+    st = await readPool(pool);
+    const r = await advance(pool, operator, st, await chainNow(), dataRoot, src);
+    log(pool, typeof r === "string" ? r : r.text);
+    if (typeof r === "string" || r.did !== "settled") break;
+  }
+}
+
+async function status(pool) {
+  const st = await readPool(pool), now = await chainNow();
+  const next = st.lastSettled + 1 <= st.lastScheduled ? await readDay(pool, st.lastSettled + 1) : null;
+  return `last settled ${st.lastSettled} at ${Number(st.lastValue) / 1e8}, scheduled through ${st.lastScheduled} (last cutoff ${iso(st.lastCutoff)}), next ${next ? `day ${next.day} state ${next.state} cutoff ${iso(next.cutoff)}` : "none"}; tiers ${st.tiers.map((t) => `${t.isLong ? "L" : "S"}${t.c}:${Number(t.held) / 1e8}`).join(" ")}; chain now ${iso(now)}`;
+}
+
+async function main() {
+  guardProcess((...a) => log(null, ...a));
+  const mode = process.argv[2] ?? "run";
+  const dataRoot = process.env.DATA_DIR ?? path.join(process.cwd(), "data");
+  const src = sourcesFor();
+  const pools = selectedPools();
+  if (mode === "status") { for (const p of pools) log(p, await status(p)); return; }
+  if (mode === "skip" || mode === "admin-propose") {
+    const day = Number(process.argv[3]);
+    if (!day) throw new Error(`usage: PERP_SYMBOL=<SYM> perp.mjs ${mode} <day>`);
+    if (pools.length !== 1) throw new Error(`${mode} is for one pool: set PERP_SYMBOL to one of ${POOLS.map((p) => p.symbol).join(", ")}`);
+    if (mode === "skip") { const op = keypairFrom(process.env.SOLANA_PERP_OPERATOR_KEY_FILE); log(pools[0], `skip day ${day}: ${await send([await ix.skip(pools[0], day, op.publicKey)], [op])}`); }
+    else log(pools[0], await adminPropose(pools[0], day, dataRoot, src));
+    return;
+  }
+  const operator = mode === "verify" ? null : keypairFrom(process.env.SOLANA_PERP_OPERATOR_KEY_FILE);
+  let failed = 0;
+  for (const pool of pools) {
+    try {
+      if (mode === "verify") log(pool, await verify(pool, dataRoot, src));
+      else await runPool(pool, operator, dataRoot, src);
+      failStreak(pool, dataRoot, mode, null);
+    } catch (e) { failed++; log(pool, `FAILED: ${noUrl(e)}`); try { failStreak(pool, dataRoot, mode, e); } catch {} }
+  }
+  if (failed) throw Object.assign(new Error(`${failed} of ${pools.length} pool(s) failed`), { perPool: true });
+}
+
+function runStreak(err) {
+  const dir = path.join(process.env.DATA_DIR ?? path.join(process.cwd(), "data"), "perp", CHAIN_KEY);
+  const f = path.join(dir, `failing-run-${process.argv[2] ?? "run"}.json`);
+  if (!err || err.perPool) { try { fs.unlinkSync(f); } catch {} return; }
+  fs.mkdirSync(dir, { recursive: true });
+  let st = null; try { st = JSON.parse(fs.readFileSync(f, "utf8")); } catch {}
+  const now = Math.floor(Date.now() / 1000);
+  if (!st?.since) st = { since: now };
+  st.last = noUrl(err);
+  writeAtomic(f, JSON.stringify(st));
+  if (now - st.since >= FAIL_ALERT_SECS) notify(`Perp ${CHAIN_KEY}: every ${process.argv[2] ?? "run"} failing for ${Math.round((now - st.since) / 60)} min`, st.last, `perp-failing-run-${CHAIN_KEY}-${process.argv[2] ?? "run"}`, 360);
+}
+
+if (import.meta.url === `file://${process.argv[1]}`) {
+  main().then(async () => { try { runStreak(null); } catch {} await notifyFlush(); process.exit(0); },
+    async (e) => { log(null, `FAILED: ${noUrl(e)}`); try { runStreak(e); } catch {} await notifyFlush(); process.exit(1); });
+}

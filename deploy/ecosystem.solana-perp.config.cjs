@@ -1,0 +1,23 @@
+// pm2 process for SharePot Perp on Solana devnet: static pages from web/dist-solana-perp + the API (/api/health,
+// /api/days, /api/evidence, /api/activity, /api/faucet, /api/feedback) and the event index, on 127.0.0.1:5045 (Caddy
+// fronts it as solana.sharepot.xyz, only for Cloudflare's edge). Runs as the `sharepot` unix user next to the others.
+//   pm2 start deploy/ecosystem.solana-perp.config.cjs && pm2 save
+// Reads go to the hosts' private devnet RPC (the same file the crons use); the browser uses the public endpoint
+// (server/solana-perps.json `rpc`). The faucet pays from the devnet faucet key the four-range site uses (it holds the
+// mock SPYx supply and a little SOL).
+const HOME = "/home/sharepot";
+const fs = require("fs");
+let RPC = ""; try { RPC = fs.readFileSync(`${HOME}/secrets/devnet/rpc-url`, "utf8").trim(); } catch {}
+module.exports = {
+  apps: [
+    {
+      name: "sharepot-solana-perp",
+      cwd: `${HOME}/apps/sharepot`,
+      script: "server/solana-perp/site.mjs",
+      env: { SOLANA_PERP_NET: "devnet", ...(RPC ? { CLUSTER_RPC: RPC } : {}), STATIC_DIR: `${HOME}/apps/sharepot/web/dist-solana-perp`, DATA_DIR: `${HOME}/data`, PORT: "5045", FAUCET_KEYPAIR: `${HOME}/secrets/devnet/faucet.json` },
+      max_memory_restart: "200M",
+      out_file: `${HOME}/logs/solana-perp-site.out.log`,
+      error_file: `${HOME}/logs/solana-perp-site.err.log`,
+    },
+  ],
+};

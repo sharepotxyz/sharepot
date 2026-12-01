@@ -47,7 +47,7 @@ async function refresh() {
 // The last minutes before a bell: the site sends no entry, exit or cancel. One signed in the last seconds can land after
 // the bell — an entry or exit is then filled at the NEXT close, a cancel fails or takes back the next day's entry —
 // while the page said otherwise. The chain itself takes requests up to the bell; this margin is the site's own.
-const LOCK_SECS = 300;
+const LOCK_SECS = Number(import.meta.env.VITE_PERP_LOCK_SECS ?? 300);   // a local test build shortens it (days a minute long)
 /** True from LOCK_SECS before the open day's bell until the page has read the next open day. */
 const nearBell = (s: St) => !!s.open && s.open.cutoff - Date.now() / 1000 < LOCK_SECS;
 let lockTimers: number[] = [];

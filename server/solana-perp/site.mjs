@@ -1,0 +1,295 @@
+// The SharePot Perp site on Solana (solana.sharepot.xyz): its pages from web/dist-solana-perp and a small API, in one
+// process on 127.0.0.1 (Caddy fronts it, only for Cloudflare's edge). The same API as the Base site
+// (server/evm/perp-site.mjs) so the same pages work on both:
+//   /, /history, /me, /faucet, /docs   the pages (sperp.html, sperp-history.html, sperp-me.html, sperp-faucet.html, sperp-docs.html)
+//   /api/health               network, program, the pools, faucet on/off, our wallets (bots, treasury), index freshness
+//   /api/days?s=SYM|pool=…    every scheduled day of a pool: its close, the value proposed and settled, what moved, the
+//                             funding, the transactions, a summary of the price evidence
+//   /api/evidence/SYM/:day    the evidence file byte for byte: its sha256 is the hash recorded on-chain
+//   /api/activity/:address    one wallet's entries, cancels, exits, bookings and withdrawals in every pool
+//   /api/faucet (POST)        {address}: devnet SOL for fees and test stock tokens (test networks only)
+//   /api/feedback (POST)      free-text feedback
+// The event index (DATA_DIR/perp/solana-<net>/<pool>/events.jsonl) is kept by this process: every 30 s it reads the
+// pool's new transactions (getSignaturesForAddress on the pool account, which every instruction touches) and parses
+// the program's events from their logs. No US block: this site has no such rule (the Base contest had one).
+//   env: PORT (5045), SOLANA_PERP_NET (devnet), CLUSTER_RPC, STATIC_DIR, DATA_DIR, FAUCET_KEYPAIR, FAUCET_RPC,
+//        FAUCET_SOL (0.05), FAUCET_TOKENS (5), FAUCET_DAILY (300)
+import http from "node:http";
+import fs from "node:fs";
+import path from "node:path";
+import { Connection, Keypair, LAMPORTS_PER_SOL, PublicKey, SystemProgram, Transaction } from "@solana/web3.js";
+import { getAssociatedTokenAddressSync, createAssociatedTokenAccountIdempotentInstruction, createTransferCheckedInstruction } from "@solana/spl-token";
+import { CHAIN_KEY, NET, POOLS, RPC, cfg, conn, dataDir, eventsOfLogs, programId, readDays, readPool, tokenProgramOf } from "./chain.mjs";
+import { sourcesFor } from "./sources.mjs";
+import { sendSigned } from "../tx.mjs";
+import { notify } from "../notify.mjs";
+
+const PORT = Number(process.env.PORT ?? 5045);
+const STATIC = path.resolve(process.env.STATIC_DIR ?? new URL("../../web/dist-solana-perp", import.meta.url).pathname);
+const DATA = process.env.DATA_DIR ?? path.join(process.cwd(), "data");
+if (!POOLS.length) throw new Error(`solana-perps ${NET}: no pools`);
+const src = sourcesFor();
+const isB58 = (s) => typeof s === "string" && /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(s);
+const DEMO = (cfg.demoWallets ?? []).filter(isB58);
+let TREASURY = null;
+readPool(POOLS[0]).then((p) => { TREASURY = p.treasury; }).catch(() => {});
+const TYPES = { ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg", ".ico": "image/x-icon", ".json": "application/json", ".webmanifest": "application/manifest+json", ".woff2": "font/woff2", ".txt": "text/plain; charset=utf-8", ".mp4": "video/mp4" };
+const country = (req) => String(req.headers["cf-ipcountry"] ?? "").toUpperCase().slice(0, 2);
+const clientIp = (req) => String(req.headers["cf-connecting-ip"] ?? req.socket.remoteAddress ?? "?").trim();
+const NOT_FOUND_HTML = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SharePot Perp · Page not found</title><link rel="icon" href="/favicon.svg">
+<style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#f6f7f9;color:#111827;font:16px/1.5 system-ui,-apple-system,Segoe UI,sans-serif}main{text-align:center;padding:24px}h1{font-size:28px;margin:0 0 8px}a{color:#5b4bdb;font-weight:600}</style></head>
+<body><main><h1>Page not found</h1><p>This address is not a page of SharePot Perp.</p><p><a href="/">Go to the pool</a> · <a href="/docs">How it works</a></p></main></body></html>`;
+const SEC = { "content-security-policy": "frame-ancestors 'none'", "x-frame-options": "DENY", "x-content-type-options": "nosniff", "referrer-policy": "strict-origin-when-cross-origin" };
+const json = (res, code, body, extra = {}) => { res.writeHead(code, { "content-type": "application/json", "cache-control": "no-store", ...SEC, ...extra }); res.end(JSON.stringify(body)); };
+const readBody = (req, max = 2048) => new Promise((ok, err) => { let b = ""; req.on("data", (c) => { b += c; if (b.length > max) { err(Object.assign(new Error("body too large"), { status: 413 })); req.destroy(); } }); req.on("end", () => ok(b)); req.on("error", err); });
+const log = (...a) => console.log(new Date().toISOString(), ...a);
+const READS_PER_MINUTE = 120, SITE_READS_PER_MINUTE = 3_000; const seenReads = new Map(); let readMinute = 0, siteReads = 0;
+function chargeRead(req) {
+  const m = Math.floor(Date.now() / 60_000); if (m !== readMinute) { readMinute = m; seenReads.clear(); siteReads = 0; }
+  const ip = clientIp(req);
+  if (!seenReads.has(ip) && seenReads.size >= 50_000) throw Object.assign(new Error("the site is busy; try again in a minute"), { status: 429 });
+  const n = (seenReads.get(ip) ?? 0) + 1; seenReads.set(ip, n);
+  if (n > READS_PER_MINUTE) throw Object.assign(new Error("too many requests; try again in a minute"), { status: 429 });
+  if (++siteReads > SITE_READS_PER_MINUTE) throw Object.assign(new Error("the site is busy; try again in a minute"), { status: 429 });
+}
+
+// ---------- event index (one per pool) ----------
+const rowKey = (r) => `${r.tx}:${r.li}`;
+const readJsonl = (f) => (fs.existsSync(f) ? fs.readFileSync(f, "utf8").split("\n").filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean) : []);
+const SITES = POOLS.map((pool) => {
+  const dir = dataDir(pool, DATA), eventsFile = path.join(dir, "events.jsonl"), events = readJsonl(eventsFile);
+  return { pool, dir, eventsFile, cursorFile: path.join(dir, "events.cursor"), events, seenKeys: new Set(events.map(rowKey)), lastSyncAt: 0, syncError: "", daysCache: null, daysAt: 0, daysInFlight: null };
+});
+const BY_SYMBOL = new Map(SITES.map((s) => [s.pool.symbol, s]));
+const BY_ADDRESS = new Map(SITES.map((s) => [s.pool.address.toLowerCase(), s]));
+const siteFor = (url) => {
+  const a = (url.searchParams.get("pool") ?? "").toLowerCase();
+  if (a) return BY_ADDRESS.get(a) ?? null;
+  const s = (url.searchParams.get("s") ?? "").toUpperCase();
+  return s ? BY_SYMBOL.get(s) ?? null : SITES[0];
+};
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function syncPool(S) {
+  const P = new PublicKey(S.pool.address);
+  const until = fs.existsSync(S.cursorFile) ? fs.readFileSync(S.cursorFile, "utf8").trim() || undefined : undefined;
+  // newest first, page by page back to the last one indexed
+  const sigs = []; let before;
+  for (let page = 0; page < 50; page++) {
+    const got = await conn.getSignaturesForAddress(P, { until, before, limit: 1000 }, "confirmed");
+    sigs.push(...got);
+    if (got.length < 1000) break;
+    before = got[got.length - 1].signature;
+  }
+  const fresh = sigs.filter((s) => !s.err).reverse();   // oldest first
+  for (let i = 0; i < fresh.length; i += 20) {
+    const chunk = fresh.slice(i, i + 20);
+    const txs = await conn.getTransactions(chunk.map((s) => s.signature), { maxSupportedTransactionVersion: 0, commitment: "confirmed" });
+    const rows = [];
+    txs.forEach((t, k) => {
+      if (!t || t.meta?.err) return;
+      for (const e of eventsOfLogs(t.meta?.logMessages)) {
+        if (e.a.pool && e.a.pool !== S.pool.address) continue;
+        const r = { ev: e.ev, slot: t.slot, ts: t.blockTime ?? null, tx: chunk[k].signature, li: e.li, a: e.a };
+        if (!S.seenKeys.has(rowKey(r))) rows.push(r);
+      }
+    });
+    if (txs.some((x) => !x)) throw new Error("a transaction was not returned yet; retrying next round");   // never skip past one
+    if (rows.length) {
+      fs.appendFileSync(S.eventsFile, rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
+      for (const r of rows) { S.seenKeys.add(rowKey(r)); S.events.push(r); }
+      S.daysCache = null;
+    }
+    fs.writeFileSync(S.cursorFile, chunk[chunk.length - 1].signature);
+    if (fresh.length > 20) await sleep(300);
+  }
+  // failed transactions are skipped, but the cursor still moves past them
+  if (!fresh.length && sigs.length) fs.writeFileSync(S.cursorFile, sigs[0].signature);
+}
+let syncing = false;
+async function syncEvents() {
+  if (syncing) return;
+  syncing = true;
+  try {
+    for (const S of SITES) {
+      try { await syncPool(S); S.lastSyncAt = Date.now(); S.syncError = ""; }
+      catch (e) { S.syncError = String(e?.message ?? e).replace(/https?:\/\/\S+/g, "<url>").slice(0, 160); log(`event sync ${S.pool.symbol} failed:`, S.syncError); }
+    }
+  } finally { syncing = false; }
+}
+syncEvents(); setInterval(syncEvents, Number(process.env.SYNC_SECS ?? 30) * 1000);
+const indexedAt = () => (SITES.every((S) => S.lastSyncAt) ? Math.floor(Math.min(...SITES.map((S) => S.lastSyncAt)) / 1000) : null);
+
+// ---------- days ----------
+const evidenceFile = (S, day) => path.join(S.dir, `evidence-${day}.json`);
+function evidenceSummary(S, day) {
+  const f = evidenceFile(S, day); if (!fs.existsSync(f)) return null;
+  try {
+    const d = JSON.parse(fs.readFileSync(f, "utf8"));
+    return { sessions: (d.sessions ?? []).map((s) => ({ date: s.date, close: s.close, prevClose: s.prevClose ?? null, prevDate: s.prevDate ?? null, dividend: s.dividend ?? 0, movePpm: null, nasdaq: s.crossCheck?.agreed ?? null, nasdaqClose: s.crossCheck?.close ?? null, nasdaqNote: s.crossCheck?.note ?? null })),
+      close: d.close ?? null, multiplier: d.multiplier ?? null, chainlink: null,
+      sources: (d.evidence ?? []).map((e) => String(e?.source ?? "").split("?")[0]).filter((u) => /^https:\/\//.test(u)) };
+  } catch { return null; }
+}
+const DAYS_SHOWN = 120;
+async function days(S) {
+  if (S.daysCache && Date.now() - S.daysAt < 20_000) return S.daysCache;
+  if (!S.daysInFlight) S.daysInFlight = readDaysView(S).finally(() => { S.daysInFlight = null; });
+  return S.daysInFlight;
+}
+async function readDaysView(S) {
+  const { pool, events } = S;
+  const st = await readPool(pool), now = Date.now() / 1000;
+  const first = Math.max(1, st.lastScheduled - DAYS_SHOWN + 1), ds = [];
+  for (let d = first; d <= st.lastScheduled; d++) ds.push(d);
+  const eps = (await readDays(pool, ds)).filter(Boolean);
+  const byDay = (name) => { const m = new Map(); for (const r of events) if (r.ev === name) m.set(Number(r.a.day), r); return m; };
+  const proposed = byDay("Proposed"), settled = byDay("Settled"), skipped = byDay("Skipped");
+  const rejected = new Map(); for (const r of events) if (r.ev === "Rejected") rejected.set(Number(r.a.day), (rejected.get(Number(r.a.day)) ?? 0) + 1);
+  let nextShown = false;
+  const out = [];
+  for (const e of eps) {
+    if (e.cutoff > now) { if (nextShown) continue; nextShown = true; }
+    const s = settled.get(e.day), p = proposed.get(e.day), k = skipped.get(e.day);
+    out.push({ day: e.day, date: src.dateOf(e.cutoff), cutoff: e.cutoff, state: e.state, value: e.value.toString(), proposedAt: e.proposedAt, evidenceHash: e.evidence,
+      disputeEnds: e.proposedAt ? e.proposedAt + st.disputeWindowSecs : null, rejected: rejected.get(e.day) ?? 0, rolledTo: e.rolledTo || null,
+      proposeTx: p?.tx ?? null, settleTx: s?.tx ?? k?.tx ?? null, settledAt: s?.ts ?? k?.ts ?? null,
+      prevValue: s?.a.prevValue ?? null, longExp: s?.a.longExp ?? null, shortExp: s?.a.shortExp ?? null, moved: s?.a.moved ?? null, funding: s?.a.funding ?? null,
+      evidence: evidenceSummary(S, e.day) });
+  }
+  S.daysCache = { at: Math.floor(now), symbol: pool.symbol, tokenSymbol: pool.tokenSymbol, pool: pool.address, retired: false, explorer: "https://explorer.solana.com", feed: null, disputeWindowSecs: st.disputeWindowSecs,
+    indexedAt: S.lastSyncAt ? Math.floor(S.lastSyncAt / 1000) : null, days: out.reverse() };
+  S.daysAt = Date.now();
+  return S.daysCache;
+}
+
+// ---------- activity ----------
+const USER_EVENTS = new Set(["DepositRequested", "DepositCancelled", "RedeemRequested", "EntryBooked", "Claimed"]);
+/** One wallet's rows in every pool (each row names its pool by address, lower-cased like the Base site's keys: the
+ *  pages only use it to match rows to pools), and per pool what it put in and took out. */
+function activity(addr) {
+  const pools = {}, rows = [];
+  for (const S of SITES) {
+    const pool = S.pool.address.toLowerCase();
+    const mine = S.events.filter((r) => USER_EVENTS.has(r.ev) && r.a.user === addr).map((r) => ({ sym: S.pool.symbol, pool, ev: r.ev, ts: r.ts, tx: r.tx, day: Number(r.a.day), tier: Number(r.a.tier),
+      amount: r.a.amount ?? null, shares: r.a.shares ?? null, tokens: r.ev === "DepositCancelled" ? r.a.refund ?? null : r.a.tokens ?? null }));
+    const sum = (ev, f) => mine.filter((r) => r.ev === ev).reduce((s, r) => s + BigInt(r[f] ?? 0), 0n);
+    pools[pool] = { symbol: S.pool.symbol, retired: false, deposited: sum("DepositRequested", "amount").toString(), withdrawn: (sum("Claimed", "tokens") + sum("DepositCancelled", "tokens")).toString() };
+    rows.push(...mine);
+  }
+  return { address: addr, indexedAt: indexedAt(), pools, rows: rows.sort((x, y) => (y.ts ?? 0) - (x.ts ?? 0) || y.day - x.day) };
+}
+
+// ---------- faucet (test networks) ----------
+const FAUCET_SOL = Number(process.env.FAUCET_SOL ?? 0.05), FAUCET_TOKENS = Number(process.env.FAUCET_TOKENS ?? 5), FAUCET_DAILY = Number(process.env.FAUCET_DAILY ?? 300);
+const faucetKey = process.env.FAUCET_KEYPAIR;
+const faucet = cfg.test && faucetKey && fs.existsSync(faucetKey) ? Keypair.fromSecretKey(Uint8Array.from(JSON.parse(fs.readFileSync(faucetKey, "utf8")))) : null;
+const faucetConn = process.env.FAUCET_RPC && process.env.FAUCET_RPC !== RPC ? new Connection(process.env.FAUCET_RPC, "confirmed") : conn;
+let fDay = "", fToday = 0; const fAddr = new Set(), fIp = new Map();
+let fSending = Promise.resolve();
+async function faucetClaim(req, res) {
+  if (!faucet) return json(res, 403, { error: `no faucet on ${cfg.name ?? NET}` });
+  const day = new Date().toISOString().slice(0, 10); if (day !== fDay) { fDay = day; fToday = 0; fAddr.clear(); fIp.clear(); }
+  let address; try { address = String(JSON.parse(await readBody(req)).address); } catch { return json(res, 400, { error: "body must be {\"address\": \"<base58>\"}" }); }
+  let to; try { if (!isB58(address)) throw 0; to = new PublicKey(address); } catch { return json(res, 400, { error: "address must be a Solana address (base58)" }); }
+  const ip = clientIp(req);
+  if (fAddr.has(address)) return json(res, 429, { error: "this address already received test tokens today" });
+  if ((fIp.get(ip) ?? 0) >= 5) return json(res, 429, { error: "too many faucet requests from this network today" });
+  if (fToday >= FAUCET_DAILY) return json(res, 429, { error: "the faucet is empty for today, try tomorrow" });
+  fAddr.add(address); fIp.set(ip, (fIp.get(ip) ?? 0) + 1); fToday++;
+  const undo = () => { fAddr.delete(address); fIp.set(ip, Math.max(0, (fIp.get(ip) ?? 1) - 1)); fToday--; };
+  const run = fSending.then(async () => {
+    const tx = new Transaction(), sent = [];
+    if ((await faucetConn.getBalance(to)) < FAUCET_SOL * LAMPORTS_PER_SOL / 2) { tx.add(SystemProgram.transfer({ fromPubkey: faucet.publicKey, toPubkey: to, lamports: Math.round(FAUCET_SOL * LAMPORTS_PER_SOL) })); sent.push(`${FAUCET_SOL} SOL`); }
+    for (const p of POOLS) {
+      const mint = new PublicKey(p.mint), tp = await tokenProgramOf(p.mint);
+      const dst = getAssociatedTokenAddressSync(mint, to, false, tp), from = getAssociatedTokenAddressSync(mint, faucet.publicKey, false, tp);
+      tx.add(createAssociatedTokenAccountIdempotentInstruction(faucet.publicKey, dst, to, mint, tp),
+        createTransferCheckedInstruction(from, mint, dst, faucet.publicKey, BigInt(Math.round(FAUCET_TOKENS * 1e8)), 8, [], tp));
+      sent.push(`${FAUCET_TOKENS} ${p.tokenSymbol}`);
+    }
+    const { sig, landed } = await sendSigned(faucetConn, tx, [faucet]);
+    if (!landed) throw new Error("faucet transaction did not land");
+    faucetConn.getBalance(faucet.publicKey).then((b) => { if (b < 1 * LAMPORTS_PER_SOL) notify("💧 Solana 永續池水龍頭快沒 SOL", `剩 ${(b / LAMPORTS_PER_SOL).toFixed(3)} SOL(${faucet.publicKey.toBase58()}),每次送 ${FAUCET_SOL}`, "solana-perp-faucet-low", 360); }).catch(() => {});
+    return { ok: true, sent, tx: sig };
+  });
+  fSending = run.catch(() => {});
+  try { return json(res, 200, await run); }
+  catch (e) {
+    undo(); log("faucet failed", String(e?.message ?? e).replace(/https?:\/\/\S+/g, "<url>").slice(0, 160));
+    if (/insufficient|0x1\b/i.test(String(e?.message ?? e))) notify("💧 Solana 永續池水龍頭發不出去", `餘額不足:${String(e?.message ?? e).split("\n")[0].slice(0, 160)}\n補 SOL 或測試代幣給 ${faucet.publicKey.toBase58()}`, "solana-perp-faucet-empty", 60);
+    return json(res, 503, { error: "faucet transaction failed, try again in a minute" });
+  }
+}
+
+// ---------- feedback ----------
+const FEEDBACK = path.join(DATA, "perp", CHAIN_KEY, "feedback.jsonl");
+let fbDay = "", fbToday = 0; const fbIp = new Map();
+async function feedback(req, res) {
+  const day = new Date().toISOString().slice(0, 10); if (day !== fbDay) { fbDay = day; fbToday = 0; fbIp.clear(); }
+  const ip = clientIp(req); fbIp.set(ip, (fbIp.get(ip) ?? 0) + 1);
+  if (fbIp.get(ip) > 5 || fbToday >= 200) return json(res, 429, { error: "too much feedback from this network today; email hello@sharepot.xyz instead" });
+  let b; try { b = JSON.parse(await readBody(req, 16 * 1024)); } catch { return json(res, 400, { error: "bad body" }); }
+  const clean = (v, n) => String(v ?? "").replace(/[\u0000-\u0008\u000b-\u001f]/g, "").trim().slice(0, n);
+  const message = clean(b.message, 4000), contact = clean(b.contact, 200), page = clean(b.page, 300), wallet = isB58(b.wallet) ? String(b.wallet) : null;
+  if (message.length < 5) return json(res, 400, { error: "please write a few words first" });
+  if (b.website) return json(res, 200, { ok: true });
+  fbToday++;
+  const rec = { id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), at: new Date().toISOString(), chain: CHAIN_KEY, message, contact, page, wallet, country: country(req) || null, ua: clean(req.headers["user-agent"], 200) };
+  fs.mkdirSync(path.dirname(FEEDBACK), { recursive: true });
+  fs.appendFileSync(FEEDBACK, JSON.stringify(rec) + "\n");
+  const oneLine = (t) => t.replace(/\s*[\r\n]+\s*/g, " ⏎ ");
+  notify("💬 網站收到回饋(Solana 永續池)", `${oneLine(message).slice(0, 600)}\n— ${oneLine(contact) || "沒留聯絡方式"}${wallet ? ` · ${wallet.slice(0, 8)}…` : ""} · ${oneLine(page) || "?"}`, "solana-perp-feedback", 10);
+  return json(res, 200, { ok: true, id: rec.id });
+}
+
+// ---------- pages ----------
+const PAGES = { "/": "sperp.html", "/history": "sperp-history.html", "/me": "sperp-me.html", "/faucet": "sperp-faucet.html", "/docs": "sperp-docs.html" };
+const HTML_OK = new Set(Object.values(PAGES));
+function serveStatic(req, res, p) {
+  let rel; try { rel = decodeURIComponent(p); } catch { res.writeHead(400, { "content-type": "text/plain" }); return res.end("bad request"); }
+  if (PAGES[rel]) rel = "/" + PAGES[rel];
+  const file = path.resolve(STATIC, "." + rel), ext = path.extname(file).toLowerCase();
+  if (!rel || rel.includes("\0") || !file.startsWith(STATIC + path.sep) || (ext === ".html" && !HTML_OK.has(path.basename(file))) || !fs.existsSync(file) || !fs.statSync(file).isFile()) {
+    if (!ext || ext === ".html") { res.writeHead(404, { "content-type": TYPES[".html"], "cache-control": "no-store", ...SEC }); return res.end(NOT_FOUND_HTML); }
+    res.writeHead(404, { "content-type": "text/plain", "cache-control": "no-store", ...SEC }); return res.end("not found");
+  }
+  if (ext === ".html") { res.writeHead(200, { "content-type": TYPES[".html"], "cache-control": "public, max-age=0, s-maxage=60", ...SEC }); return res.end(fs.readFileSync(file)); }
+  res.writeHead(200, { "content-type": TYPES[ext] ?? "application/octet-stream", "cache-control": rel.startsWith("/assets/") ? "public, max-age=31536000, immutable" : "no-cache", ...SEC });
+  fs.createReadStream(file).pipe(res);
+}
+
+const POOL_LIST = POOLS.map((p) => ({ symbol: p.symbol, tokenSymbol: p.tokenSymbol, pool: p.address, token: p.mint }));
+const server = http.createServer(async (req, res) => {
+  let url; try { url = new URL(req.url, "http://x"); } catch { res.writeHead(400, { "content-type": "text/plain" }); return res.end("bad request"); }
+  const p = url.pathname;
+  try {
+    if (p === "/api/health") return json(res, 200, { ok: true, chain: CHAIN_KEY, cluster: cfg.cluster ?? NET, programId: programId.toBase58(), perp: POOLS[0].address, pools: POOL_LIST, faucet: !!faucet, demoWallets: DEMO, treasury: TREASURY, country: country(req) || null, blocked: false, indexedAt: indexedAt(), indexBehind: SITES.some((S) => !!S.syncError) });
+    if (p === "/api/faucet") return req.method === "POST" ? await faucetClaim(req, res) : json(res, 405, { error: "POST only" });
+    if (p === "/api/feedback") return req.method === "POST" ? await feedback(req, res) : json(res, 405, { error: "POST only" });
+    if (p === "/api/days") {
+      const S = siteFor(url); if (!S) return json(res, 404, { error: `no such pool (${SITES.map((x) => x.pool.symbol).join(", ")}, or ?pool=<address>)` });
+      chargeRead(req); return json(res, 200, await days(S), { "cache-control": "public, max-age=15, s-maxage=15" });
+    }
+    const ev = p.match(/^\/api\/evidence\/(?:([A-Za-z]{1,6})\/)?(\d{1,6})$/);
+    if (ev) {
+      const S = ev[1] ? BY_SYMBOL.get(ev[1].toUpperCase()) : SITES[0];
+      if (!S) return json(res, 404, { error: "no pool for that symbol" });
+      chargeRead(req);
+      const f = evidenceFile(S, Number(ev[2]));
+      if (!fs.existsSync(f)) return json(res, 404, { error: "no evidence for that day yet" });
+      res.writeHead(200, { "content-type": "application/json", "cache-control": "public, max-age=3600", ...SEC });
+      return res.end(fs.readFileSync(f));
+    }
+    const ac = p.match(/^\/api\/activity\/([1-9A-HJ-NP-Za-km-z]{32,44})$/);
+    if (ac) { chargeRead(req); return json(res, 200, activity(ac[1])); }
+    if (p.startsWith("/api/")) return json(res, 404, { error: "not found" });
+    if (req.method !== "GET" && req.method !== "HEAD") { res.writeHead(405, { "content-type": "text/plain" }); return res.end("GET only"); }
+    return serveStatic(req, res, p);
+  } catch (e) {
+    if (e?.status === 429 || e?.status === 413) return json(res, e.status, { error: e.message });
+    log(p, String(e?.message ?? e).replace(/https?:\/\/\S+/g, "<url>").slice(0, 200));
+    if (!res.headersSent) json(res, 500, { error: "internal error" });
+  }
+});
+server.headersTimeout = 15_000; server.requestTimeout = 60_000; server.keepAliveTimeout = 10_000;
+server.listen(PORT, "127.0.0.1", () => log(`solana perp site (${CHAIN_KEY}) on 127.0.0.1:${PORT}, static ${STATIC}, pools ${SITES.map((S) => `${S.pool.symbol} ${S.dir}`).join(" · ")}, faucet ${faucet ? faucet.publicKey.toBase58() : "off"}`));

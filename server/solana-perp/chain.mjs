@@ -1,0 +1,186 @@
+// SharePot Perp on Solana: the network, the program and the pools, shared by the daily job (perp.mjs), the site
+// (site.mjs) and the demo bots (bot.mjs). Config: server/solana-perps.json (or SOLANA_PERPS_FILE), the entry named by
+// SOLANA_PERP_NET (default devnet). Reads go through the RPC in CLUSTER_RPC when set (the hosts' private endpoint),
+// else the entry's public `rpc`.
+import fs from "node:fs";
+import path from "node:path";
+import anchor from "@coral-xyz/anchor";
+import { Connection, Keypair, PublicKey, SystemProgram, SYSVAR_CLOCK_PUBKEY, Transaction } from "@solana/web3.js";
+import { getAssociatedTokenAddressSync, createAssociatedTokenAccountIdempotentInstruction } from "@solana/spl-token";
+import idlJson from "../../idl/sharepot_perp.json" with { type: "json" };
+import { sendSigned } from "../tx.mjs";
+import { withRetry } from "../retry.mjs";
+
+const { AnchorProvider, Program, BN, EventParser } = anchor;
+
+export const NET = process.env.SOLANA_PERP_NET ?? "devnet";
+const CFG_FILE = process.env.SOLANA_PERPS_FILE ?? new URL("../solana-perps.json", import.meta.url).pathname;
+export const cfg = JSON.parse(fs.readFileSync(CFG_FILE, "utf8"))[NET];
+if (!cfg) throw new Error(`${CFG_FILE}: no "${NET}" entry`);
+/** Names this network in data paths, logs and alerts: solana-devnet, solana-localnet … */
+export const CHAIN_KEY = `solana-${NET}`;
+export const RPC = process.env.CLUSTER_RPC || cfg.rpc;
+export const conn = new Connection(RPC, { commitment: "confirmed", disableRetryOnRateLimit: false });
+export const programId = new PublicKey(cfg.programId);
+const idl = { ...idlJson, address: programId.toBase58() };
+const roProvider = new AnchorProvider(conn, { publicKey: PublicKey.default, signTransaction: async (t) => t, signAllTransactions: async (t) => t }, { commitment: "confirmed" });
+export const program = new Program(idl, roProvider);
+// the Program camel-cases the IDL (account fields, event fields): every decoder here goes through its coder
+export const coder = program.coder;
+export const eventParser = new EventParser(programId, program.coder);
+export { BN };
+
+export const State = { None: 0, Scheduled: 1, Proposed: 2, Settled: 3, Skipped: 4 };
+/** Tier order of every pool: long 3x, long 2x, hedge, short 1x, short 2x (c and side come from the pool account). */
+export const TIER_NAMES = ["long3x", "long2x", "hedge", "short1x", "short2x"];
+
+const isB58 = (s) => typeof s === "string" && /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(s);
+export const poolPda = (mint, id) => PublicKey.findProgramAddressSync([Buffer.from("pool"), new PublicKey(mint).toBuffer(), new BN(id).toArrayLike(Buffer, "le", 8)], programId)[0];
+export const vaultPda = (pool) => PublicKey.findProgramAddressSync([Buffer.from("vault"), new PublicKey(pool).toBuffer()], programId)[0];
+export const dayPda = (pool, d) => PublicKey.findProgramAddressSync([Buffer.from("day"), new PublicKey(pool).toBuffer(), new BN(d).toArrayLike(Buffer, "le", 8)], programId)[0];
+export const posPda = (pool, owner, tier) => PublicKey.findProgramAddressSync([Buffer.from("pos"), new PublicKey(pool).toBuffer(), new PublicKey(owner).toBuffer(), Buffer.from([tier])], programId)[0];
+
+/** The network's pools in config order. Each: { symbol, tokenSymbol, id, mint, mainnetMint, address, label }. A pool
+ *  whose address is not the PDA of its mint and id is refused: a typo must never point the job at another account. */
+export const POOLS = (cfg.pools ?? []).filter((p) => isB58(p.mint) && isB58(p.pool) && /^[A-Z]{1,6}$/.test(p.symbol ?? "")).map((p) => {
+  const derived = poolPda(p.mint, p.id ?? 1).toBase58();
+  if (derived !== p.pool) throw new Error(`${CFG_FILE} ${NET}: ${p.symbol} pool ${p.pool} is not the PDA of mint ${p.mint} id ${p.id ?? 1} (${derived})`);
+  return { symbol: p.symbol, tokenSymbol: p.tokenSymbol ?? `${p.symbol}x`, id: Number(p.id ?? 1), mint: p.mint, mainnetMint: isB58(p.mainnetMint) ? p.mainnetMint : null, address: p.pool, label: `sol-${p.symbol}` };
+});
+/** The pools this run works on: all, or only PERP_SYMBOL's symbols (comma-separated). */
+export function selectedPools() {
+  const only = (process.env.PERP_SYMBOL ?? "").split(",").map((s) => s.trim().toUpperCase()).filter(Boolean);
+  const ps = only.length ? POOLS.filter((p) => only.includes(p.symbol)) : POOLS;
+  if (!ps.length) throw new Error(`solana-perps ${NET}: no pool${only.length ? ` for ${only.join(",")}` : ""} (pools: ${POOLS.map((p) => p.symbol).join(", ") || "none"})`);
+  return ps;
+}
+
+// ---------------------------------------------------------------- reads
+const big = (v) => BigInt(v.toString());
+const num = (v) => Number(v.toString());
+export function normPool(a) {
+  return {
+    id: num(a.id), mint: a.mint.toBase58(), vault: a.vault.toBase58(), admin: a.admin.toBase58(), operator: a.operator.toBase58(), guardian: a.guardian.toBase58(), treasury: a.treasury.toBase58(),
+    feeBps: a.feeBps, fundingBps: a.fundingBps, maxMoveBps: a.maxMoveBps, disputeWindowSecs: num(a.disputeWindowSecs), paused: a.paused, hedgeTier: a.hedgeTier, nTiers: a.nTiers,
+    tiers: a.tiers.slice(0, a.nTiers).map((t, i) => ({ i, c: t.c, isLong: t.isLong, gen: t.gen, held: big(t.held), shares: big(t.shares) })),
+    lastScheduled: num(a.lastScheduled), lastCutoff: num(a.lastCutoff), lastSettled: num(a.lastSettled), lastValue: big(a.lastValue), openEpoch: num(a.openEpoch),
+    dust: big(a.dust), pooled: big(a.pooled), skipRun: num(a.skipRun), feeShares: big(a.feeShares), feeGen: a.feeGen,
+  };
+}
+export function normDay(a) {
+  return {
+    day: num(a.day), cutoff: num(a.cutoff), prevCutoff: num(a.prevCutoff), state: a.state, proposedAt: num(a.proposedAt), value: big(a.value),
+    evidence: "0x" + Buffer.from(a.evidence).toString("hex"), rolledTo: num(a.rolledTo), coversFrom: num(a.coversFrom), cancelFee: big(a.cancelFee),
+    batches: a.batches.map((b) => b.map((x) => ({ depIn: big(x.depIn), sharesOut: big(x.sharesOut), redIn: big(x.redIn), tokensOut: big(x.tokensOut), gen: x.gen }))),
+    redQueued: a.redQueued.map((r) => r.map(big)), redGen: a.redGen,
+  };
+}
+export function normPos(a) {
+  return {
+    owner: a.owner.toBase58(), tier: a.tier, shares: big(a.shares), gen: a.gen,
+    entries: a.entries.slice(0, a.nEntries).map((e) => ({ day: num(e.day), dep: big(e.dep), exempt: e.exempt })),
+    exits: a.exits.slice(0, a.nExits).map((x) => ({ day: num(x.day), red: big(x.red), redGen: x.redGen, exempt: x.exempt })),
+  };
+}
+export const readPool = async (pool) => normPool(await withRetry(() => program.account.pool.fetch(new PublicKey(pool.address)), 4, `${pool.label} pool`));
+export async function readDay(pool, d) {
+  const a = await withRetry(() => program.account.day.fetchNullable(dayPda(pool.address, d)), 4, `${pool.label} day ${d}`);
+  return a ? normDay(a) : null;
+}
+/** Several days in one request (getMultipleAccounts); null for a day account that does not exist. */
+export async function readDays(pool, ds) {
+  const out = [];
+  for (let i = 0; i < ds.length; i += 100) {
+    const chunk = ds.slice(i, i + 100);
+    const accs = await withRetry(() => program.account.day.fetchMultiple(chunk.map((d) => dayPda(pool.address, d))), 4, `${pool.label} days`);
+    accs.forEach((a) => out.push(a ? normDay(a) : null));
+  }
+  return out;
+}
+/** The chain's clock (the Clock sysvar), not this host's: the program decides by it. */
+export async function chainNow() {
+  const info = await withRetry(() => conn.getAccountInfo(SYSVAR_CLOCK_PUBKEY, "confirmed"), 4, "clock");
+  return Number(info.data.readBigInt64LE(32));
+}
+/** The token program that owns `mint` (Token-2022 for xStocks). */
+const tokenPrograms = new Map();
+export async function tokenProgramOf(mint) {
+  if (!tokenPrograms.has(mint)) { const a = await withRetry(() => conn.getAccountInfo(new PublicKey(mint)), 4, "mint"); if (!a) throw new Error(`mint ${mint} not found`); tokenPrograms.set(mint, a.owner); }
+  return tokenPrograms.get(mint);
+}
+
+/** The settled day that filled the requests queued for day `d` (following skipped days), or null while it is not settled. */
+export async function fillingDay(pool, d, cache = new Map()) {
+  let cur = d;
+  for (let i = 0; i < 70; i++) {
+    const day = cache.has(cur) ? cache.get(cur) : await readDay(pool, cur);
+    cache.set(cur, day);
+    if (!day) return null;
+    if (day.state === State.Settled) return day.coversFrom <= d && d <= day.day ? day : null;
+    if (day.state === State.Skipped && day.rolledTo) { cur = day.rolledTo; continue; }
+    return null;
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------- keys and sends
+export function keypairFrom(file) {
+  if (!file || !fs.existsSync(file)) throw new Error(`key file ${file ?? "(unset)"} is missing`);
+  return Keypair.fromSecretKey(Uint8Array.from(JSON.parse(fs.readFileSync(file, "utf8"))));
+}
+/** Signs, sends and waits for confirmation: the signature. "Did not land" (blockhash expired) is an error. */
+export async function send(ixs, signers) {
+  const tx = new Transaction().add(...ixs);
+  const { sig, landed } = await sendSigned(conn, tx, signers);
+  if (!landed) throw new Error(`transaction ${sig} did not land before its blockhash expired`);
+  return sig;
+}
+
+// ---------------------------------------------------------------- instructions
+export const ix = {
+  schedule: (pool, day, signer, cutoff) => program.methods.schedule(new BN(cutoff)).accountsPartial({ pool: new PublicKey(pool.address), day: dayPda(pool.address, day), signer, systemProgram: SystemProgram.programId }).instruction(),
+  propose: (pool, day, signer, value, evidence32) => program.methods.propose(new BN(value.toString()), [...evidence32]).accountsPartial({ pool: new PublicKey(pool.address), day: dayPda(pool.address, day), signer }).instruction(),
+  reject: (pool, day, signer) => program.methods.reject().accountsPartial({ pool: new PublicKey(pool.address), day: dayPda(pool.address, day), signer }).instruction(),
+  settle: (pool, day, signer) => program.methods.settle().accountsPartial({ pool: new PublicKey(pool.address), day: dayPda(pool.address, day), signer }).instruction(),
+  skip: (pool, day, signer) => program.methods.skip().accountsPartial({ pool: new PublicKey(pool.address), day: dayPda(pool.address, day), next: dayPda(pool.address, day + 1), signer }).instruction(),
+};
+/** Request instructions for a user (bots, tests): the settled days that filled the position's pending entries are
+ *  passed as remaining accounts so they get booked. */
+export async function bookingDays(pool, owner, tier) {
+  const p = await withRetry(() => program.account.position.fetchNullable(posPda(pool.address, owner, tier)), 4, "position");
+  if (!p) return [];
+  const pos = normPos(p), seen = new Set(), cache = new Map();
+  for (const e of pos.entries) { const s = await fillingDay(pool, e.day, cache); if (s) seen.add(s.day); }
+  return [...seen].map((d) => ({ pubkey: dayPda(pool.address, d), isSigner: false, isWritable: false }));
+}
+/** The current day: the scheduled day whose window [prev_cutoff, cutoff) holds `now`, or null. */
+export async function currentDay(pool, st, now) {
+  if (now >= st.lastCutoff) return null;
+  const from = Math.max(st.openEpoch, st.lastSettled + 1, 1);
+  const ds = []; for (let d = from; d <= Math.min(st.lastScheduled, from + 20); d++) ds.push(d);
+  const days = await readDays(pool, ds);
+  return days.find((d) => d && d.prevCutoff <= now && now < d.cutoff) ?? null;
+}
+export async function userIxs(pool, user, st) {
+  const P = new PublicKey(pool.address), mint = new PublicKey(pool.mint), tp = await tokenProgramOf(pool.mint);
+  const ata = getAssociatedTokenAddressSync(mint, user, false, tp);
+  return {
+    ata, tp,
+    deposit: async (day, tier, amount) => program.methods.requestDeposit(tier, new BN(amount.toString())).accountsPartial({ pool: P, day: dayPda(P, day), position: posPda(P, user, tier), vault: vaultPda(P), mint, userToken: ata, user, tokenProgram: tp, systemProgram: SystemProgram.programId }).remainingAccounts(await bookingDays(pool, user, tier)).instruction(),
+    cancel: async (day, tier, amount) => program.methods.cancelDeposit(tier, new BN(amount.toString())).accountsPartial({ pool: P, day: dayPda(P, day), position: posPda(P, user, tier), vault: vaultPda(P), mint, userToken: ata, user, tokenProgram: tp }).instruction(),
+    redeem: async (day, tier, shares) => program.methods.requestRedeem(tier, new BN(shares.toString())).accountsPartial({ pool: P, day: dayPda(P, day), position: posPda(P, user, tier), user }).remainingAccounts(await bookingDays(pool, user, tier)).instruction(),
+    claim: async (tier, dayNo, settledDay) => program.methods.claim(new BN(dayNo)).accountsPartial({ pool: P, position: posPda(P, user, tier), settledDay: dayPda(P, settledDay), vault: vaultPda(P), mint, ownerToken: ata, tokenProgram: tp }).remainingAccounts(await bookingDays(pool, user, tier)).instruction(),
+    ensureAta: () => createAssociatedTokenAccountIdempotentInstruction(user, ata, user, mint, tp),
+  };
+}
+
+// ---------------------------------------------------------------- events
+const plain = (v) => (v && typeof v === "object" && typeof v.toBase58 === "function" ? v.toBase58() : v && typeof v === "object" && typeof v.toString === "function" && (BN.isBN(v)) ? v.toString() : Array.isArray(v) ? "0x" + Buffer.from(v).toString("hex") : v);
+/** The program's events in one transaction's logs, in order: [{ ev, li, a }] (amounts as decimal strings, keys as
+ *  base58, the evidence hash as 0x-hex) — the same row shape as the Base site's index. */
+export function eventsOfLogs(logs) {
+  const out = []; let li = 0;
+  try { for (const e of eventParser.parseLogs(logs ?? [])) out.push({ ev: e.name.charAt(0).toUpperCase() + e.name.slice(1), li: li++, a: Object.fromEntries(Object.entries(e.data).map(([k, v]) => [k, plain(v)])) }); } catch {}
+  return out;
+}
+export const dataDir = (pool, dataRoot) => { const d = path.join(dataRoot, "perp", CHAIN_KEY, pool.address); fs.mkdirSync(d, { recursive: true }); return d; };
