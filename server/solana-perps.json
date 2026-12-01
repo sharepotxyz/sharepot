@@ -7,7 +7,16 @@
     "mainnetRpc": "https://api.mainnet-beta.solana.com",
     "programId": "HyjRRsY22B6WBYqUH44ztH2J77E7kMNQ4A24rYcVzQ7X",
     "test": true,
-    "pools": [],
+    "pools": [
+      {
+        "symbol": "SPY",
+        "tokenSymbol": "SPYx",
+        "id": 1,
+        "mint": "DbY2ecsnpseWWtfCFeChGN88CruVqxx9mZ1s7NcySgFx",
+        "mainnetMint": "XsoCS1TfEyfFhfvj8EtZ528L3CaKBDBRqRapnBbDF2W",
+        "pool": "7EfW9acZvE9NQWLYop2dcgdDLxp8um7QdRPXuTd9Vc7A"
+      }
+    ],
     "demoWallets": []
   }
 }
