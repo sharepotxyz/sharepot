@@ -22,6 +22,7 @@ import { getAssociatedTokenAddressSync, createAssociatedTokenAccountIdempotentIn
 import { CHAIN_KEY, NET, POOLS, RPC, cfg, conn, dataDir, eventsOfLogs, programId, readDays, readPool, tokenProgramOf } from "./chain.mjs";
 import { sourcesFor } from "./sources.mjs";
 import { clientNet } from "./client-net.mjs";
+import { cancelGross } from "./cancel-fee.mjs";
 import { sendSigned } from "../tx.mjs";
 import { notify } from "../notify.mjs";
 
@@ -63,6 +64,8 @@ const SITES = POOLS.map((pool) => {
 });
 const BY_SYMBOL = new Map(SITES.map((s) => [s.pool.symbol, s]));
 const BY_ADDRESS = new Map(SITES.map((s) => [s.pool.address.toLowerCase(), s]));
+// each pool's entry fee rate, for the "fee" a cancel kept (refreshed whenever the days view reads the pool)
+for (const S of SITES) readPool(S.pool).then((p) => { S.feeBps = p.feeBps; }).catch(() => {});
 const siteFor = (url) => {
   const a = (url.searchParams.get("pool") ?? "").toLowerCase();
   if (a) return BY_ADDRESS.get(a) ?? null;
@@ -140,6 +143,7 @@ async function days(S) {
 async function readDaysView(S) {
   const { pool, events } = S;
   const st = await readPool(pool), now = Date.now() / 1000;
+  S.feeBps = st.feeBps;
   const first = Math.max(1, st.lastScheduled - DAYS_SHOWN + 1), ds = [];
   for (let d = first; d <= st.lastScheduled; d++) ds.push(d);
   const eps = (await readDays(pool, ds)).filter(Boolean);
@@ -165,14 +169,16 @@ async function readDaysView(S) {
 
 // ---------- activity ----------
 const USER_EVENTS = new Set(["DepositRequested", "DepositCancelled", "RedeemRequested", "EntryBooked", "Claimed"]);
-/** One wallet's rows in every pool (each row names its pool by address, lower-cased like the Base site's keys: the
- *  pages only use it to match rows to pools), and per pool what it put in and took out. */
+/** One wallet's rows in every pool (each row names its pool by its base58 address as is: Solana addresses are
+ *  case-sensitive, so the pages lower-case both sides when they match rows to pools), and per pool what it put in
+ *  and took out. */
 function activity(addr) {
   const pools = {}, rows = [];
   for (const S of SITES) {
-    const pool = S.pool.address.toLowerCase();
+    const pool = S.pool.address;
     const mine = S.events.filter((r) => USER_EVENTS.has(r.ev) && r.a.user === addr).map((r) => ({ sym: S.pool.symbol, pool, ev: r.ev, ts: r.ts, tx: r.tx, day: Number(r.a.day), tier: Number(r.a.tier),
-      amount: r.a.amount ?? null, shares: r.a.shares ?? null, tokens: r.ev === "DepositCancelled" ? r.a.refund ?? null : r.a.tokens ?? null }));
+      amount: r.ev === "DepositCancelled" ? cancelGross(r.a.refund, S.feeBps, addr === TREASURY) : r.a.amount ?? null,
+      shares: r.a.shares ?? null, tokens: r.ev === "DepositCancelled" ? r.a.refund ?? null : r.a.tokens ?? null }));
     const sum = (ev, f) => mine.filter((r) => r.ev === ev).reduce((s, r) => s + BigInt(r[f] ?? 0), 0n);
     pools[pool] = { symbol: S.pool.symbol, retired: false, deposited: sum("DepositRequested", "amount").toString(), withdrawn: (sum("Claimed", "tokens") + sum("DepositCancelled", "tokens")).toString() };
     rows.push(...mine);
@@ -187,7 +193,18 @@ const faucet = cfg.test && faucetKey && fs.existsSync(faucetKey) ? Keypair.fromS
 const faucetConn = process.env.FAUCET_RPC && process.env.FAUCET_RPC !== RPC ? new Connection(process.env.FAUCET_RPC, "confirmed") : conn;
 let fDay = "", fToday = 0; const fAddr = new Set(), fIp = new Map();
 let fSending = Promise.resolve();
+// Cross-site guard for the two POSTs (black-box 12-01): any page elsewhere could make its visitors' browsers send a
+// "simple" text/plain POST here (no CORS preflight) and claim the faucet for an attacker with each visitor's IP. Only
+// JSON bodies are taken (a cross-site JSON POST needs a preflight, which this server never grants), and an Origin, when
+// a browser sends one, must be this site's own (or the local host for tests). Scripts without an Origin still work.
+const SITE_ORIGIN = process.env.SITE_ORIGIN ?? "https://solana.sharepot.xyz";
+const crossSite = (req) => {
+  if (!/^application\/json\b/i.test(String(req.headers["content-type"] ?? ""))) return true;
+  const o = req.headers.origin;
+  return o != null && o !== SITE_ORIGIN && o !== `http://${req.headers.host}`;
+};
 async function faucetClaim(req, res) {
+  if (crossSite(req)) return json(res, 403, { error: "send JSON from this site" });
   if (!faucet) return json(res, 403, { error: `no faucet on ${cfg.name ?? NET}` });
   const day = new Date().toISOString().slice(0, 10); if (day !== fDay) { fDay = day; fToday = 0; fAddr.clear(); fIp.clear(); }
   let address; try { address = String(JSON.parse(await readBody(req)).address); } catch { return json(res, 400, { error: "body must be {\"address\": \"<base58>\"}" }); }
@@ -226,6 +243,7 @@ async function faucetClaim(req, res) {
 const FEEDBACK = path.join(DATA, "perp", CHAIN_KEY, "feedback.jsonl");
 let fbDay = "", fbToday = 0; const fbIp = new Map();
 async function feedback(req, res) {
+  if (crossSite(req)) return json(res, 403, { error: "send JSON from this site" });
   const day = new Date().toISOString().slice(0, 10); if (day !== fbDay) { fbDay = day; fbToday = 0; fbIp.clear(); }
   const ip = clientNet(clientIp(req)); fbIp.set(ip, (fbIp.get(ip) ?? 0) + 1);   // an IPv6 client counts as its /64
   if (fbIp.get(ip) > 5 || fbToday >= 200) return json(res, 429, { error: "too much feedback from this network today; email hello@sharepot.xyz instead" });

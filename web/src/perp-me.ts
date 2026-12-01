@@ -63,7 +63,7 @@ async function load() {
     const vs = await Promise.all(ALL_POOLS.map(async (pool) => {
       const key = pool.address.toLowerCase();
       const [st, d] = await Promise.all([loadState(pool), api<{ days: LedgerDay[] }>(`/days?pool=${key}`).catch(() => ({ days: [] as LedgerDay[] }))]);
-      const exitDays = rows.filter((r) => r.pool === key && r.ev === "RedeemRequested").map((r) => r.day);
+      const exitDays = rows.filter((r) => r.pool.toLowerCase() === key && r.ev === "RedeemRequested").map((r) => r.day);
       return { pool, st, mine: await loadMine(st, who as Address, exitDays), days: Array.isArray(d?.days) ? d.days : [] };
     }));
     if (who !== viewing()) return;   // another wallet meanwhile
@@ -84,7 +84,7 @@ const why = (s: string) => (s ? `<div class="note pwhy">${esc(s)}</div>` : "");
 
 /** One pool's ledger and, per tier, the exact result from the wallet's cash flows. */
 function ledgerOf(v: PoolView, rows: Row[]) {
-  const key = v.pool.address.toLowerCase(), mine = rows.filter((r) => r.pool === key);
+  const key = v.pool.address.toLowerCase(), mine = rows.filter((r) => r.pool.toLowerCase() === key);
   // what each filled exit paid or will pay after its fee: its withdrawal once withdrawn, else what claim() pays now
   const exitsNet = new Map<string, bigint>();
   for (const r of mine) if (r.ev === "Claimed" && r.tokens && r.tokens !== "0") exitsNet.set(`${r.day}:${r.tier}`, BigInt(r.tokens));
@@ -146,7 +146,7 @@ function render() {
   hist = [];
   const add = (h: Omit<H, "hay">) => hist.push({ ...h, hay: norm([fmtTime(h.ts), dateKeys(h.ts), h.v.pool.tokenSymbol, plain(label(h.v, h.tier)), plain(h.what), plain(h.detail), h.tx ?? ""].join(" ")) });
   for (const r of rows) {
-    const v = byPool.get(r.pool); if (!v) continue;
+    const v = byPool.get(r.pool.toLowerCase()); if (!v) continue;
     const T = esc(v.pool.tokenSymbol), n = (x: string | null) => tok(BigInt(x ?? "0"));
     const detail = r.ev === "DepositRequested" ? `${n(r.amount)} ${T}`
       : r.ev === "DepositCancelled" ? pt("me.d.cancel", { n: `${n(r.tokens)} ${T}`, fee: plainTok(BigInt(r.amount ?? "0") - BigInt(r.tokens ?? "0")) })

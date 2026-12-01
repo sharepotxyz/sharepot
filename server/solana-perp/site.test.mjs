@@ -92,3 +92,16 @@ test("feedback: five a day per IPv6 /64 (and per IPv4 address)", async () => {
   assert.equal((await say("203.0.113.9")).status, 429);
   assert.equal((await say("203.0.113.10")).status, 200);
 });
+
+test("faucet and feedback refuse a cross-site simple POST (text/plain) and a foreign Origin, before any limit counts", async () => {
+  const raw = (p, headers, body) => fetch(base + p, { method: "POST", headers: { "cf-connecting-ip": "198.51.100.77", ...headers }, body, signal: inFlight.signal }).then((r) => r.status);
+  const addr = JSON.stringify({ address: Keypair.generate().publicKey.toBase58() });
+  assert.equal(await raw("/api/faucet", { "content-type": "text/plain" }, addr), 403, "text/plain body was taken as JSON");
+  assert.equal(await raw("/api/faucet", { "content-type": "application/x-www-form-urlencoded" }, addr), 403);
+  assert.equal(await raw("/api/faucet", { "content-type": "application/json", origin: "https://evil.example" }, addr), 403, "a foreign Origin was accepted");
+  assert.equal(await raw("/api/feedback", { "content-type": "text/plain" }, JSON.stringify({ message: "cross-site note" })), 403);
+  assert.equal(await raw("/api/feedback", { "content-type": "application/json", origin: "https://evil.example" }, JSON.stringify({ message: "cross-site note" })), 403);
+  // this site's own Origin and no Origin (scripts) still reach the normal checks
+  assert.equal(await raw("/api/feedback", { "content-type": "application/json", origin: "https://solana.sharepot.xyz" }, JSON.stringify({ message: "same-site note" })), 200);
+  assert.equal(await raw("/api/feedback", { "content-type": "application/json" }, JSON.stringify({ message: "script note" })), 200);
+});
