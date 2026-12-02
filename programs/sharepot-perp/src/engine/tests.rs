@@ -1350,3 +1350,201 @@ fn skip_rolls_exits_too() {
     assert_eq!(w.pool.tiers[LONG2 as usize].held, 0);
     w.assert_backed();
 }
+
+// ---------------------------------------------------------------------------------------- user lead (12-03)
+
+const VAULT_A: U = 13;
+const VAULT_B: U = 14;
+const LEAD: i64 = 1_800;
+
+fn with_lead(fee_bps: u16) -> World {
+    let mut w = World::new(fee_bps, 0);
+    w.mint(VAULT_A, 1_000_000 * ONEU);
+    w.mint(VAULT_B, 1_000_000 * ONEU);
+    engine::configure(&mut w.pool, &key(ADMIN), Setting::UserLead(LEAD)).unwrap();
+    engine::configure(&mut w.pool, &key(ADMIN), Setting::Vaults([key(VAULT_A), key(VAULT_B)])).unwrap();
+    w
+}
+
+/// Inside the lead window an ordinary user's entry, cancel and exit are all refused (not moved to the next day);
+/// one second earlier they are taken for the day; a registered vault is taken until the real cutoff.
+#[test]
+fn user_lead_refuses_users_inside_the_window_for_all_three_requests() {
+    let mut w = with_lead(10);
+    let d1 = w.dep(ALICE, LONG2, 100 * ONE).unwrap();
+    w.dep(VAULT_A, HEDGE, 100 * ONE).unwrap();
+    w.close(d1, P100);
+    w.credit(ALICE, LONG2).unwrap();
+    w.credit(VAULT_A, HEDGE).unwrap();
+    let c2 = w.cutoff(2);
+    // one second before the window: all three are taken for day 2
+    w.warp(c2 - LEAD - 1);
+    assert_eq!(w.dep(ALICE, LONG2, 10 * ONE).unwrap(), 2);
+    assert_eq!(w.cancel(ALICE, LONG2, 5 * ONE).unwrap(), 5 * ONE - 5 * ONE / 1_000);
+    assert_eq!(w.red(ALICE, LONG2, 1).unwrap(), 2);
+    // inside the window (from cutoff − lead to the cutoff): refused, nothing changes
+    for t in [c2 - LEAD, c2 - 1] {
+        w.warp(t);
+        let before = (w.bal(ALICE), w.vault, w.pending(ALICE, LONG2), w.shares_of(ALICE, LONG2));
+        assert_err!(w.dep(ALICE, LONG2, 10 * ONE), UserWindowClosed);
+        assert_err!(w.cancel(ALICE, LONG2, 0), UserWindowClosed);
+        assert_err!(w.red(ALICE, LONG2, 1), UserWindowClosed);
+        assert_err!(w.dep(BOB, SHORT1, 10 * ONE), UserWindowClosed); // a first request too
+        assert_eq!(before, (w.bal(ALICE), w.vault, w.pending(ALICE, LONG2), w.shares_of(ALICE, LONG2)));
+        // the vaults are not affected
+        assert_eq!(w.dep(VAULT_A, HEDGE, 10 * ONE).unwrap(), 2);
+        assert!(w.cancel(VAULT_A, HEDGE, ONE).is_ok());
+        assert_eq!(w.red(VAULT_A, HEDGE, 1).unwrap(), 2);
+        assert_eq!(w.dep(VAULT_B, LONG2, ONE).unwrap(), 2);
+    }
+    // at the cutoff the day is next day's: users are taken again (for day 3)
+    w.warp(c2);
+    assert_eq!(w.dep(ALICE, LONG2, 10 * ONE).unwrap(), 3);
+    w.assert_backed();
+}
+
+/// A vault removed from the list is an ordinary user again; an empty slot never matches.
+#[test]
+fn user_lead_follows_the_vault_list() {
+    let mut w = with_lead(0);
+    let c1 = w.cutoff(1);
+    w.warp(c1 - 10);
+    w.dep(VAULT_A, HEDGE, ONE).unwrap();
+    engine::configure(&mut w.pool, &key(ADMIN), Setting::Vaults([Pubkey::default(), key(VAULT_B)])).unwrap();
+    assert_err!(w.dep(VAULT_A, HEDGE, ONE), UserWindowClosed);
+    assert!(!engine::is_vault(&w.pool, &Pubkey::default()));
+    w.dep(VAULT_B, HEDGE, ONE).unwrap();
+    // lead 0: everyone until the cutoff (the pre-12-03 behaviour)
+    engine::configure(&mut w.pool, &key(ADMIN), Setting::UserLead(0)).unwrap();
+    w.dep(VAULT_A, HEDGE, ONE).unwrap();
+    w.dep(ALICE, HEDGE, ONE).unwrap();
+}
+
+#[test]
+fn configure_user_lead_and_vaults_admin_only_and_bounded() {
+    let mut w = World::new(0, 0);
+    for who in [OPERATOR, GUARDIAN, TREASURY, ALICE] {
+        assert_err!(engine::configure(&mut w.pool, &key(who), Setting::UserLead(60)), NotAdmin);
+        assert_err!(engine::configure(&mut w.pool, &key(who), Setting::Vaults([key(who), Pubkey::default()])), NotAdmin);
+    }
+    assert_err!(engine::configure(&mut w.pool, &key(ADMIN), Setting::UserLead(-1)), BadConfig);
+    assert_err!(engine::configure(&mut w.pool, &key(ADMIN), Setting::UserLead(MAX_USER_LEAD_SECS + 1)), BadConfig);
+    assert_err!(engine::configure(&mut w.pool, &key(ADMIN), Setting::Vaults([key(VAULT_A), key(VAULT_A)])), BadConfig);
+    assert_eq!(w.pool.user_lead_secs, 0);
+    assert_eq!(w.pool.vaults, [Pubkey::default(); MAX_VAULTS]);
+    engine::configure(&mut w.pool, &key(ADMIN), Setting::UserLead(MAX_USER_LEAD_SECS)).unwrap();
+    engine::configure(&mut w.pool, &key(ADMIN), Setting::Vaults([Pubkey::default(), Pubkey::default()])).unwrap();
+    engine::configure(&mut w.pool, &key(ADMIN), Setting::Vaults([key(VAULT_A), Pubkey::default()])).unwrap();
+    assert_eq!(w.pool.user_lead_secs, 3_600);
+    assert_eq!(w.pool.vaults, [key(VAULT_A), Pubkey::default()]);
+}
+
+/// The Pool layout before 2026-12-03, field by field (copied from state.rs at 79e8200).
+#[derive(AnchorSerialize, AnchorDeserialize, Clone, Default, Debug)]
+struct PoolV1 {
+    id: u64,
+    mint: Pubkey,
+    vault: Pubkey,
+    admin: Pubkey,
+    operator: Pubkey,
+    guardian: Pubkey,
+    treasury: Pubkey,
+    fee_bps: u16,
+    funding_bps: u16,
+    max_move_bps: u16,
+    dispute_window_secs: i64,
+    paused: bool,
+    hedge_tier: u8,
+    n_tiers: u8,
+    tiers: [Tier; MAX_TIERS],
+    last_scheduled: u64,
+    last_cutoff: i64,
+    last_settled: u64,
+    last_value: u64,
+    open_epoch: u64,
+    dust: u128,
+    pooled: u128,
+    skip_run: u64,
+    fee_shares: u128,
+    fee_gen: u32,
+    bump: u8,
+    vault_bump: u8,
+}
+
+fn v1_bytes(p: &PoolV1) -> Vec<u8> {
+    use anchor_lang::Discriminator;
+    let mut out = Pool::DISCRIMINATOR.to_vec();
+    p.serialize(&mut out).unwrap();
+    out
+}
+
+#[test]
+fn migrate_reads_the_old_layout_and_keeps_every_field() {
+    let k = |b: u8| Pubkey::new_from_array([b; 32]);
+    let mut tiers = [Tier::default(); MAX_TIERS];
+    for (i, t) in tiers.iter_mut().enumerate() {
+        *t = Tier { c: i as u8 + 1, is_long: i % 2 == 0, gen: 7 + i as u32, held: 1_000 + i as u128, shares: (1u128 << 100) + i as u128 };
+    }
+    let old = PoolV1 {
+        id: 0x0102_0304_0506_0708,
+        mint: k(11),
+        vault: k(12),
+        admin: k(13),
+        operator: k(14),
+        guardian: k(15),
+        treasury: k(16),
+        fee_bps: 17,
+        funding_bps: 18,
+        max_move_bps: 1_900,
+        dispute_window_secs: -20,
+        paused: true,
+        hedge_tier: 2,
+        n_tiers: 5,
+        tiers,
+        last_scheduled: 21,
+        last_cutoff: 22_000_000_000,
+        last_settled: 23,
+        last_value: u64::MAX - 24,
+        open_epoch: 25,
+        dust: u128::MAX - 26,
+        pooled: 27,
+        skip_run: 28,
+        fee_shares: 29 << 90,
+        fee_gen: 30,
+        bump: 31,
+        vault_bump: 32,
+    };
+    let bytes = v1_bytes(&old);
+    assert_eq!(bytes.len(), POOL_V1_LEN, "the old layout is the new one minus the appended fields");
+    let p = engine::read_v1_pool(&bytes).unwrap();
+    assert_eq!(
+        (p.id, p.mint, p.vault, p.admin, p.operator, p.guardian, p.treasury),
+        (old.id, old.mint, old.vault, old.admin, old.operator, old.guardian, old.treasury)
+    );
+    assert_eq!(
+        (p.fee_bps, p.funding_bps, p.max_move_bps, p.dispute_window_secs, p.paused, p.hedge_tier, p.n_tiers),
+        (old.fee_bps, old.funding_bps, old.max_move_bps, old.dispute_window_secs, old.paused, old.hedge_tier, old.n_tiers)
+    );
+    assert_eq!(p.tiers, old.tiers);
+    assert_eq!(
+        (p.last_scheduled, p.last_cutoff, p.last_settled, p.last_value, p.open_epoch, p.dust, p.pooled, p.skip_run),
+        (old.last_scheduled, old.last_cutoff, old.last_settled, old.last_value, old.open_epoch, old.dust, old.pooled, old.skip_run)
+    );
+    assert_eq!((p.fee_shares, p.fee_gen, p.bump, p.vault_bump), (old.fee_shares, old.fee_gen, old.bump, old.vault_bump));
+    assert_eq!((p.user_lead_secs, p.vaults), (0, [Pubkey::default(); MAX_VAULTS]));
+    // what migrate_pool leaves in the account: the old bytes, then zeros; it reads back as the same pool
+    let mut grown = bytes.clone();
+    grown.resize(POOL_LEN, 0);
+    let q = Pool::try_deserialize(&mut &grown[..]).unwrap();
+    assert_eq!(format!("{q:?}"), format!("{p:?}"));
+    let mut again = Vec::new();
+    q.try_serialize(&mut again).unwrap();
+    assert_eq!(again, grown);
+    // refusals: a pool of the current size, another account type, a truncated or odd size
+    assert_err!(engine::read_v1_pool(&grown), AlreadyMigrated);
+    let mut wrong = bytes.clone();
+    wrong[0] ^= 1;
+    assert_err!(engine::read_v1_pool(&wrong), WrongPool);
+    assert_err!(engine::read_v1_pool(&bytes[..bytes.len() - 1]), BadState);
+    assert_err!(engine::read_v1_pool(&bytes[..4]), WrongPool);
+}

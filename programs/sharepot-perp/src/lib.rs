@@ -15,6 +15,10 @@
 //!   becomes hedge-tier shares of the treasury; the treasury pays no fee.
 //! * Each tier is accounted as a pool with shares, so a settlement touches the tiers, never positions.
 //! * All rounding is down; remainders stay in the vault (`dust`), so the pool never pays out more than it holds.
+//! * User lead (2026-12-03): ordinary users' entries, cancels and exits for a day stop `user_lead_secs` before its
+//!   cutoff (refused with UserWindowClosed, not moved to the next day); the pool's `vaults` (the SharePot vaults'
+//!   Authorities) may request until the cutoff, so no user money moves while the vaults decide their entries.
+//!   Pools created before that are grown in place by the admin's `migrate_pool`.
 //!
 //! The money logic lives in `engine` (tested natively, any clock) and follows evm/src/SharePotPerp.sol (Base).
 //! Differences from the Solidity version, all forced by Solana's account model:
@@ -105,9 +109,45 @@ pub mod sharepot_perp {
             ConfigChange::DisputeWindow(s) => Setting::DisputeWindow(s),
             ConfigChange::Paused(p) => Setting::Paused(p),
             ConfigChange::Admin(a) => Setting::Admin(a),
+            ConfigChange::UserLead(s) => Setting::UserLead(s),
+            ConfigChange::Vaults(v) => Setting::Vaults(v),
         };
         engine::configure(&mut ctx.accounts.pool, &ctx.accounts.signer.key(), s)?;
         emit!(ConfigChanged { pool: ctx.accounts.pool.key() });
+        Ok(())
+    }
+
+    /// Admin: grows a Pool account created before `user_lead_secs` / `vaults` were appended to the current size
+    /// (the admin pays the extra rent) with those fields zero (no user lead, no vaults). Refused (AlreadyMigrated)
+    /// on a pool that already has the current size.
+    pub fn migrate_pool(ctx: Context<MigratePool>) -> Result<()> {
+        let ai = ctx.accounts.pool.to_account_info();
+        require_keys_eq!(*ai.owner, crate::ID, PerpError::WrongPool);
+        let old = {
+            let data = ai.try_borrow_data()?;
+            engine::read_v1_pool(&data)?
+        };
+        require_keys_eq!(old.admin, ctx.accounts.admin.key(), PerpError::NotAdmin);
+        let need = Rent::get()?.minimum_balance(POOL_LEN);
+        let have = ai.lamports();
+        if need > have {
+            anchor_lang::system_program::transfer(
+                CpiContext::new(
+                    ctx.accounts.system_program.key(),
+                    anchor_lang::system_program::Transfer { from: ctx.accounts.admin.to_account_info(), to: ai.clone() },
+                ),
+                need - have,
+            )?;
+        }
+        ai.resize(POOL_LEN)?;
+        {
+            let mut data = ai.try_borrow_mut_data()?;
+            data[POOL_V1_LEN..].fill(0);
+        }
+        // the grown account reads back as the same pool with the new fields at their defaults
+        let p = Pool::try_deserialize(&mut &ai.try_borrow_data()?[..])?;
+        require!(p.admin == old.admin && p.user_lead_secs == 0 && p.vaults == [Pubkey::default(); MAX_VAULTS], PerpError::BadState);
+        emit!(PoolMigrated { pool: ai.key(), from_len: POOL_V1_LEN as u32, to_len: POOL_LEN as u32 });
         Ok(())
     }
 
@@ -361,6 +401,10 @@ pub enum ConfigChange {
     DisputeWindow(i64),
     Paused(bool),
     Admin(Pubkey),
+    /// Seconds before each cutoff at which ordinary users' requests stop (0..=3600).
+    UserLead(i64),
+    /// The privileged requesters (vault Authorities); Pubkey::default() = empty slot.
+    Vaults([Pubkey; MAX_VAULTS]),
 }
 
 // ------------------------------------------------------------------------------------------------------ accounts
@@ -387,6 +431,16 @@ pub struct PoolSigner<'info> {
     #[account(mut, seeds = [b"pool", pool.mint.as_ref(), pool.id.to_le_bytes().as_ref()], bump = pool.bump)]
     pub pool: Box<Account<'info, Pool>>,
     pub signer: Signer<'info>,
+}
+
+#[derive(Accounts)]
+pub struct MigratePool<'info> {
+    /// CHECK: an older, shorter Pool account: owner, discriminator, size and admin are checked in the handler.
+    #[account(mut)]
+    pub pool: UncheckedAccount<'info>,
+    #[account(mut)]
+    pub admin: Signer<'info>,
+    pub system_program: Program<'info, System>,
 }
 
 #[derive(Accounts)]
@@ -514,6 +568,8 @@ pub struct PoolCreated { pub pool: Pubkey, pub mint: Pubkey, pub id: u64 }
 #[event]
 pub struct ConfigChanged { pub pool: Pubkey }
 #[event]
+pub struct PoolMigrated { pub pool: Pubkey, pub from_len: u32, pub to_len: u32 }
+#[event]
 pub struct Scheduled { pub pool: Pubkey, pub day: u64, pub cutoff: i64 }
 #[event]
 pub struct Rescheduled { pub pool: Pubkey, pub day: u64, pub cutoff: i64 }
@@ -579,4 +635,6 @@ pub enum PerpError {
     #[msg("arithmetic overflow")] MathOverflow,
     #[msg("token not supported: it has an active transfer hook")] UnsupportedMint,
     #[msg("account belongs to another pool or program")] WrongPool,
+    #[msg("requests for this day are closed: the vaults are deciding their entries (try after the close)")] UserWindowClosed,
+    #[msg("this pool already has the current layout")] AlreadyMigrated,
 }

@@ -309,6 +309,41 @@ describe("sharepot-perp: daily-settled long/short pool paid in the stock token",
     assert.approximately(await tokensOf(treasury.publicKey, HEDGE), T / 100, 2);
   });
 
+  it("user lead (12-03): admin-only, bounded; inside it users' entries, cancels and exits are refused, a registered vault's are not", async () => {
+    const LEAD = 15;
+    const conf = (signer: Keypair, change: any) =>
+      program.methods.configure(change).accountsPartial({ pool, signer: signer.publicKey }).signers(signer === admin ? [] : [signer]).rpc();
+    await expectErr(conf(operator, { userLead: { 0: new BN(LEAD) } }), "NotAdmin");
+    await expectErr(conf(alice, { vaults: { 0: [alice.publicKey, PublicKey.default] } }), "NotAdmin");
+    await expectErr(conf(admin, { userLead: { 0: new BN(-1) } }), "BadConfig");
+    await expectErr(conf(admin, { userLead: { 0: new BN(3601) } }), "BadConfig");
+    await expectErr(conf(admin, { vaults: { 0: [dave.publicKey, dave.publicKey] } }), "BadConfig");
+    await conf(admin, { userLead: { 0: new BN(LEAD) } });
+    await conf(admin, { vaults: { 0: [dave.publicKey, PublicKey.default] } }); // dave stands in for a vault's Authority
+    let p = await fetchPool();
+    assert.equal(p.userLeadSecs.toNumber(), LEAD);
+    assert.ok(p.vaults[0].equals(dave.publicKey) && p.vaults[1].equals(PublicKey.default));
+    const d = await schedule((await now()) + LEAD + 12);
+    await deposit(alice, LONG2, 2 * T, d); // before the window: taken
+    await sleepUntil((await fetchDay(d)).cutoff.toNumber() - LEAD - 1);
+    // inside the window: refused, not moved to the next day
+    await expectErr(deposit(alice, LONG2, T, d), "UserWindowClosed");
+    await expectErr(cancel(alice, LONG2, 0, d), "UserWindowClosed");
+    await expectErr(redeem(bob, HEDGE, new BN(1), d), "UserWindowClosed");
+    // the registered vault: all three still taken for this day
+    await deposit(dave, HEDGE, T, d);
+    await cancel(dave, HEDGE, T / 2, d);
+    await redeem(dave, HEDGE, new BN(1), d);
+    const day = await fetchDay(d);
+    assert.equal(Number(day.batches[LONG2][0].depIn), 2 * T);
+    assert.equal(Number(day.batches[HEDGE][0].depIn), T / 2);
+    await closeNow(d, V(105));
+    await conf(admin, { userLead: { 0: new BN(0) } });
+    await conf(admin, { vaults: { 0: [PublicKey.default, PublicKey.default] } });
+    p = await fetchPool();
+    assert.equal(p.userLeadSecs.toNumber(), 0);
+  });
+
   it("the vault always covers what the tiers hold plus the dust", async () => {
     const p = await fetchPool();
     const held = p.tiers.reduce((s: number, x: any) => s + Number(x.held), 0);
