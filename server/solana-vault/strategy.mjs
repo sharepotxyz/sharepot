@@ -35,9 +35,16 @@
 //  * The desk quotes the live price: last close × (live price / last official close), from a live price at most
 //    VAULT_LIVE_MAX_AGE_SECS old while the market is open (the last session's final price while it is closed), and
 //    only inside the program's ±trade bound of the last close; without one the vault does not trade (and says why).
+//  * The program (SPEC.md, Deviations 9–17) counts only the vault's books — min(ledger, balance), gifts are not in
+//    them — and lets only its own part trade or enter (net of what it owes and of members' unpriced deposits): a
+//    deposit is traded or entered after the close that prices it. The stable vault buys only with hedge_buy (straight
+//    into its hedge). Desk trades of one perp day are capped (turnoverLeft); the keeper sizes every trade under the
+//    cap (fitTurnover) and alerts when what it needed did not fit. Pricing has a virtual holder (VS shares, VA USDC).
 
 export const STABLE = 0, STOCK = 1;
 export const BPS = 10_000n;
+/** The program's virtual holder (state.rs VIRTUAL_SHARES / VIRTUAL_USD): VS shares and VA raw USDC in every price. */
+export const VS = 1_000_000n, VA = 1n;
 export const DEFAULTS = Object.freeze({ enterBps: 2000n, exitBps: 500n, streakCloses: 3, topUpBps: 12_500n, minTokens: 10_000n, reserveBps: 100n, inBps: 100n, bandBps: 500n });
 /** The fewest tokens in its tier that make a vault "in": inBps of its NAV, and never below minTokens. */
 export const inMinOf = (navUsd, value, m, cfg = DEFAULTS) => maxB(cfg.minTokens, navUsd > 0n ? tokensOfUsd((navUsd * cfg.inBps) / BPS, value, m, false) : 0n);
@@ -324,6 +331,33 @@ export function deskValue({ lastValue, live, wallNow, maxAgeSecs = 120 }) {
   const value = (big(lastValue) * p) / c;
   return { value, movePct: Math.round((Number(p - c) / Number(c)) * 10_000) / 100 };
 }
+/** What `redShares` of `totalShares` are paid at a close with NAV `nav` (engine.rs close_day, the virtual holder). */
+export const payoutOf = (redShares, nav, totalShares) => (redShares > 0n && totalShares > 0n && nav >= 0n ? (redShares * (nav + VA)) / (totalShares + VS) : 0n);
+
+/**
+ * USDC the vault's desk trades may still move in the current perp day (engine.rs turnover_left): last NAV ×
+ * turnover_bps / 10 000, plus the member flows priced at the last close when that close is the pool's last settled
+ * day, minus what was traded since that day settled. `v` = normVault (lastNav, turnoverBps, lastPricedDay,
+ * lastFlowUsd, turnoverDay, turnoverUsed), `lastSettled` = pool.last_settled.
+ */
+export function turnoverLeft(v, lastSettled) {
+  const used = v.turnoverDay === lastSettled ? big(v.turnoverUsed) : 0n;
+  const flows = v.lastPricedDay === lastSettled ? big(v.lastFlowUsd) : 0n;
+  const left = (big(v.lastNav) * BigInt(v.turnoverBps)) / BPS + flows - used;
+  return left > 0n ? left : 0n;
+}
+/** The USDC a quote counts against the cap: a purchase all of it; a sale what it brings beyond the USDC the vault is
+ *  short of for its members (`short` = owed + pending − held, ≥ 0: that part is exempt). */
+export const countedOf = (q, short = 0n) => (q.buy ? q.usdc : maxB(0n, q.usdc - maxB(short, 0n)));
+/** `q` made to fit what the cap leaves (`left`), at the desk's `value`: { q } unchanged, { q: smaller, capped } or
+ *  { q: null, capped } when nothing (above dust) fits. */
+export function fitTurnover(q, left, short, value, m, minTokens = DEFAULTS.minTokens) {
+  if (countedOf(q, short) <= left) return { q, capped: false };
+  // a sale is paid ceil(usd): one raw unit less keeps it inside
+  const smaller = q.buy ? buyForUsdc(left, value, m, minTokens) : sellQuote(minB(q.stock, tokensOfUsd(maxB(left + maxB(short, 0n) - 1n, 0n), value, m, false)), value, m, minTokens);
+  return { q: smaller && countedOf(smaller, short) <= left ? smaller : null, capped: true };
+}
+
 /** Why a quote at the desk's value is refused by the program's bound, for the plan (null when it fits). */
 export function boundNote(q, v, lastValue, movePct) {
   if (!q || withinBound(q, v, lastValue)) return null;

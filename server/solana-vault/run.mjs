@@ -23,6 +23,10 @@
 //      VAULT_GAP_MARGIN_SECS) the gap's own sends come right after the housekeeping they need (before the history and
 //      anything slow): it reads the final queue, decides, sends the perp requests (and the stable vault's purchase, at
 //      the live price, in the same transaction as its hedge entry), writes the plan with final: true and publishes it.
+// Money is counted on the vault's books (vchain booksOf: min(ledger, balance), gifts ignored), and only its own part
+// (net of what it owes and of unpriced deposits) trades or enters, as the program requires (SPEC.md, Deviations
+// 9–17). Every desk trade is sized under the program's turnover cap; a trade that did not fit alerts once per perp
+// day. The stable vault buys only with hedge_buy; the keeper never cancels an entry (the admin's only).
 // Alerts (server/notify.mjs, keys per network): a run failing for VAULT_FAIL_ALERT_SECS (a run stopped at its deadline
 // counts), a failure inside the gap (at once), a gap that ends with an intended request not sent (missed close), the
 // keeper's SOL below VAULT_KEEPER_MIN_SOL, an empty gap (user lead ≤ margin), insolvency, a failed publish.
@@ -34,7 +38,7 @@ import { CHAIN_KEY, NET, State, chainNow, conn, currentDay, dataDir, fillingDay,
 import { sourcesFor } from "../solana-perp/sources.mjs";
 import { firstLine, withRetry } from "../retry.mjs";
 import { notify, notifyFlush } from "../notify.mjs";
-import { KIND_NAMES, STABLE, STOCK, VAULTS_ON, authAddr, balanceOf, readVault, readVdays, vaultIxs } from "./vchain.mjs";
+import { KIND_NAMES, STABLE, STOCK, VAULTS_ON, authAddr, balanceOf, booksOf, readVault, readVdays, vaultIxs } from "./vchain.mjs";
 import { openDesk, restock, deskPays } from "./desk.mjs";
 import { parseConfig } from "./config.mjs";
 import { pushFiles, pushTarget } from "./push.mjs";
@@ -93,7 +97,7 @@ export async function snapshot(pool) {
       if (!v) return null;
       const auth = authAddr(v.address);
       const [pos, usdc, stock, vdays] = await Promise.all([positionOf(pool, auth, v.tier), balanceOf(v.usdcAccount), balanceOf(v.stockAccount), readVdays(v.address, v.openDays)]);
-      return { kind, v, auth, pos, usdc, stock, vdays: Object.fromEntries(v.openDays.map((d, i) => [d, vdays[i]])) };
+      return { kind, v, auth, pos, usdc, stock, b: booksOf(v, usdc, stock), vdays: Object.fromEntries(v.openDays.map((d, i) => [d, vdays[i]])) };
     } catch (e) { return { kind, error: noUrl(e) }; }
   }));
   return { now, st, vaults, failed: vaults.filter((V) => V?.error).map((V) => `${KIND_NAMES[V.kind]} read: ${V.error}`) };
@@ -219,6 +223,17 @@ async function quote(want, V, st, S, price) {
   const note = K.boundNote(q, V.v, st.lastValue, pv.movePct);
   return note ? { why: note } : { q, pv };
 }
+/** A quoted trade fitted under the day's turnover cap (`vv` = the vault's cap fields, as they will stand when it is
+ *  sent; `short` = USDC it is short of for its members, exempt). A trade that does not fit whole alerts once per
+ *  vault and perp day (no retry loop: what fits is traded, the rest waits for the next perp day). */
+function fitCap(pool, V, t, vv, st, short) {
+  const left = K.turnoverLeft(vv, st.lastSettled);
+  const f = K.fitTurnover(t.q, left, K.maxB(short, 0n), t.pv.value, V.v, 1n);
+  if (!f.capped) return t;
+  const why = `the day's desk-trade limit (turnover cap, ${Number(vv.turnoverBps) / 100}% of its NAV + the flows priced at the last close) leaves ${fmtUsd(left)}`;
+  notify(`${title(pool)}: the ${KIND_NAMES[V.kind]} vault's trade does not fit the day's limit`, `It needed to ${t.q.buy ? "buy" : "sell"} ${fmtTok(t.q.stock)} for ${fmtUsd(t.q.usdc)}; ${why}${f.q ? `: it trades ${fmtTok(f.q.stock)} for ${fmtUsd(f.q.usdc)} now and the rest after the next close` : ": it waits for the next close"}. The program enforces the limit (audit ②); raise it with the vault's configure Turnover (admin) only if this is expected. ${LOG_HINT}`, `vault-turnover-${CHAIN_KEY}-${pool.label}-${V.kind}-${st.lastSettled}`, 1440);
+  return f.q ? { q: f.q, pv: t.pv, capped: why } : { why };
+}
 const tradeLine = (q, pv) => `${q.buy ? "bought" : "sold"} ${fmtTok(q.stock)} for ${fmtUsd(q.usdc)} at the live price (${pv.movePct >= 0 ? "+" : ""}${pv.movePct}% on the last close)`;
 
 export async function closeVault(pool, S, V, keeper, b, { desk = null, price = null } = {}) {
@@ -232,9 +247,9 @@ export async function closeVault(pool, S, V, keeper, b, { desk = null, price = n
   const vds = due.map((d) => V.vdays[d]);
   if (vds.some((x) => !x)) throw new Error(`open vault day account missing among ${due.join(",")}`);
   const sum = (f) => vds.reduce((a, x) => a + x[f], 0n);
-  const nav = K.navAtClose({ usdcBalance: V.usdc, stockBalance: V.stock, pendingUsdc: v.pendingUsdc, pendingStock: v.pendingStock, owedUsdc: v.owedUsdc, posTokens: posTokensOf(st, V), value: st.lastValue, m: v });
+  const nav = K.navAtClose({ usdcBalance: V.b.usdcHeld, stockBalance: V.b.stockHeld, pendingUsdc: v.pendingUsdc, pendingStock: v.pendingStock, owedUsdc: v.owedUsdc, posTokens: posTokensOf(st, V), value: st.lastValue, m: v });
   if (nav < 0n || (v.totalShares > 0n && nav === 0n)) {
-    notify(`${title(pool)}: the ${KIND_NAMES[V.kind]} vault is INSOLVENT at day ${st.lastSettled}`, `NAV ${nav} (USDC raw): close_day refuses; members' requests wait. The admin's way out is a USDC top-up into ${v.usdcAccount}.`, `vault-insolvent-${CHAIN_KEY}-${pool.label}-${V.kind}`, 360);
+    notify(`${title(pool)}: the ${KIND_NAMES[V.kind]} vault is INSOLVENT at day ${st.lastSettled}`, `NAV ${nav} (USDC raw): close_day refuses; members' requests wait. The admin's way out is the vault's top_up instruction (admin key, Tokyo) for at least ${fmtUsd(-nav + 1n)}: USDC sent to ${v.usdcAccount} any other way is ignored by its books.`, `vault-insolvent-${CHAIN_KEY}-${pool.label}-${V.kind}`, 360);
     return `insolvent (NAV ${nav}): close refused, alert sent`;
   }
   const vix = await vaultIxs(pool, v), close = await vix.closeDay(st.lastSettled, due);
@@ -245,10 +260,12 @@ export async function closeVault(pool, S, V, keeper, b, { desk = null, price = n
   if (desk && price) {
     let t = null;
     try {
-      const owedAfter = v.owedUsdc + (v.totalShares > 0n ? (sum("redShares") * nav) / v.totalShares : 0n);
-      const after = { usdcOwn: V.usdc - owedAfter - (v.pendingUsdc - sum("depUsdc")), loose: V.stock - (v.pendingStock - sum("depStock")), inPool: posTokensOf(st, V) };
+      const owedAdd = K.payoutOf(sum("redShares"), nav, v.totalShares), owedAfter = v.owedUsdc + owedAdd, depUsd = sum("depUsdc") + K.usdOf(sum("depStock"), st.lastValue, v);
+      const after = { usdcOwn: V.b.usdcHeld - owedAfter - (v.pendingUsdc - sum("depUsdc")), loose: K.maxB(V.b.stockHeld - (v.pendingStock - sum("depStock")), 0n), inPool: posTokensOf(st, V) };
       const want = wantTrade(V, after, st.lastValue);
       if (want) t = await quote(want, V, st, S, price);
+      // the cap as it stands once this close is priced (its flows count; engine.rs close_day sets last_nav / last_flow_usd)
+      if (t?.q) t = fitCap(pool, V, t, { ...v, lastNav: nav + depUsd - owedAdd, lastFlowUsd: depUsd + owedAdd, lastPricedDay: st.lastSettled }, st, -after.usdcOwn);
     } catch (e) { log(pool, `${KIND_NAMES[V.kind]}: no trade with the close (${noUrl(e)})`); }
     if (t?.q) {
       try { return `${what} and ${tradeLine(t.q, t.pv)} in the same transaction (${await sendTrade(pool, V, desk, keeper, t.q, b, [], [close])})`; }
@@ -279,7 +296,7 @@ async function holdingsOf(pool, st, V, day, fill) {
 export async function tradeVault(pool, S, V, keeper, desk, fill, price, b) {
   const { st } = S, { v } = V;
   if (!st.lastValue) return null;
-  const loose = V.stock - v.pendingStock, usdcOwn = V.usdc - v.pendingUsdc - v.owedUsdc;
+  const loose = V.b.stockOwn, usdcOwn = V.b.usdcOwn;
   const h = V.kind === STOCK ? await holdingsOf(pool, st, V, 0, fill) : null;
   const want = wantTrade(V, { usdcOwn, loose, inPool: h ? h.now + h.queuedIn + h.unclaimed : 0n }, st.lastValue);
   if (!want) return usdcOwn < 0n ? `members are owed ${fmtUsd(-usdcOwn)} more than its USDC and it has no loose stock: the next gap frees it` : null;
@@ -287,7 +304,8 @@ export async function tradeVault(pool, S, V, keeper, desk, fill, price, b) {
   const what = V.kind === STABLE ? `sell its ${fmtTok(loose)} loose stock (the stable vault holds none)`
     : want.buy ? `buy stock with ${fmtUsd(want.usdc)} (half/half: its USDC is ahead of its stock by more than ${band})`
     : `sell ${fmtTok(want.stock)} loose stock (${usdcOwn < 0n ? `members are owed ${fmtUsd(-usdcOwn)} more than its USDC` : `half/half: its stock is ahead of its USDC by more than ${band}`})`;
-  const t = await quote(want, V, st, S, price);
+  let t = await quote(want, V, st, S, price);
+  if (t.q) t = fitCap(pool, V, t, v, st, -usdcOwn);
   if (!t.q) {
     if (t.why === "dust") return null;
     // members waiting for their USDC make it a failure (alerts if it lasts); a band trade just waits
@@ -373,6 +391,14 @@ const ADDS = new Set(["enter", "top-up"]), MOVES = new Set(["enter", "top-up", "
  * `desk` (in the gap) = the desk's price now (priceNow): the stable vault's purchase is sized at it and, without one
  * (or beyond the program's bound), the stable vault does not buy in this gap — its decision says why.
  */
+/** Why the program would refuse this vault's perp requests for `cur` (EarlierDayOpen): an open vault day before it that
+ *  a settled perp day has filled (≤ last_settled − skip_run) and close_day has not priced yet; null when none (days
+ *  rolled by a skip or not settled yet do not block: they are priced with the next settled close). */
+const blockedBy = (v, st, cur) => {
+  const filled = st.lastSettled - (st.skipRun ?? 0), ds = v.openDays.filter((d) => d < cur.day && d <= filled);
+  return ds.length ? `day ${ds.join(",")} of the vault is not priced yet` : null;
+};
+
 export async function planFor(pool, S, streak, fill, cur, { desk = null } = {}) {
   const { st } = S;
   if (!cur) return null;
@@ -384,7 +410,7 @@ export async function planFor(pool, S, streak, fill, cur, { desk = null } = {}) 
   const fin = S.vaults.map((V, i) => {
     if (!ok(V)) return null;
     const { v } = V, h = hs[i];
-    const usdcOwn = V.usdc - v.pendingUsdc - v.owedUsdc, loose = V.stock - v.pendingStock;
+    const usdcOwn = V.b.usdcOwn, loose = V.b.stockOwn;
     const inPool = h.now + h.queuedIn + h.unclaimed;                       // every token of its own in the perp
     const nav = usdcOwn + K.usdOf(loose + inPool, value, v);
     const due = v.openDays.filter((d) => d <= cur.day).map((d) => V.vdays[d]).filter(Boolean);
@@ -396,7 +422,7 @@ export async function planFor(pool, S, streak, fill, cur, { desk = null } = {}) 
     // the leavers' share of its position (in shares, booked + this day's exits already sent), freed in this gap
     const floor = K.withdrawFloor({ kind: V.kind, usdcOwn, navUsd: nav, redShares: red, totalShares: v.totalShares, heldShares: h.heldShares + h.reqOutShares, reserveBps: CFG.reserveBps });
     const t = st.tiers[v.tier];
-    return { usdcOwn, loose, inPool, nav, red, depUsdc, depStock, cap, floor, free: K.sharesToTokens(floor, t), inMin: K.inMinOf(nav, value, v, CFG), blocked: v.openDays.some((d) => d < cur.day) ? `day ${v.openDays.filter((d) => d < cur.day).join(",")} of the vault is not priced yet` : null };
+    return { usdcOwn, loose, inPool, nav, red, depUsdc, depStock, cap, floor, free: K.sharesToTokens(floor, t), inMin: K.inMinOf(nav, value, v, CFG), blocked: blockedBy(v, st, cur) };
   });
   const base = (k) => hs[k]?.base ?? 0n;
   const isIn = (k, t) => !!fin[k] && t >= fin[k].inMin;
@@ -420,6 +446,16 @@ export async function planFor(pool, S, streak, fill, cur, { desk = null } = {}) 
       if (buy >= CFG.minTokens) {
         const why = !desk.value ? desk.why : K.boundNote(K.buyQuote(buy, desk.value, V.v, 1n), V.v, value, desk.movePct);
         if (why) d = keepAdds(`${why}, so it does not buy in this gap`);
+        else {
+          // the day's desk-trade cap: it buys what fits and says what did not (the gap record alerts it as missed)
+          const left = K.turnoverLeft(V.v, st.lastSettled), q = K.buyQuote(buy, desk.value, V.v, 1n);
+          if (q && q.usdc > left) {
+            const fits = K.buyForUsdc(left, desk.value, V.v, 1n)?.stock ?? 0n, t = d.target - (buy - fits);
+            const why2 = `the day's desk-trade limit leaves ${fmtUsd(left)} (it needs ${fmtUsd(q.usdc)})`;
+            d = t - base(k) >= CFG.minTokens ? { ...d, target: t, amount: t - base(k), reason: `${d.reason} — but ${why2}: buys ${fmtTok(fits)} only`, held: why2 }
+              : { action: "wait", target: base(k), amount: 0n, reason: `${d.reason} — but ${why2}: it does not enter at this close`, held: why2 };
+          }
+        }
       }
     }
     dec[k] = d;
@@ -489,20 +525,28 @@ export async function act(pool, S, P, keeper, desk) {
         if (any && P.fin[k].blocked) { did.push(`${name}: cannot act: ${P.fin[k].blocked}`); return; }
         if (any && !V.pos) { did.push(`${name}: no perp position yet`); return; }
         const vix = await vaultIxs(pool, V.v);
-        if (ord.cancel) did.push(`${name}: took back ${fmtTok(ord.cancel)} of its entry (${await ksend(b, [await vix.perpCancel(keeper.publicKey, cur.day, ord.cancel)], [keeper])})`);
+        // the keeper never takes an entry back (the program lets only the admin cancel: audit F-D)
+        if (ord.cancel) did.push(`${name}: keeps ${fmtTok(ord.cancel)} more in its entry than it now wants (only the admin can take an entry back)`);
         if (ord.enter) {
-          const loose = K.maxB(V.stock - V.v.pendingStock, 0n);
+          const loose = V.b.stockOwn;
           let enterAmt = ord.enter, buy = enterAmt > loose ? enterAmt - loose : 0n;
           if (k === STABLE && buy > 0n) {
+            // hedge_buy: the desk's stock goes straight into the hedge, in one instruction (its own stock, if any, first)
             const pv = P.desk;
             if (!pv?.value) { did.push(`stable: does not buy in this gap: ${pv?.why ?? "no desk price"}`); return; }
             let q = K.buyQuote(buy, pv.value, V.v, 1n);
-            const own = V.usdc - V.v.owedUsdc - V.v.pendingUsdc;
-            if (q && q.usdc > own) { q = K.buyForUsdc(own, pv.value, V.v, 1n); enterAmt = loose + (q?.stock ?? 0n); }
+            const own = K.maxB(V.b.usdcOwn, 0n);
+            if (q && q.usdc > own) q = K.buyForUsdc(own, pv.value, V.v, 1n);
             const note = q ? K.boundNote(q, V.v, st.lastValue, pv.movePct) : "it cannot afford any";
             if (note) { did.push(`stable: does not buy in this gap: ${note}`); return; }
-            const enter = await vix.perpEnter(keeper.publicKey, cur.day, enterAmt, []);
-            did.push(`stable: bought ${fmtTok(q.stock)} for ${fmtUsd(q.usdc)} at the live price (${pv.movePct >= 0 ? "+" : ""}${pv.movePct}% on the last close) and asked to enter the hedge with ${fmtTok(enterAmt)} at day ${cur.day}'s close, in one transaction (${await sendTrade(pool, V, desk, keeper, q, b, [enter])})`);
+            const f = fitCap(pool, V, { q, pv }, V.v, st, 0n);
+            if (!f.q) { did.push(`stable: does not buy in this gap: ${f.why}`); return; }
+            q = f.q;
+            const own0 = enterAmt > buy ? enterAmt - buy : 0n;
+            const r = await restock(desk, keeper.publicKey, deskPays(q), { usdc: CFG.deskMinUsdc, stock: CFG.deskMinStock });
+            if (r.ixs.length) log(pool, `desk restocked (${await ksend(b, r.ixs, [keeper, ...r.signers])})`);
+            const ixs = [...(own0 > 0n ? [await vix.perpEnter(keeper.publicKey, cur.day, own0, [])] : []), await vix.hedgeBuy(keeper.publicKey, desk.publicKey, cur.day, q.usdc, q.stock, desk.usdc, desk.stock, [])];
+            did.push(`stable: hedge_buy ${fmtTok(q.stock)} for ${fmtUsd(q.usdc)} at the live price (${pv.movePct >= 0 ? "+" : ""}${pv.movePct}% on the last close) straight into its hedge at day ${cur.day}'s close${own0 > 0n ? ` (and ${fmtTok(own0)} of its own)` : ""} (${await ksend(b, ixs, [keeper, desk.kp])})`);
           } else {
             if (enterAmt > loose) throw new Error(`${name}: wants to enter ${enterAmt} with ${loose} loose stock`);
             did.push(`${name}: asked to enter ${fmtTok(enterAmt)} at day ${cur.day}'s close (${await ksend(b, [await vix.perpEnter(keeper.publicKey, cur.day, enterAmt, [])], [keeper])})`);

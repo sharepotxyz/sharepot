@@ -300,6 +300,27 @@ test("the desk's price: last close x live / last official close; fresh while ope
   assert.deepEqual(K.buyForUsdc(usd(1000), up.value, M, 1n), { buy: true, stock: 966_183_574n, usdc: 999_999_999n });
 });
 
+test("the program's turnover cap (engine.rs turnover_left): last NAV × bps + the flows priced at the last close − used; sales raising owed USDC are exempt", () => {
+  const v = { lastNav: usd(10_000), turnoverBps: 10_000, lastPricedDay: 7, lastFlowUsd: usd(2_000), turnoverDay: 7, turnoverUsed: usd(3_000) };
+  assert.equal(K.turnoverLeft(v, 7), usd(9_000), "10,000 + 2,000 priced at day 7 − 3,000 traded since");
+  assert.equal(K.turnoverLeft(v, 8), usd(10_000), "a new perp day: the flows were priced at an older close and nothing is used yet");
+  assert.equal(K.turnoverLeft({ ...v, turnoverBps: 5000 }, 7), usd(4_000));
+  assert.equal(K.turnoverLeft({ ...v, turnoverUsed: usd(20_000) }, 7), 0n);
+  const buy = { buy: true, stock: tok(10), usdc: usd(1_000) }, sell = { buy: false, stock: tok(10), usdc: usd(1_000) };
+  assert.equal(K.countedOf(buy, usd(5_000)), usd(1_000), "a purchase counts whole");
+  assert.equal(K.countedOf(sell, usd(400)), usd(600), "a sale only beyond what it is short of for its members");
+  assert.equal(K.countedOf(sell, usd(4_000)), 0n);
+  assert.deepEqual(K.fitTurnover(buy, usd(1_000), 0n, V100, M), { q: buy, capped: false });
+  const small = K.fitTurnover(buy, usd(250), 0n, V100, M);
+  assert.equal(small.capped, true); assert.equal(small.q.stock, tok(2.5)); assert.ok(small.q.usdc <= usd(250));
+  const s2 = K.fitTurnover(sell, usd(100), usd(400), V100, M);
+  assert.ok(s2.capped && s2.q.usdc <= usd(500) && s2.q.usdc >= usd(499.99), `the sale is cut to what is short + what is left: ${s2.q.usdc}`);
+  assert.deepEqual(K.fitTurnover(buy, 0n, 0n, V100, M), { q: null, capped: true });
+  // the virtual holder in a payout: red × (nav + 1) / (ts + 1e6)
+  assert.equal(K.payoutOf(5n * 10n ** 12n, usd(10_000), 10n ** 13n), (5n * 10n ** 12n * (usd(10_000) + 1n)) / (10n ** 13n + 1_000_000n));
+  assert.equal(K.payoutOf(0n, usd(1), 10n), 0n);
+});
+
 test("stray accounts of a vault's Authority: one listing with balances, empties and its own account skipped, largest first, capped", () => {
   const own = "Own1111111111111111111111111111111111111111";
   const accs = Array.from({ length: 400 }, (_, i) => ({ pubkey: `Empty${i}`, amount: "0" })).concat([{ pubkey: own, amount: "999" }, { pubkey: "Dust", amount: "7" }, { pubkey: "Claimed", amount: "500000000" }]);

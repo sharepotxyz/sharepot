@@ -55,6 +55,16 @@ web pages). This file is the contract between them. Change it only together, and
     and `reason` says why); outside the gap the trade waits for the next run.
   - one vault's failure never stops the other, in the gap too; a vault that should leave and could not keeps the
     other from entering (never both in).
+  - with the vault program's audit fixes (commit a3e89ea, SPEC.md Deviations 9–17): money is counted on the vault's
+    books (`min(ledger, balance)`; tokens sent straight to its accounts are ignored) and only its own part trades or
+    enters (`usdc_held − owed − pending_usdc`, `stock_held − pending_stock`), so a deposit is traded or entered only
+    after the close that prices it (the stable vault hedges a new deposit one close later). The stable vault buys
+    only with `hedge_buy` (straight into its hedge, one instruction). The keeper never cancels an entry (admin only);
+    a gap order that would cancel is left as it is and logged. Every desk trade is sized under the program's
+    turnover cap (`turnover_bps` of last NAV + the flows priced at the last close, per perp day; sales that only
+    raise USDC owed are exempt); what does not fit waits for the next perp day, with one alert per vault and day,
+    and in the gap the stable vault's decision says so (`reason`, counted as a missed close). Only open days a
+    settled perp day has filled block the gap (`EarlierDayOpen`); skipped or late days do not.
 
 ## `GET /api/vault-plan` (S writes, W reads)
 
@@ -145,6 +155,9 @@ pool.
   `PerpCancelled`, `PerpClaimed`, `ExitResolved`, `Swept`, `Traded`, `VaultConfigChanged`, `VaultCreated`), `a` = its
   fields (camelCase, amounts as decimal strings, keys base58), e.g. `Traded { vault, buyStock, paid, received }`,
   `DayClosed { vault, settledDay, value, nav, navHi, totalSharesBefore, minted, burned, owedAdded, days }`.
+- Share prices (W): a close pays `red × (nav + 1) / (total_shares + 1e6)` and mints `dep_usd × (total_shares + 1e6) /
+  (nav_hi + 1)` (the program's virtual holder; an empty vault still starts at 1e6 shares per raw USDC); a vault's NAV
+  uses its books, not raw balances; a claim is paid when `min(usdc_ledger, balance) ≥ pending_usdc + owed`.
 - `GET /api/vault-activity/<address>?limit=&offset=` — one wallet's vault rows in every pool, newest first, one page:
   `{ address, indexedAt, total, next, rows: [{ sym, pool, kind, vault, ev, ts, tx, day, usdc, stock, shares }] }`,
   `ev` ∈ `Deposited | WithdrawRequested | MemberSynced | Claimed` (`usdc` of a `Claimed` row = paid; of a

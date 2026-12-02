@@ -37,7 +37,7 @@ const C = await import("../solana-perp/chain.mjs");
 const VC = await import("./vchain.mjs");
 const { notifyFlush } = await import("../notify.mjs");
 const pool = C.POOLS[0];
-const T8 = 100_000_000n, tok = (x) => BigInt(Math.round(x * 1e8));
+const T8 = 100_000_000n, tok = (x) => BigInt(Math.round(x * 1e8)), usd6 = (x) => BigInt(Math.round(x * 1e6));
 // the two mints are classic SPL for vaultIxs (it asks which token program owns each)
 C.conn.getAccountInfo = async (pk) => ({ owner: TOKEN_PROGRAM_ID, data: Buffer.alloc(0), executable: false, lamports: 1 });
 const sent = [];
@@ -46,8 +46,10 @@ const has = (ixs, key) => ixs.some((x) => x.keys.some((k) => k.pubkey.toBase58()
 const vaultOf = (kind) => {
   const address = VC.vaultAddr(pool.address, kind).toBase58();
   return { address, kind, tier: kind === 0 ? 2 : 1, stockMint: mint.toBase58(), usdcMint: usdcMint.toBase58(), usdcAccount: VC.usdcAccAddr(address).toBase58(), stockAccount: VC.stockAccAddr(address).toBase58(),
-    stockLedger: 0n, pexits: [], pendingStock: 0n, pendingUsdc: 0n, owedUsdc: 0n, usdcDecimals: 6, stockDecimals: 8, valueScale: T8, tradeBoundBps: 300, openDays: [] };
+    stockLedger: 0n, pexits: [], pendingStock: 0n, pendingUsdc: 0n, owedUsdc: 0n, usdcDecimals: 6, stockDecimals: 8, valueScale: T8, tradeBoundBps: 300, openDays: [],
+    usdcLedger: 0n, lastNav: 0n, turnoverBps: 10_000, lastPricedDay: 0, lastFlowUsd: 0n, turnoverDay: 0, turnoverUsed: 0n, desk: "" };
 };
+const withBooks = (V) => ({ ...V, b: VC.booksOf(V.v, V.usdc, V.stock) });
 const keeper = Keypair.generate();
 
 test("settings: a wrong number, a misspelt name or another network's alert label is an error, not a silent default", () => {
@@ -145,7 +147,7 @@ test("in the gap one vault's failure does not stop the other; never both in when
     hs: [{ base: tok(10), reqIn: 0n, reqOutShares: 0n, heldShares: tok(10) * 10n }, { base: tok(4), reqIn: 0n, reqOutShares: 0n, heldShares: tok(4) * 10n }],
     fin: [{ floor: 0n, blocked: null }, { floor, blocked: null }],
   });
-  const S = () => ({ now, failed: [], vaults: [{ kind: 0, v: stable, auth: VC.authAddr(stable.address), pos: { entries: [], exits: [] }, stock: 0n, usdc: 0n }, { kind: 1, v: stock, auth: VC.authAddr(stock.address), pos: { entries: [], exits: [] }, stock: tok(20), usdc: 0n }] });
+  const S = () => ({ now, failed: [], vaults: [withBooks({ kind: 0, v: stable, auth: VC.authAddr(stable.address), pos: { entries: [], exits: [] }, stock: 0n, usdc: 0n }), withBooks({ kind: 1, v: { ...stock, stockLedger: tok(20) }, auth: VC.authAddr(stock.address), pos: { entries: [], exits: [] }, stock: tok(20), usdc: 0n })] });
   R.io.send = async (ixs) => { if (has(ixs, stable.address)) throw new Error("the RPC refused the stable vault's exit"); sent.push(ixs); return "ok"; };
   fs.rmSync(alertsFile, { force: true });
   // the stock vault must free its leavers' share (an exit): sent although the stable vault failed first
@@ -216,4 +218,36 @@ shift; cd "$FAKE_REMOTE" && sh -c "$*"
   await publish(["vault-history.json"]);
   assert.equal(fs.readFileSync(path.join(rdir, "vault-history.json"), "utf8"), '{"closes":[1]}');
   R.configure(parseConfig({}).cfg);
+});
+
+test("the stable vault's gap entry is one hedge_buy (keeper + desk), sized under the day's turnover cap; the keeper never cancels", async () => {
+  const idl = JSON.parse(fs.readFileSync(new URL("../../idl/sharepot_vault.json", import.meta.url), "utf8"));
+  const disc = (n) => Buffer.from(idl.instructions.find((i) => i.name === n).discriminator);
+  const now = 1_900_000_000, value = 100n * T8, st = { lastValue: value, lastSettled: 6, hedgeTier: 2, tiers: [0, 1, 2, 3, 4].map((i) => ({ c: 1, isLong: i < 2, gen: 0, held: tok(100), shares: tok(100) * 10n })) };
+  const deskKp = Keypair.generate(), deskObj = { kp: deskKp, publicKey: deskKp.publicKey, usdc: Keypair.generate().publicKey, stock: Keypair.generate().publicKey };
+  C.conn.getTokenAccountBalance = async () => ({ value: { amount: "100000000000000000" } });   // the desk has plenty: no restock
+  const stable = { ...vaultOf(0), usdcLedger: usd6(5_000), lastNav: usd6(5_000), lastPricedDay: 6, turnoverDay: 6 };
+  const V = withBooks({ kind: 0, v: stable, auth: VC.authAddr(stable.address), pos: { entries: [], exits: [] }, stock: 0n, usdc: usd6(5_000) });
+  const P = (dec, h = {}) => ({ st, cur: { day: 7, cutoff: now + 600 }, order: [0, 1], desk: { value, movePct: 0 }, dec: [dec, null],
+    hs: [{ base: 0n, reqIn: 0n, reqOutShares: 0n, heldShares: 0n, ...h }, null], fin: [{ floor: 0n, blocked: null }, null] });
+  sent.length = 0; R.io.send = async (ixs) => { sent.push(ixs); return `sig${sent.length}`; };
+  let r = await R.act(pool, { now, failed: [], vaults: [V, null] }, P({ action: "enter", target: tok(20), amount: tok(20), reason: "" }), keeper, deskObj);
+  assert.equal(sent.length, 1, r.did.join(" | "));
+  const body = sent[0].filter((x) => !x.programId.equals(ComputeBudgetProgram.programId));
+  assert.equal(body.length, 1, "one instruction: no trade + perp_enter pair");
+  assert.ok(body[0].data.subarray(0, 8).equals(disc("hedge_buy")));
+  assert.ok(body[0].keys.some((k) => k.pubkey.equals(deskKp.publicKey) && k.isSigner), "the desk signs");
+  assert.equal(body[0].data.readBigUInt64LE(8), usd6(2_000)); assert.equal(body[0].data.readBigUInt64LE(16), tok(20));
+  // the day's cap leaves $500 (used up to it already): it buys what fits and alerts once
+  fs.rmSync(alertsFile, { force: true }); sent.length = 0;
+  const capped = withBooks({ ...V, v: { ...stable, turnoverUsed: usd6(4_500) } });
+  r = await R.act(pool, { now, failed: [], vaults: [capped, null] }, P({ action: "enter", target: tok(20), amount: tok(20), reason: "" }), keeper, deskObj);
+  const hb = sent[0].find((x) => x.data.subarray(0, 8).equals(disc("hedge_buy")));
+  assert.ok(hb.data.readBigUInt64LE(8) <= usd6(500), `${hb.data.readBigUInt64LE(8)}`); assert.equal(hb.data.readBigUInt64LE(16), tok(5));
+  await notifyFlush();
+  assert.ok(alerts().some((a) => /does not fit the day's limit/.test(a.title) && /-0-6$/.test(a.key)), JSON.stringify(alerts().map((a) => a.title)));
+  // an entry larger than it now wants: the keeper does not cancel (admin only); nothing is sent
+  sent.length = 0;
+  r = await R.act(pool, { now, failed: [], vaults: [V, null] }, P({ action: "reduce", target: tok(5), amount: tok(15), reason: "" }, { base: 0n, reqIn: tok(20) }), keeper, deskObj);
+  assert.equal(sent.length, 0); assert.match(r.did.join(" | "), /only the admin can take an entry back/);
 });

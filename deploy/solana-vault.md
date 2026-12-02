@@ -144,7 +144,11 @@ The root crontab is watched by the sentinel (`/root/ops/crontab/`): one added li
   (`missed` also sends a Telegram).
 - alerts the keeper sends (Tokyo's `tg-notify.sh`, keys per network): a run failing for 30 min (a run stopped at its
   100 s deadline counts), a failure inside the gap (at once), a missed close, the keeper below 0.1 SOL, an empty gap,
-  a failed copy to the site, bad settings (it refuses to start), the faucet unable to stock the desk.
+  a failed copy to the site, bad settings (it refuses to start), the faucet unable to stock the desk, a trade that did
+  not fit the day's turnover cap (once per vault and perp day; the vault's `configure Turnover(bps)`, admin, raises
+  it, 0–20000, default 10000), and an insolvent vault. Insolvent: only the admin's `top_up` (vault program, from the
+  admin's own USDC account, on Tokyo) refills it; USDC sent to the vault's account any other way is ignored by its
+  books. The admin alone may `perp_cancel` a vault's entry (emergencies only; each cancel keeps the perp's entry fee).
 
 ## Rollback
 
