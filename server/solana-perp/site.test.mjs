@@ -162,3 +162,48 @@ test("faucet USDC: {token: \"usdc\"} has its own limits (an address may take bot
   assert.equal(await raw({ "content-type": "text/plain" }), 403);
   assert.equal(await raw({ "content-type": "application/json", origin: "https://evil.example" }), 403);
 });
+
+test("vault history: the keeper's file, newest first, without its working record; empty when missing", async () => {
+  const dir = path.join(tmp, "data", "perp", "solana-localnet", poolAddr.toBase58());
+  const empty = JSON.parse((await get("/api/vault-history")).text);
+  assert.deepEqual(empty.closes, []);
+  fs.writeFileSync(path.join(dir, "vault-history.json"), JSON.stringify({ pool: poolAddr.toBase58(), record: { lastSettled: 9, tiers: [] },
+    closes: [{ day: 4, value: "10100000000", vaults: { stable: { fundingTokens: "12" }, stock: null } }, { day: 5, value: "10300000000", vaults: { stable: null, stock: null }, note: "x" }] }));
+  const r = await get("/api/vault-history?s=SPY"), h = JSON.parse(r.text);
+  assert.deepEqual(h.closes.map((c) => c.day), [5, 4]);
+  assert.equal(h.closes[1].vaults.stable.fundingTokens, "12");
+  assert.ok(!("record" in h)); assert.equal(r.cache, "max-age=60");
+});
+
+test("vault events and a wallet's vault activity: shapes, and kind checked", async () => {
+  assert.equal((await get("/api/vault-events?s=SPY&kind=2")).status, 400);
+  const e = JSON.parse((await get("/api/vault-events?s=SPY&kind=1")).text);
+  assert.equal(e.kind, 1); assert.deepEqual(e.rows, []);
+  const v = PublicKey.findProgramAddressSync([Buffer.from("vault"), poolAddr.toBuffer(), Buffer.from([1])], new PublicKey(VAULT_PROGRAM))[0];
+  assert.equal(e.vault, v.toBase58());
+  const a = JSON.parse((await get(`/api/vault-activity/${Keypair.generate().publicKey.toBase58()}`)).text);
+  assert.deepEqual(a.rows, []);
+  assert.equal((await get("/api/vault-activity/not-an-address")).status, 404);
+});
+
+test("pages: /vault serves the vault page", async () => {
+  fs.writeFileSync(path.join(tmp, "static", "sperp-vault.html"), "<!doctype html><title>vaults</title>");
+  const r = await get("/vault");
+  assert.equal(r.status, 200); assert.match(r.text, /<title>vaults<\/title>/);
+});
+
+test("event index: the perp's events inside another program's CPI are kept (the vaults' own entries and exits)", async () => {
+  const C = await import("./chain.mjs");
+  const anchor = (await import("@coral-xyz/anchor")).default;
+  const ev = C.program.idl.events.find((x) => /depositRequested/i.test(x.name));
+  const body = C.coder.types.encode(ev.name, { pool: PublicKey.default, user: PublicKey.default, day: new anchor.BN(4), tier: 2, amount: new anchor.BN(123) });
+  const data = `Program data: ${Buffer.concat([Buffer.from(ev.discriminator), body]).toString("base64")}`;
+  const P = C.programId.toBase58(), V = VAULT_PROGRAM, T = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
+  const cpi = [`Program ${V} invoke [1]`, "Program log: Instruction: PerpEnter", `Program ${P} invoke [2]`, `Program ${T} invoke [3]`, `Program ${T} success`, data,
+    `Program ${P} consumed 2000 of 3000 compute units`, `Program ${P} success`, data, `Program ${V} success`];
+  const rows = C.eventsOfLogs(cpi);
+  assert.equal(rows.length, 1, "the perp's event inside the CPI, and not the same bytes logged by the vault program");
+  assert.equal(rows[0].ev, "DepositRequested"); assert.equal(rows[0].a.amount, "123");
+  assert.equal(C.eventsOfLogs([`Program ${P} invoke [1]`, data, `Program ${P} success`]).length, 1, "top level as before");
+  assert.equal(C.eventsOfLogs([`Program ${P} invoke [1]`, data, `Program ${P} failed: custom program error: 0x1`, `Program ${T} invoke [1]`, data, `Program ${T} success`]).length, 1);
+});

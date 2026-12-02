@@ -10,12 +10,19 @@
 //   /api/vault-plan?s=SYM|pool=…  the vault keeper's plan for the current day (server/solana-vault/keeper.mjs writes
 //                             DATA_DIR/perp/<chain>/<pool>/vault-plan.json), as written; null when missing or older than
 //                             15 min (the keeper has stopped). Contract: server/solana-vault/INTERFACE.md
+//   /api/vault-history?s=SYM|pool=…  per close, what it earned each vault: price move, funding and fees (the keeper's
+//                             vault-history.json, newest first)
+//   /api/vault-events?s=SYM&kind=0|1  a vault's own events (closes, trades, its perp requests, …), newest first
+//   /api/vault-activity/:address  one wallet's vault deposits, withdrawals, bookings and claims in every pool
 //   /api/faucet (POST)        {address}: devnet SOL for fees and test stock tokens; {address, token: "usdc"}: SOL and
 //                             test USDC (minted: the faucet key is the mock USDC's mint authority). Test networks only.
 //   /api/feedback (POST)      free-text feedback
 // The event index (DATA_DIR/perp/solana-<net>/<pool>/events.jsonl) is kept by this process: every 30 s it reads the
 // pool's new transactions (getSignaturesForAddress on the pool account, which every instruction touches) and parses
-// the program's events from their logs. No US block: this site has no such rule (the Base contest had one).
+// the program's events from their logs — also those the perp emits inside the vault program's CPIs (the vaults' own
+// entries and exits). With vaults on, each vault account is indexed the same way into vault-events.jsonl (the vault
+// program's events: members' requests and claims, closes, trades, its perp actions). No US block: this site has no
+// such rule (the Base contest had one).
 //   env: PORT (5045), SOLANA_PERP_NET (devnet), CLUSTER_RPC, STATIC_DIR, DATA_DIR, FAUCET_KEYPAIR, FAUCET_RPC,
 //        FAUCET_SOL (0.05), FAUCET_TOKENS (5), FAUCET_USDC (5000), FAUCET_DAILY (300, per token)
 import http from "node:http";
@@ -23,8 +30,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { Connection, Keypair, LAMPORTS_PER_SOL, PublicKey, SystemProgram, Transaction } from "@solana/web3.js";
 import { getAssociatedTokenAddressSync, createAssociatedTokenAccountIdempotentInstruction, createTransferCheckedInstruction, createMintToInstruction } from "@solana/spl-token";
-import { CHAIN_KEY, NET, POOLS, RPC, cfg, conn, dataDir, eventsOfLogs, programId, readDays, readPool, tokenProgramOf } from "./chain.mjs";
-import { USDC_MINT, vaultList } from "../solana-vault/vchain.mjs";
+import { CHAIN_KEY, NET, POOLS, RPC, cfg, conn, dataDir, decodeEvents, eventRows, eventsOfLogs, programId, readDays, readPool, tokenProgramOf } from "./chain.mjs";
+import { USDC_MINT, VAULT_PROGRAM_ID, vaultList, vprogram } from "../solana-vault/vchain.mjs";
 import { sourcesFor } from "./sources.mjs";
 import { clientNet } from "./client-net.mjs";
 import { cancelGross } from "./cancel-fee.mjs";
@@ -67,7 +74,10 @@ const rowKey = (r) => `${r.tx}:${r.li}`;
 const readJsonl = (f) => (fs.existsSync(f) ? fs.readFileSync(f, "utf8").split("\n").filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean) : []);
 const SITES = POOLS.map((pool) => {
   const dir = dataDir(pool, DATA), eventsFile = path.join(dir, "events.jsonl"), events = readJsonl(eventsFile);
-  return { pool, dir, eventsFile, cursorFile: path.join(dir, "events.cursor"), events, seenKeys: new Set(events.map(rowKey)), lastSyncAt: 0, syncError: "", daysCache: null, daysAt: 0, daysInFlight: null };
+  const vEventsFile = path.join(dir, "vault-events.jsonl"), vEvents = readJsonl(vEventsFile);
+  const vaults = vaultList(pool).map((v) => ({ ...v, cursorFile: path.join(dir, `vault-${v.kind}-events.cursor`) }));
+  return { pool, dir, eventsFile, cursorFile: path.join(dir, "events.cursor"), events, seenKeys: new Set(events.map(rowKey)), lastSyncAt: 0, syncError: "", daysCache: null, daysAt: 0, daysInFlight: null,
+    vaults, vEventsFile, vEvents, vSeen: new Set(vEvents.map(rowKey)) };
 });
 const BY_SYMBOL = new Map(SITES.map((s) => [s.pool.symbol, s]));
 const BY_ADDRESS = new Map(SITES.map((s) => [s.pool.address.toLowerCase(), s]));
@@ -80,9 +90,11 @@ const siteFor = (url) => {
   return s ? BY_SYMBOL.get(s) ?? null : SITES[0];
 };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-async function syncPool(S) {
-  const P = new PublicKey(S.pool.address);
-  const until = fs.existsSync(S.cursorFile) ? fs.readFileSync(S.cursorFile, "utf8").trim() || undefined : undefined;
+/** Indexes the new transactions of `address` (oldest first, from the cursor in `cursorFile`): `parse(logs)` gives the
+ *  rows of one transaction, `store(rows)` keeps those not seen yet. */
+async function syncSource(address, cursorFile, parse, seen, store) {
+  const P = new PublicKey(address);
+  const until = fs.existsSync(cursorFile) ? fs.readFileSync(cursorFile, "utf8").trim() || undefined : undefined;
   // newest first, page by page back to the last one indexed
   const sigs = []; let before;
   for (let page = 0; page < 50; page++) {
@@ -98,23 +110,28 @@ async function syncPool(S) {
     const rows = [];
     txs.forEach((t, k) => {
       if (!t || t.meta?.err) return;
-      for (const e of eventsOfLogs(t.meta?.logMessages)) {
-        if (e.a.pool && e.a.pool !== S.pool.address) continue;
-        const r = { ev: e.ev, slot: t.slot, ts: t.blockTime ?? null, tx: chunk[k].signature, li: e.li, a: e.a };
-        if (!S.seenKeys.has(rowKey(r))) rows.push(r);
+      for (const e of parse(t.meta?.logMessages)) {
+        const r = { ev: e.ev, slot: t.slot, ts: t.blockTime ?? null, tx: chunk[k].signature, li: e.li, ...(e.kind != null ? { kind: e.kind } : {}), a: e.a };
+        if (!seen.has(rowKey(r))) rows.push(r);
       }
     });
     if (txs.some((x) => !x)) throw new Error("a transaction was not returned yet; retrying next round");   // never skip past one
-    if (rows.length) {
-      fs.appendFileSync(S.eventsFile, rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
-      for (const r of rows) { S.seenKeys.add(rowKey(r)); S.events.push(r); }
-      S.daysCache = null;
-    }
-    fs.writeFileSync(S.cursorFile, chunk[chunk.length - 1].signature);
+    if (rows.length) store(rows);
+    fs.writeFileSync(cursorFile, chunk[chunk.length - 1].signature);
     if (fresh.length > 20) await sleep(300);
   }
   // failed transactions are skipped, but the cursor still moves past them
-  if (!fresh.length && sigs.length) fs.writeFileSync(S.cursorFile, sigs[0].signature);
+  if (!fresh.length && sigs.length) fs.writeFileSync(cursorFile, sigs[0].signature);
+}
+const appendRows = (file, rows, seen, list) => { fs.appendFileSync(file, rows.map((r) => JSON.stringify(r)).join("\n") + "\n"); for (const r of rows) { seen.add(rowKey(r)); list.push(r); } };
+const vaultEventsOf = (logs) => (vprogram ? eventRows(decodeEvents(VAULT_PROGRAM_ID.toBase58(), vprogram.coder.events, logs)) : []);
+async function syncPool(S) {
+  await syncSource(S.pool.address, S.cursorFile, (logs) => eventsOfLogs(logs).filter((e) => !e.a.pool || e.a.pool === S.pool.address), S.seenKeys,
+    (rows) => { appendRows(S.eventsFile, rows, S.seenKeys, S.events); S.daysCache = null; });
+  for (const v of S.vaults) {
+    await syncSource(v.vault, v.cursorFile, (logs) => vaultEventsOf(logs).filter((e) => e.a.vault === v.vault).map((e) => ({ ...e, kind: v.kind })), S.vSeen,
+      (rows) => appendRows(S.vEventsFile, rows, S.vSeen, S.vEvents));
+  }
 }
 let syncing = false;
 async function syncEvents() {
@@ -184,6 +201,30 @@ function vaultPlan(S) {
   let at; try { at = Number(JSON.parse(raw).at); } catch { return null; }
   if (!Number.isFinite(at) || at <= 0) at = Math.floor(fs.statSync(f).mtimeMs / 1000);
   return Date.now() / 1000 - at > PLAN_MAX_AGE ? null : raw;
+}
+
+/** The keeper's per-close record of what each vault earned (price move, funding, fees), newest first. */
+function vaultHistory(S) {
+  let h = null; try { h = JSON.parse(fs.readFileSync(path.join(S.dir, "vault-history.json"), "utf8")); } catch {}
+  const closes = Array.isArray(h?.closes) ? h.closes.slice(-120).reverse() : [];
+  return { pool: S.pool.address, symbol: S.pool.symbol, closes };
+}
+const MEMBER_EVENTS = new Set(["Deposited", "WithdrawRequested", "Claimed", "MemberSynced"]);
+/** One wallet's vault rows in every pool: deposits, withdrawal requests, bookings and claims (newest first). */
+function vaultActivity(addr) {
+  const rows = [];
+  for (const S of SITES) for (const r of S.vEvents) {
+    if (!MEMBER_EVENTS.has(r.ev) || r.a.user !== addr) continue;
+    rows.push({ sym: S.pool.symbol, pool: S.pool.address, kind: r.kind, vault: r.a.vault, ev: r.ev, ts: r.ts, tx: r.tx, day: r.a.day != null ? Number(r.a.day) : null,
+      usdc: r.a.usdc ?? r.a.owed ?? null, stock: r.a.stock ?? null, shares: r.a.shares ?? null });
+  }
+  return { address: addr, indexedAt: indexedAt(), rows: rows.sort((x, y) => (y.ts ?? 0) - (x.ts ?? 0)) };
+}
+/** A vault's own events (closes, trades, its perp requests, sweeps; members' requests too), newest first. */
+function vaultEvents(S, kind) {
+  const v = S.vaults.find((x) => x.kind === kind);
+  const rows = S.vEvents.filter((r) => r.kind === kind).slice(-300).reverse().map((r) => ({ ev: r.ev, ts: r.ts, tx: r.tx, a: r.a }));
+  return { pool: S.pool.address, symbol: S.pool.symbol, kind, vault: v?.vault ?? null, indexedAt: S.lastSyncAt ? Math.floor(S.lastSyncAt / 1000) : null, rows };
 }
 
 // ---------- activity ----------
@@ -292,7 +333,7 @@ async function feedback(req, res) {
 }
 
 // ---------- pages ----------
-const PAGES = { "/": "sperp.html", "/history": "sperp-history.html", "/me": "sperp-me.html", "/faucet": "sperp-faucet.html", "/docs": "sperp-docs.html" };
+const PAGES = { "/": "sperp.html", "/history": "sperp-history.html", "/me": "sperp-me.html", "/faucet": "sperp-faucet.html", "/docs": "sperp-docs.html", "/vault": "sperp-vault.html" };
 const HTML_OK = new Set(Object.values(PAGES));
 function serveStatic(req, res, p) {
   let rel; try { rel = decodeURIComponent(p); } catch { res.writeHead(400, { "content-type": "text/plain" }); return res.end("bad request"); }
@@ -323,6 +364,18 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, { "content-type": "application/json", "cache-control": "max-age=30", ...SEC });
       return res.end(raw ?? "null");
     }
+    if (p === "/api/vault-history") {
+      const S = siteFor(url); if (!S) return json(res, 404, { error: `no such pool (${SITES.map((x) => x.pool.symbol).join(", ")}, or ?pool=<address>)` });
+      chargeRead(req); return json(res, 200, vaultHistory(S), { "cache-control": "max-age=60" });
+    }
+    if (p === "/api/vault-events") {
+      const S = siteFor(url), kind = Number(url.searchParams.get("kind"));
+      if (!S) return json(res, 404, { error: `no such pool (${SITES.map((x) => x.pool.symbol).join(", ")}, or ?pool=<address>)` });
+      if (kind !== 0 && kind !== 1) return json(res, 400, { error: "kind must be 0 (stable) or 1 (stock)" });
+      chargeRead(req); return json(res, 200, vaultEvents(S, kind), { "cache-control": "max-age=15" });
+    }
+    const va = p.match(/^\/api\/vault-activity\/([1-9A-HJ-NP-Za-km-z]{32,44})$/);
+    if (va) { chargeRead(req); return json(res, 200, vaultActivity(va[1])); }
     if (p === "/api/faucet") return req.method === "POST" ? await faucetClaim(req, res) : json(res, 405, { error: "POST only" });
     if (p === "/api/feedback") return req.method === "POST" ? await feedback(req, res) : json(res, 405, { error: "POST only" });
     if (p === "/api/days") {

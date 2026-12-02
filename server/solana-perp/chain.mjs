@@ -12,7 +12,7 @@ import idlJson from "../../idl/sharepot_perp.json" with { type: "json" };
 import { sendSigned } from "../tx.mjs";
 import { withRetry } from "../retry.mjs";
 
-const { AnchorProvider, Program, BN, EventParser } = anchor;
+const { AnchorProvider, Program, BN } = anchor;
 
 export const NET = process.env.SOLANA_PERP_NET ?? "devnet";
 const CFG_FILE = process.env.SOLANA_PERPS_FILE ?? new URL("../solana-perps.json", import.meta.url).pathname;
@@ -31,7 +31,6 @@ const roProvider = new AnchorProvider(conn, { publicKey: PublicKey.default, sign
 export const program = new Program(idl, roProvider);
 // the Program camel-cases the IDL (account fields, event fields): every decoder here goes through its coder
 export const coder = program.coder;
-export const eventParser = new EventParser(programId, program.coder);
 export { BN };
 
 export const State = { None: 0, Scheduled: 1, Proposed: 2, Settled: 3, Skipped: 4 };
@@ -200,11 +199,25 @@ export async function userIxs(pool, user, st) {
 
 // ---------------------------------------------------------------- events
 const plain = (v) => (v && typeof v === "object" && typeof v.toBase58 === "function" ? v.toBase58() : v && typeof v === "object" && typeof v.toString === "function" && (BN.isBN(v)) ? v.toString() : Array.isArray(v) ? "0x" + Buffer.from(v).toString("hex") : v);
-/** The program's events in one transaction's logs, in order: [{ ev, li, a }] (amounts as decimal strings, keys as
- *  base58, the evidence hash as 0x-hex) — the same row shape as the Base site's index. */
-export function eventsOfLogs(logs) {
-  const out = []; let li = 0;
-  try { for (const e of eventParser.parseLogs(logs ?? [])) out.push({ ev: e.name.charAt(0).toUpperCase() + e.name.slice(1), li: li++, a: Object.fromEntries(Object.entries(e.data).map(([k, v]) => [k, plain(v)])) }); } catch {}
+/** The events `id`'s program emitted in one transaction's logs, decoded with `evCoder`, in order — wherever it ran:
+ *  at the top level or inside another program's CPI (the vault program calls the perp; anchor 0.32's EventParser labels
+ *  every nested invoke "cpi" and so drops the perp's own events there). Follows the invoke stack: "Program X invoke [n]"
+ *  pushes, "Program X success" / "failed" pops, and a "Program data:" line belongs to the program on top. */
+export function decodeEvents(id, evCoder, logs) {
+  const stack = [], out = [];
+  for (const l of logs ?? []) {
+    let m;
+    if ((m = /^Program ([1-9A-HJ-NP-Za-km-z]{32,44}) invoke \[\d+\]$/.exec(l))) { stack.push(m[1]); continue; }
+    if (/^Program [1-9A-HJ-NP-Za-km-z]{32,44} (success|failed)/.test(l)) { stack.pop(); continue; }
+    if (stack[stack.length - 1] === id && l.startsWith("Program data: ")) {
+      let e = null; try { e = evCoder.decode(l.slice("Program data: ".length)); } catch {}
+      if (e) out.push(e);
+    }
+  }
   return out;
 }
+/** Rows [{ ev, li, a }] of decoded events (amounts as decimal strings, keys as base58, byte arrays as 0x-hex). */
+export const eventRows = (events) => events.map((e, li) => ({ ev: e.name.charAt(0).toUpperCase() + e.name.slice(1), li, a: Object.fromEntries(Object.entries(e.data).map(([k, v]) => [k, plain(v)])) }));
+/** The perp program's events in one transaction's logs, in order — the same row shape as the Base site's index. */
+export const eventsOfLogs = (logs) => eventRows(decodeEvents(programId.toBase58(), program.coder.events, logs));
 export const dataDir = (pool, dataRoot) => { const d = path.join(dataRoot, "perp", CHAIN_KEY, pool.address); fs.mkdirSync(d, { recursive: true }); return d; };
