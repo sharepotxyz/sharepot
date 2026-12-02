@@ -3,7 +3,10 @@
 // faucet's daily total are as before. The second part runs the real site.mjs on 127.0.0.1 against an RPC that never
 // answers (a faucet request then stays in flight and keeps its place in the counts); no key with any funds, no
 // network beyond this host, no Telegram. The vault additions (2026-12-03, server/solana-vault/INTERFACE.md): the USDC
-// faucet's own limits, /api/vault-plan (as written, null when missing or stale) and the health fields.
+// faucet's own limits, /api/vault-plan (as written, null when missing or stale) and the health fields. The pre-launch
+// audit of 2026-12-02 (清單外 C, reliability I12/R11): the vault index stays bounded however many free sync_member
+// calls anyone sends (seeded here as an index the site finds on disk), /api/vault-activity pages, and /api/health
+// says whether the vault keeper (on its own host) is running.
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -39,6 +42,9 @@ const poolAddr = PublicKey.findProgramAddressSync([Buffer.from("pool"), mint.toB
 const freePort = () => new Promise((r) => { const s = net.createServer().listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => r(p)); }); });
 let site, hang, base;
 const inFlight = new AbortController();
+const victim = Keypair.generate().publicKey.toBase58(), other = Keypair.generate().publicKey.toBase58();
+const dataPool = () => path.join(tmp, "data", "perp", "solana-localnet", poolAddr.toBase58());
+const vaultK0 = () => PublicKey.findProgramAddressSync([Buffer.from("vault"), poolAddr.toBuffer(), Buffer.from([0])], new PublicKey(VAULT_PROGRAM))[0].toBase58();
 
 test.before(async () => {
   hang = http.createServer(() => {});   // the RPC: accepts every request, answers none
@@ -48,8 +54,17 @@ test.before(async () => {
     vaultProgramId: VAULT_PROGRAM, usdcMint: usdcMint.toBase58() } }));
   fs.writeFileSync(path.join(tmp, "faucet.json"), JSON.stringify([...Keypair.generate().secretKey]));
   fs.mkdirSync(path.join(tmp, "static"));
+  // an index as a flood leaves it: 400 empty MemberSynced and 260 deposits for one member, a few rows of another
+  const rows = [];
+  const row = (i, ev, a) => ({ ev, slot: i, ts: 1_800_000_000 + i, tx: `tx${i}`, li: 0, kind: 0, a: { vault: vaultK0(), ...a } });
+  for (let i = 0; i < 400; i++) rows.push(row(i, "MemberSynced", { user: victim, shares: "0", owed: "0" }));
+  for (let i = 400; i < 660; i++) rows.push(row(i, "Deposited", { user: victim, day: "3", usdc: "1000000", stock: "0" }));
+  rows.push(row(660, "MemberSynced", { user: other, shares: "5000", owed: "0" }), row(661, "Claimed", { user: other, usdc: "77" }), row(662, "DayClosed", { settledDay: "3" }));
+  fs.mkdirSync(dataPool(), { recursive: true });
+  fs.writeFileSync(path.join(dataPool(), "vault-events.jsonl"), rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
   site = spawn(process.execPath, [new URL("./site.mjs", import.meta.url).pathname], { env: { ...process.env, SOLANA_PERPS_FILE: path.join(tmp, "perps.json"), SOLANA_PERP_NET: "localnet", CLUSTER_RPC: rpc, PORT: String(port),
     DATA_DIR: path.join(tmp, "data"), STATIC_DIR: path.join(tmp, "static"), FAUCET_KEYPAIR: path.join(tmp, "faucet.json"), FAUCET_DAILY: "12", SYNC_SECS: "3600",
+    VAULT_EVENTS_MAX: "40", VAULT_ROWS_PER_ADDRESS: "30",
     TELEGRAM_CONFIG: "/nonexistent/telegram.json", NOTIFY_EXEC: "", NOTIFY_STATE: path.join(tmp, "notify.json") }, stdio: ["ignore", "pipe", "pipe"] });
   let out = ""; site.stderr.on("data", (b) => { out += b; });
   await new Promise((ok, fail) => {
@@ -206,4 +221,52 @@ test("event index: the perp's events inside another program's CPI are kept (the 
   assert.equal(rows[0].ev, "DepositRequested"); assert.equal(rows[0].a.amount, "123");
   assert.equal(C.eventsOfLogs([`Program ${P} invoke [1]`, data, `Program ${P} success`]).length, 1, "top level as before");
   assert.equal(C.eventsOfLogs([`Program ${P} invoke [1]`, data, `Program ${P} failed: custom program error: 0x1`, `Program ${T} invoke [1]`, data, `Program ${T} success`]).length, 1);
+});
+
+test("vault index bounded (audit 清單外 C): empty MemberSynced dropped, the newest rows per address and per vault kept, the file rewritten", async () => {
+  const lines = fs.readFileSync(path.join(dataPool(), "vault-events.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
+  assert.equal(lines.filter((r) => r.ev === "MemberSynced" && r.a.shares === "0" && r.a.owed === "0").length, 0, "a sync that booked nothing is not kept");
+  assert.ok(lines.length <= 40, `${lines.length} rows on disk for one vault (VAULT_EVENTS_MAX=40)`);
+  assert.equal(lines.filter((r) => r.a.user === victim).length, 30, "one address keeps its newest VAULT_ROWS_PER_ADDRESS rows");
+  assert.ok(lines.some((r) => r.a.user === other && r.ev === "Claimed") && lines.some((r) => r.ev === "DayClosed"), "others' rows and the vault's own stay");
+  assert.equal(Math.min(...lines.filter((r) => r.a.user === victim).map((r) => r.ts)), 1_800_000_000 + 630, "the oldest were dropped");
+  const ev = JSON.parse((await get("/api/vault-events?s=SPY&kind=0")).text);
+  assert.equal(ev.rows.length, lines.length); assert.equal(ev.rows[0].tx, "tx662", "newest first");
+});
+
+test("vault activity pages: limit (≤ 200), offset, next and total", async () => {
+  const page = async (q) => JSON.parse((await get(`/api/vault-activity/${victim}${q}`)).text);
+  const p1 = await page("?limit=20");
+  assert.equal(p1.total, 30); assert.equal(p1.rows.length, 20); assert.equal(p1.next, 20); assert.equal(p1.rows[0].tx, "tx659");
+  const p2 = await page("?limit=20&offset=20");
+  assert.equal(p2.rows.length, 10); assert.equal(p2.next, null); assert.equal(p2.rows[9].tx, "tx630");
+  assert.equal((await page("?limit=100000")).rows.length, 30, "limit is capped, not refused");
+  assert.equal((await page("")).rows.length, 30);
+  assert.equal((await page("?limit=abc")).rows.length, 30);
+  assert.ok((await page("")).rows.every((r) => r.ev === "Deposited"), "her flood of empty syncs is gone");
+  assert.equal(JSON.parse((await get(`/api/vault-activity/${other}`)).text).rows.map((r) => r.ev).join(","), "Claimed,MemberSynced");
+});
+
+test("health: the vault keeper's last run (it publishes vault-status.json from its own host); stale or failing for 30 min = not ok", async () => {
+  const f = path.join(dataPool(), "vault-status.json"), now = Math.floor(Date.now() / 1000);
+  const health = async () => JSON.parse((await get("/api/health")).text);
+  fs.rmSync(f, { force: true });
+  let h = await health();
+  assert.equal(h.ok, false, "no keeper status at all: not ok"); assert.equal(h.vaultKeeper[0].stale, true);
+  fs.writeFileSync(f, JSON.stringify({ at: now - 100, ok: true, failingSince: null, keeper: { address: "K", sol: 0.8, low: false },
+    gap: null, lastGap: { day: 9, cutoff: now - 3600, result: "missed", vaults: { stable: { action: "enter", left: true } }, note: "x" } }));
+  h = await health();
+  assert.equal(h.ok, true);
+  const k = h.vaultKeeper[0];
+  assert.equal(k.symbol, "SPY"); assert.equal(k.stale, false); assert.ok(k.ageSecs >= 100 && k.ageSecs < 160); assert.equal(k.keeperSol, 0.8);
+  assert.equal(k.lastGap.result, "missed"); assert.equal(k.lastGap.day, 9); assert.ok(!("note" in k.lastGap));
+  fs.writeFileSync(f, JSON.stringify({ at: now - 700, ok: true }));
+  assert.equal((await health()).ok, false, "a keeper that stopped publishing (10 min) is not ok");
+  fs.writeFileSync(f, JSON.stringify({ at: now - 30, ok: false, error: "RPC down", failingSince: now - 1900 }));
+  h = await health();
+  assert.equal(h.ok, false); assert.equal(h.vaultKeeper[0].failing, true); assert.equal(h.vaultKeeper[0].error, "RPC down");
+  fs.writeFileSync(f, JSON.stringify({ at: now - 30, ok: false, error: "one bad run", failingSince: now - 120 }));
+  assert.equal((await health()).ok, true, "one failed run is not yet an outage");
+  fs.writeFileSync(f, "{ torn");
+  assert.equal((await health()).ok, false);
 });

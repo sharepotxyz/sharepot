@@ -2,7 +2,9 @@
 // process on 127.0.0.1 (Caddy fronts it, only for Cloudflare's edge). The same API as the Base site
 // (server/evm/perp-site.mjs) so the same pages work on both:
 //   /, /history, /me, /faucet, /docs   the pages (sperp.html, sperp-history.html, sperp-me.html, sperp-faucet.html, sperp-docs.html)
-//   /api/health               network, program, the pools, faucet on/off, our wallets (bots, treasury), index freshness
+//   /api/health               network, program, the pools, faucet on/off, our wallets (bots, treasury), index freshness;
+//                             with vaults on, the keeper's last run and gaps (vault-status.json) — `ok` is false when
+//                             the keeper is stale (no run for VAULT_KEEPER_STALE_SECS) or has failed for 30 min
 //   /api/days?s=SYM|pool=…    every scheduled day of a pool: its close, the value proposed and settled, what moved, the
 //                             funding, the transactions, a summary of the price evidence
 //   /api/evidence/SYM/:day    the evidence file byte for byte: its sha256 is the hash recorded on-chain
@@ -13,7 +15,8 @@
 //   /api/vault-history?s=SYM|pool=…  per close, what it earned each vault: price move, funding and fees (the keeper's
 //                             vault-history.json, newest first)
 //   /api/vault-events?s=SYM&kind=0|1  a vault's own events (closes, trades, its perp requests, …), newest first
-//   /api/vault-activity/:address  one wallet's vault deposits, withdrawals, bookings and claims in every pool
+//   /api/vault-activity/:address?limit=&offset=  one wallet's vault deposits, withdrawals, bookings and claims in every
+//                             pool, newest first, a page at a time (≤ 200)
 //   /api/faucet (POST)        {address}: devnet SOL for fees and test stock tokens; {address, token: "usdc"}: SOL and
 //                             test USDC (minted: the faucet key is the mock USDC's mint authority). Test networks only.
 //   /api/feedback (POST)      free-text feedback
@@ -21,10 +24,17 @@
 // pool's new transactions (getSignaturesForAddress on the pool account, which every instruction touches) and parses
 // the program's events from their logs — also those the perp emits inside the vault program's CPIs (the vaults' own
 // entries and exits). With vaults on, each vault account is indexed the same way into vault-events.jsonl (the vault
-// program's events: members' requests and claims, closes, trades, its perp actions). No US block: this site has no
-// such rule (the Base contest had one).
+// program's events: members' requests and claims, closes, trades, its perp actions), bounded (audit 2026-12-02 清單外
+// C, reliability I12: anyone can call sync_member on anyone's membership for a fee): a MemberSynced that booked
+// nothing is not kept, each vault keeps its newest VAULT_EVENTS_MAX rows and each address its newest
+// VAULT_ROWS_PER_ADDRESS member rows (older ones dropped; the file is rewritten in one rename when that happens), and
+// one round reads at most VAULT_SYNC_MAX_TX of a vault's new transactions (the rest next round). The keeper's files
+// (vault-plan.json, vault-history.json, vault-status.json) are copied into DATA_DIR by the keeper from its own host
+// (server/solana-vault/push.mjs). No US block: this site has no such rule (the Base contest had one).
 //   env: PORT (5045), SOLANA_PERP_NET (devnet), CLUSTER_RPC, STATIC_DIR, DATA_DIR, FAUCET_KEYPAIR, FAUCET_RPC,
-//        FAUCET_SOL (0.05), FAUCET_TOKENS (5), FAUCET_USDC (5000), FAUCET_DAILY (300, per token)
+//        FAUCET_SOL (0.05), FAUCET_TOKENS (5), FAUCET_USDC (5000), FAUCET_DAILY (300, per token),
+//        VAULT_EVENTS_MAX (5000 per vault), VAULT_ROWS_PER_ADDRESS (200), VAULT_SYNC_MAX_TX (500 a round),
+//        VAULT_KEEPER_STALE_SECS (600)
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
@@ -92,7 +102,7 @@ const siteFor = (url) => {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 /** Indexes the new transactions of `address` (oldest first, from the cursor in `cursorFile`): `parse(logs)` gives the
  *  rows of one transaction, `store(rows)` keeps those not seen yet. */
-async function syncSource(address, cursorFile, parse, seen, store) {
+async function syncSource(address, cursorFile, parse, seen, store, maxTx = Infinity) {
   const P = new PublicKey(address);
   const until = fs.existsSync(cursorFile) ? fs.readFileSync(cursorFile, "utf8").trim() || undefined : undefined;
   // newest first, page by page back to the last one indexed
@@ -103,7 +113,7 @@ async function syncSource(address, cursorFile, parse, seen, store) {
     if (got.length < 1000) break;
     before = got[got.length - 1].signature;
   }
-  const fresh = sigs.filter((s) => !s.err).reverse();   // oldest first
+  const fresh = sigs.filter((s) => !s.err).reverse().slice(0, maxTx);   // oldest first; the rest next round
   for (let i = 0; i < fresh.length; i += 20) {
     const chunk = fresh.slice(i, i + 20);
     const txs = await conn.getTransactions(chunk.map((s) => s.signature), { maxSupportedTransactionVersion: 0, commitment: "confirmed" });
@@ -124,13 +134,41 @@ async function syncSource(address, cursorFile, parse, seen, store) {
   if (!fresh.length && sigs.length) fs.writeFileSync(cursorFile, sigs[0].signature);
 }
 const appendRows = (file, rows, seen, list) => { fs.appendFileSync(file, rows.map((r) => JSON.stringify(r)).join("\n") + "\n"); for (const r of rows) { seen.add(rowKey(r)); list.push(r); } };
-const vaultEventsOf = (logs) => (vprogram ? eventRows(decodeEvents(VAULT_PROGRAM_ID.toBase58(), vprogram.coder.events, logs)) : []);
+// a MemberSynced that booked nothing (no shares, no USDC owed): anyone may send those for a fee, for anyone's membership
+const emptySync = (r) => r.ev === "MemberSynced" && String(r.a?.shares ?? "0") === "0" && String(r.a?.owed ?? "0") === "0";
+const vaultEventsOf = (logs) => (vprogram ? eventRows(decodeEvents(VAULT_PROGRAM_ID.toBase58(), vprogram.coder.events, logs)).filter((r) => !emptySync(r)) : []);
+const VAULT_EVENTS_MAX = Number(process.env.VAULT_EVENTS_MAX ?? 5000), ROWS_PER_ADDRESS = Number(process.env.VAULT_ROWS_PER_ADDRESS ?? 200), VAULT_SYNC_MAX_TX = Number(process.env.VAULT_SYNC_MAX_TX ?? 500);
+const MEMBER_EVENTS = new Set(["Deposited", "WithdrawRequested", "Claimed", "MemberSynced"]);
+/** Keeps a pool's vault index bounded: the newest VAULT_EVENTS_MAX rows per vault and the newest ROWS_PER_ADDRESS member
+ *  rows per address (no empty MemberSynced at all); when that drops anything the file is rewritten (tmp + rename). */
+function boundVaultIndex(S) {
+  const keep = S.vEvents.map(() => true), perKind = new Map(), perUser = new Map();
+  for (let i = S.vEvents.length - 1; i >= 0; i--) {   // newest last
+    const r = S.vEvents[i];
+    if (emptySync(r)) { keep[i] = false; continue; }
+    const nk = (perKind.get(r.kind) ?? 0) + 1;
+    if (nk > VAULT_EVENTS_MAX) { keep[i] = false; continue; }
+    if (MEMBER_EVENTS.has(r.ev) && r.a?.user) {
+      const nu = (perUser.get(r.a.user) ?? 0) + 1; perUser.set(r.a.user, nu);
+      if (nu > ROWS_PER_ADDRESS) { keep[i] = false; continue; }
+    }
+    perKind.set(r.kind, nk);
+  }
+  if (keep.every(Boolean)) return false;
+  S.vEvents = S.vEvents.filter((_, i) => keep[i]);
+  S.vSeen.clear(); for (const r of S.vEvents) S.vSeen.add(rowKey(r));   // the same Set: a sync in progress holds it
+  const tmp = `${S.vEventsFile}.tmp${process.pid}`;
+  fs.writeFileSync(tmp, S.vEvents.map((r) => JSON.stringify(r) + "\n").join(""));
+  fs.renameSync(tmp, S.vEventsFile);
+  return true;
+}
+for (const S of SITES) boundVaultIndex(S);   // an index written before the bounds (or with other ones) is trimmed once
 async function syncPool(S) {
   await syncSource(S.pool.address, S.cursorFile, (logs) => eventsOfLogs(logs).filter((e) => !e.a.pool || e.a.pool === S.pool.address), S.seenKeys,
     (rows) => { appendRows(S.eventsFile, rows, S.seenKeys, S.events); S.daysCache = null; });
   for (const v of S.vaults) {
     await syncSource(v.vault, v.cursorFile, (logs) => vaultEventsOf(logs).filter((e) => e.a.vault === v.vault).map((e) => ({ ...e, kind: v.kind })), S.vSeen,
-      (rows) => appendRows(S.vEventsFile, rows, S.vSeen, S.vEvents));
+      (rows) => { appendRows(S.vEventsFile, rows, S.vSeen, S.vEvents); boundVaultIndex(S); }, VAULT_SYNC_MAX_TX);
   }
 }
 let syncing = false;
@@ -203,22 +241,38 @@ function vaultPlan(S) {
   return Date.now() / 1000 - at > PLAN_MAX_AGE ? null : raw;
 }
 
+/** What /api/health says about the vault keeper of a pool, from the vault-status.json it publishes after every run:
+ *  when it last ran (stale past VAULT_KEEPER_STALE_SECS, or with no status at all), whether it is failing (for 30
+ *  min = `failing`), its SOL, and the gaps: the current one and the last one that ended (done / missed / none). */
+const KEEPER_STALE_SECS = Number(process.env.VAULT_KEEPER_STALE_SECS ?? 600);
+function keeperHealth(S) {
+  let s = null; try { s = JSON.parse(fs.readFileSync(path.join(S.dir, "vault-status.json"), "utf8")); } catch {}
+  const now = Math.floor(Date.now() / 1000), at = Number(s?.at) || null;
+  const gap = (g) => (g && typeof g === "object" ? { day: g.day ?? null, cutoff: g.cutoff ?? null, result: g.result ?? null, vaults: g.vaults ?? null } : null);
+  return { symbol: S.pool.symbol, pool: S.pool.address, at, ageSecs: at ? now - at : null, stale: !at || now - at > KEEPER_STALE_SECS, ok: s?.ok === true,
+    failingSince: Number(s?.failingSince) || null, failing: !!s?.failingSince && now - Number(s.failingSince) >= 1800, error: typeof s?.error === "string" ? s.error.slice(0, 200) : null,
+    keeperSol: typeof s?.keeper?.sol === "number" ? s.keeper.sol : null, keeperSolLow: !!s?.keeper?.low, gap: gap(s?.gap), lastGap: gap(s?.lastGap) };
+}
+
 /** The keeper's per-close record of what each vault earned (price move, funding, fees), newest first. */
 function vaultHistory(S) {
   let h = null; try { h = JSON.parse(fs.readFileSync(path.join(S.dir, "vault-history.json"), "utf8")); } catch {}
   const closes = Array.isArray(h?.closes) ? h.closes.slice(-120).reverse() : [];
   return { pool: S.pool.address, symbol: S.pool.symbol, closes };
 }
-const MEMBER_EVENTS = new Set(["Deposited", "WithdrawRequested", "Claimed", "MemberSynced"]);
-/** One wallet's vault rows in every pool: deposits, withdrawal requests, bookings and claims (newest first). */
-function vaultActivity(addr) {
+/** One wallet's vault rows in every pool: deposits, withdrawal requests, bookings and claims, newest first, one page
+ *  (`limit` ≤ 200, default 100, from `offset`); `next` = the offset of the next page, null on the last. */
+function vaultActivity(addr, url) {
   const rows = [];
   for (const S of SITES) for (const r of S.vEvents) {
     if (!MEMBER_EVENTS.has(r.ev) || r.a.user !== addr) continue;
     rows.push({ sym: S.pool.symbol, pool: S.pool.address, kind: r.kind, vault: r.a.vault, ev: r.ev, ts: r.ts, tx: r.tx, day: r.a.day != null ? Number(r.a.day) : null,
       usdc: r.a.usdc ?? r.a.owed ?? null, stock: r.a.stock ?? null, shares: r.a.shares ?? null });
   }
-  return { address: addr, indexedAt: indexedAt(), rows: rows.sort((x, y) => (y.ts ?? 0) - (x.ts ?? 0)) };
+  const int = (k, d, lo, hi) => { const n = Number(url.searchParams.get(k) ?? d); return Number.isInteger(n) ? Math.min(hi, Math.max(lo, n)) : d; };
+  const limit = int("limit", 100, 1, 200), offset = int("offset", 0, 0, 1e6);
+  rows.sort((x, y) => (y.ts ?? 0) - (x.ts ?? 0));
+  return { address: addr, indexedAt: indexedAt(), total: rows.length, next: offset + limit < rows.length ? offset + limit : null, rows: rows.slice(offset, offset + limit) };
 }
 /** A vault's own events (closes, trades, its perp requests, sweeps; members' requests too), newest first. */
 function vaultEvents(S, kind) {
@@ -355,8 +409,11 @@ const server = http.createServer(async (req, res) => {
   let url; try { url = new URL(req.url, "http://x"); } catch { res.writeHead(400, { "content-type": "text/plain" }); return res.end("bad request"); }
   const p = url.pathname;
   try {
-    if (p === "/api/health") return json(res, 200, { ok: true, chain: CHAIN_KEY, cluster: cfg.cluster ?? NET, programId: programId.toBase58(), perp: POOLS[0].address, pools: POOL_LIST, faucet: !!faucet, demoWallets: DEMO, treasury: TREASURY, country: country(req) || null, blocked: false, indexedAt: indexedAt(), indexBehind: SITES.some((S) => !!S.syncError),
-      vaults: VAULTS, usdcMint: USDC_MINT?.toBase58() ?? null, userLeadSecs: USER_LEAD });
+    if (p === "/api/health") {
+      const keeper = VAULTS.length ? SITES.map(keeperHealth) : [];
+      return json(res, 200, { ok: !keeper.some((k) => k.stale || k.failing), chain: CHAIN_KEY, cluster: cfg.cluster ?? NET, programId: programId.toBase58(), perp: POOLS[0].address, pools: POOL_LIST, faucet: !!faucet, demoWallets: DEMO, treasury: TREASURY, country: country(req) || null, blocked: false, indexedAt: indexedAt(), indexBehind: SITES.some((S) => !!S.syncError),
+        vaults: VAULTS, usdcMint: USDC_MINT?.toBase58() ?? null, userLeadSecs: USER_LEAD, vaultKeeper: keeper });
+    }
     if (p === "/api/vault-plan") {
       const S = siteFor(url); if (!S) return json(res, 404, { error: `no such pool (${SITES.map((x) => x.pool.symbol).join(", ")}, or ?pool=<address>)` });
       chargeRead(req);
@@ -375,7 +432,7 @@ const server = http.createServer(async (req, res) => {
       chargeRead(req); return json(res, 200, vaultEvents(S, kind), { "cache-control": "max-age=15" });
     }
     const va = p.match(/^\/api\/vault-activity\/([1-9A-HJ-NP-Za-km-z]{32,44})$/);
-    if (va) { chargeRead(req); return json(res, 200, vaultActivity(va[1])); }
+    if (va) { chargeRead(req); return json(res, 200, vaultActivity(va[1], url)); }
     if (p === "/api/faucet") return req.method === "POST" ? await faucetClaim(req, res) : json(res, 405, { error: "POST only" });
     if (p === "/api/feedback") return req.method === "POST" ? await feedback(req, res) : json(res, 405, { error: "POST only" });
     if (p === "/api/days") {
