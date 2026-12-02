@@ -31,7 +31,15 @@ web pages). This file is the contract between them. Change it only together, and
     `r < 0.05`. Mirror image for the stock vault with shorts crowded (its long exposure is capped by the on-chain 1x
     guard: Long 2x tokens ≤ its USDC).
   - never both vaults newly in at once; withdrawals due at this close are freed first (exit enough at this close).
+    "Enough" (S, 2026-12-03): in the gap a vault exits at least the leavers' share of its position **in shares**
+    (`ceil(shares × red_shares / total_shares)`), since a share is the same fraction of the tier whatever the close does
+    to the price — the stock vault always (it pays leavers half/half), the stable vault unless its own USDC covers them
+    plus its reserve; and it does not enter or top up at a close where members leave (action `wait`/`hold`). The
+    stable vault keeps 1 % of its NAV in USDC (`VAULT_RESERVE_BPS`) for what a close adds to its NAV but not to its
+    cash (fee shares, funding on what stays invested), so a claim right after the close is covered.
   - after every close: price it (`close_day`), then immediately sell to cover `owed_usdc` (no member should wait).
+    The trade that belongs to a close (stable: sell its loose stock; stock: deposits to half/half, the leavers' share
+    of its stock sold) is sent in the same transaction as `close_day`, so it happens exactly once.
 
 ## `GET /api/vault-plan` (S writes, W reads)
 
@@ -65,7 +73,8 @@ than 15 min. Amounts are raw token units as decimal strings (SPYx: 8 decimals; U
 ```
 
 - `action` ∈ `stay-out | wait | enter | top-up | hold | reduce | exit`; `amount` = tokens it will move (or moved, when
-  `final`) at this close. `reason` is English; W maps actions to its own translated sentences and may show `reason`
+  `final`) at this close. `vaults.stable` / `vaults.stock` is `null` while that vault does not exist on-chain;
+  `inPool` = its tokens in its tier after this close if it does nothing more (raw, string). `reason` is English; W maps actions to its own translated sentences and may show `reason`
   only as a detail.
 - `forecast` = the state after this close if nothing else changes: both sides incl. queue and the vaults' actions;
   `matchedLong = min(1, short/long)`, `matchedShort = min(1, long/short)`; funding = `funding_bps × |L−S|/(L+S)`
@@ -77,6 +86,11 @@ than 15 min. Amounts are raw token units as decimal strings (SPYx: 8 decimals; U
 test USDC (amount and limits like SPYx's, same CSRF/Origin/IP rules). `GET /api/health` gains
 `"vaults": [{ "kind": 0, "vault": "...", "authority": "...", "usdcMint": "..." }, { "kind": 1, ... }]` and
 `"usdcMint"`, `"userLeadSecs"`.
+As built (S): `FAUCET_USDC` = 5,000 test USDC per claim (+ SOL for fees when low, as for SPYx); the limits are counted
+per token (an address may take SPYx and USDC once a day each; 5 a day per network and the daily total, each). Unknown
+`token` → 400; no USDC on the network → 403. Each `vaults` entry also has `"pool"` (its perp pool); the list is empty
+until `server/solana-perps.json` has `usdcMint` (= vaults on). `userLeadSecs` is `null` until the site has read the
+pool.
 
 ## On-chain reads (W, directly from the browser)
 
