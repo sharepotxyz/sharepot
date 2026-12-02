@@ -313,3 +313,34 @@ test("forecast and exposure", () => {
   assert.equal(K.exposureOf({ kind: K.STOCK, loose: 0n, inPool: tok(5), matched: 1, value: V100, m: M, nav: usd(1000) }), 1);
   assert.equal(K.exposureOf({ kind: K.STOCK, loose: 0n, inPool: tok(5), matched: 1, value: V100, m: M, nav: 0n }), 0);
 });
+
+test("close breakdown: the program's settlement replayed — price move, funding to the thin side, fees; a vault's part", () => {
+  const S10 = 10_000_000_000n;
+  // long 2x 100 tokens (c 1), hedge 27 (c 1 short), short 1x 20 (c 2): longs 100 vs shorts 67, longs pay funding
+  const tiers = [tier(2, true, 0n, 0n), tier(1, true, tok(100), tok(100) * S10), tier(1, false, tok(27), tok(27) * S10), tier(2, false, tok(20), tok(20) * S10), tier(3, false, 0n, 0n)];
+  const day = { cancelFee: 0n, redGen: [0, 0, 0, 0, 0], redQueued: [0, 1, 2, 3, 4].map(() => [0n, 0n]), batches: [0, 1, 2, 3, 4].map(() => [{ depIn: 0n }, { depIn: 0n }]) };
+  day.batches[3][0].depIn = tok(60);                         // a fee-paying entry of 60 tokens: 0.06 in fees at 10 bps
+  day.redQueued[1][0] = tok(10) * S10;                       // a fee-paying exit of 10 tokens' worth of long 2x shares
+  const b = K.settleBreakdown({ tiers, prev: V100, value: 103n * T8, fundingBps: 10, feeBps: 10, day });
+  assert.equal(b.longExp, tok(100)); assert.equal(b.shortExp, tok(67));
+  // up 3 %: the matched shorts (67) lose 3/103 of their exposure, the longs get it
+  assert.ok(b.price[2] < 0n && b.price[3] < 0n && b.price[1] > 0n);
+  assert.ok(b.price[1] + b.price[2] + b.price[3] <= 0n && b.price[1] + b.price[2] + b.price[3] > -5n, "nothing created; dust only");
+  const hedgeLoss = -b.price[2];
+  assert.ok(hedgeLoss > (tok(27) * 3n) / 103n - 5n && hedgeLoss <= (tok(27) * 3n) / 103n, `the hedge pays c x fill x dV/V: ${hedgeLoss}`);
+  // longs are crowded: they pay funding, the short tiers receive it by exposure
+  assert.ok(b.funding[1] < 0n && b.funding[2] > 0n && b.funding[3] > 0n);
+  assert.ok(b.funding[3] > b.funding[2], "short 1x (exposure 40) gets more than the hedge (27)");
+  // fees: 0.1 % of the entry and of the exit's tokens
+  const out = ((tok(100) + b.price[1] + b.funding[1]) * 10n) / 100n;            // the exit's tokens after the move
+  assert.equal(b.fee, tok(0.06) + out / 1000n, `fee ${b.fee}`);
+  // the stable vault holds 20 of the hedge's 27 shares-worth and is the treasury
+  const share = K.vaultCloseShare({ breakdown: b, tier: 2, tierShares: tok(27) * S10, vaultShares: tok(20) * S10, treasury: true, value: 103n * T8, m: M });
+  assert.equal(share.fundingTokens, (b.funding[2] * 20n) / 27n);
+  assert.equal(share.feeTokens, b.fee);
+  assert.ok(share.priceUsd < 0n && share.fundingUsd > 0n && share.feesUsd > 0n);
+  // no price, no funding: nothing moves; a vault outside the tier earns nothing
+  const flat = K.settleBreakdown({ tiers, prev: V100, value: V100, fundingBps: 0, feeBps: 0, day });
+  assert.ok(flat.price.every((x) => x === 0n) && flat.funding.every((x) => x === 0n) && flat.fee === 0n);
+  assert.deepEqual(K.vaultCloseShare({ breakdown: b, tier: 2, tierShares: 0n, vaultShares: 0n, treasury: false, value: V100, m: M }).fundingTokens, 0n);
+});

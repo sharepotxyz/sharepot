@@ -356,3 +356,58 @@ export function exposureOf({ kind, loose, inPool, matched, value, m, nav }) {
   const x = kind === STABLE ? lo + p * (1 - matched) : lo + p * (1 + matched);
   return round(x / Number(nav), 4);
 }
+
+// ---------------------------------------------------------------- what a close earned a vault (history)
+/**
+ * Port of the perp program's settlement (engine.rs process: the price shift, then funding on the same exposures, then
+ * the fills) on the pool as it stood before a close. `tiers` = [{ c, isLong, gen, held, shares }] before the close,
+ * `prev` / `value` = the last settled value and this close's, `day` = the settled Day account (normDay: its queue and
+ * cancel fees). Returns per tier the tokens the price move and the funding moved (signed), and the fees this close
+ * took (they become the treasury's hedge shares). Wiped tiers are not modelled (their crumbs go to dust).
+ */
+export function settleBreakdown({ tiers, prev, value, fundingBps, feeBps, day }) {
+  const n = tiers.length, x = tiers.map((t) => BigInt(t.c) * t.held), held = tiers.map((t) => t.held);
+  let el = 0n, es = 0n;
+  tiers.forEach((t, i) => { if (t.isLong) el += x[i]; else es += x[i]; });
+  const m = minB(el, es), price = Array(n).fill(0n), funding = Array(n).fill(0n);
+  const shift = (payersLong, a, b, c, d, eRecv) => {
+    let paid = 0n;
+    tiers.forEach((t, i) => { if (t.isLong !== payersLong || x[i] === 0n) return; let p = (((x[i] * a) / b) * c) / d; if (p > held[i]) p = held[i]; held[i] -= p; paid += p; });
+    if (paid === 0n) return;
+    tiers.forEach((t, i) => { if (t.isLong === payersLong || x[i] === 0n) return; held[i] += (paid * x[i]) / eRecv; });
+  };
+  if (m !== 0n && prev !== 0n) {
+    const h0 = [...held];
+    if (value > prev) shift(false, m, es, value - prev, value, el); else if (value < prev) shift(true, m, el, prev - value, value, es);
+    held.forEach((h, i) => { price[i] = h - h0[i]; });
+    if (fundingBps && el !== es) {
+      const h1 = [...held], longsPay = el > es, imb = longsPay ? el - es : es - el;
+      let total = (((BigInt(fundingBps) * imb * m) / (BPS * (el + es))) * prev) / value;
+      if (total > m) total = m;
+      if (total !== 0n) { if (longsPay) shift(true, total, el, 1n, 1n, es); else shift(false, total, es, 1n, 1n, el); }
+      held.forEach((h, i) => { funding[i] = h - h1[i]; });
+    }
+  }
+  let fee = day.cancelFee ?? 0n;
+  tiers.forEach((t, i) => {
+    let h = held[i], sh = t.shares;
+    for (const b of [0, 1]) {
+      const r = day.redGen[i] === t.gen ? day.redQueued[i][b] : 0n;
+      if (r === 0n || sh === 0n) continue;
+      const out = (r * h) / sh;
+      h -= out; sh -= r;
+      if (b === 0) fee += (out * BigInt(feeBps)) / BPS;
+    }
+    fee += (day.batches[i][0].depIn * BigInt(feeBps)) / BPS;
+  });
+  return { price, funding, fee, longExp: el, shortExp: es };
+}
+
+/** One vault's part of a close: its shares' part of its tier's price and funding moves, and (the stable vault as the
+ *  treasury) the close's fees; tokens signed, and in USDC at the close's value (rounded toward zero). */
+export function vaultCloseShare({ breakdown, tier, tierShares, vaultShares, treasury, value, m }) {
+  const part = (x) => (tierShares > 0n ? (x * vaultShares) / tierShares : 0n);
+  const priceTokens = part(breakdown.price[tier]), fundingTokens = part(breakdown.funding[tier]), feeTokens = treasury ? breakdown.fee : 0n;
+  const usd = (t) => (t < 0n ? -usdOf(-t, value, m) : usdOf(t, value, m));
+  return { priceTokens, fundingTokens, feeTokens, priceUsd: usd(priceTokens), fundingUsd: usd(fundingTokens), feesUsd: usd(feeTokens) };
+}

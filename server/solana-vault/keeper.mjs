@@ -11,7 +11,8 @@
 //      transaction, trades with the desk: the stable vault sells its loose stock; the stock vault turns the deposits
 //      just priced into half USDC / half stock and sells the leavers' share of its stock;
 //   3. pay — sells loose stock for anything members are owed beyond its USDC (a claim never waits for a keeper twice);
-//   4. streaks — once per settled close;
+//   4. streaks — once per settled close; and what each close earned each vault (price move, funding, fees), replayed
+//      from the pool as the keeper last saw it before that close (vault-history.json, served as /api/vault-history);
 //   5. plan — writes <DATA_DIR>/perp/<chain>/<pool>/vault-plan.json (served by the site as /api/vault-plan); inside the
 //      gap [cutoff − user_lead_secs, cutoff − VAULT_GAP_MARGIN_SECS) it reads the final queue, decides and sends the
 //      perp requests (and the stable vault's purchase), then writes the plan with final: true.
@@ -226,6 +227,52 @@ async function updateStreakFile(pool, S, dataRoot, fill) {
   return next;
 }
 
+// ---------------------------------------------------------------- step 4b: what each close earned the vaults
+// The chain keeps no per-close record of a vault's funding and fees (a settlement moves whole tiers), so the keeper
+// writes down the pool as it stands before each close (every run overwrites it: tiers do not change between closes)
+// and, once that close has settled, replays it (strategy.settleBreakdown, a port of the program's arithmetic) and
+// keeps the vaults' parts. A close the keeper did not see the pool before (it was down for a whole day) is listed
+// without numbers. Not decision state: nothing the keeper decides reads it.
+const historyFile = (pool, dataRoot) => path.join(dataDir(pool, dataRoot), "vault-history.json");
+const HISTORY_MAX = 400;
+const toBig = (o) => Object.fromEntries(Object.entries(o).map(([k, v]) => [k, typeof v === "string" && /^-?\d+$/.test(v) ? BigInt(v) : v]));
+const strs = (o) => Object.fromEntries(Object.entries(o).map(([k, v]) => [k, typeof v === "bigint" ? v.toString() : v]));
+export function loadHistory(pool, dataRoot) {
+  try { const h = JSON.parse(fs.readFileSync(historyFile(pool, dataRoot), "utf8")); if (h.pool === pool.address && Array.isArray(h.closes)) return h; } catch {}
+  return { pool: pool.address, closes: [], record: null };
+}
+async function updateHistory(pool, S, dataRoot, fill) {
+  const { st } = S, h = loadHistory(pool, dataRoot), rec = h.record;
+  if (rec && st.lastSettled > rec.lastSettled) {
+    const days = (await readDays(pool, range(rec.lastSettled + 1, st.lastSettled))).filter((d) => d?.state === State.Settled);
+    for (const d of days) {
+      const row = { day: d.day, value: d.value.toString(), prevValue: null, vaults: { stable: null, stock: null } };
+      if (days.length === 1) {
+        const tiers = rec.tiers.map(toBig);
+        const b = K.settleBreakdown({ tiers, prev: BigInt(rec.lastValue), value: d.value, fundingBps: rec.fundingBps, feeBps: rec.feeBps, day: d });
+        row.prevValue = rec.lastValue;
+        for (const rv of rec.vaults.map(toBig)) {
+          const t = tiers[rv.tier], share = K.vaultCloseShare({ breakdown: b, tier: rv.tier, tierShares: t.shares, vaultShares: rv.shares, treasury: rv.treasury, value: d.value, m: rv });
+          row.vaults[KIND_NAMES[rv.kind]] = strs({ inPool: K.sharesToTokens(rv.shares, t), ...share });
+        }
+      } else row.note = "the keeper did not see the pool before this close";
+      h.closes.push(row);
+      log(pool, `history: day ${d.day} ${["stable", "stock"].map((n) => row.vaults[n] && `${n} funding ${fmtTok(row.vaults[n].fundingTokens)} fees ${fmtTok(row.vaults[n].feeTokens)} price ${fmtTok(row.vaults[n].priceTokens)}`).filter(Boolean).join(", ") || row.note || "no vault in the pool"}`);
+    }
+    if (h.closes.length > HISTORY_MAX) h.closes.splice(0, h.closes.length - HISTORY_MAX);
+  }
+  // the pool as it stands now is the "before" of the next close
+  const vaults = [];
+  for (const V of S.vaults) {
+    if (!V) continue;
+    const hv = await holdingsOf(pool, st, V, 0, fill);
+    vaults.push(strs({ kind: V.kind, tier: V.v.tier, shares: hv.heldShares + hv.queuedOutShares, treasury: V.v.tier === st.hedgeTier && st.treasury === V.auth.toBase58(),
+      usdcDecimals: V.v.usdcDecimals, stockDecimals: V.v.stockDecimals, valueScale: V.v.valueScale }));
+  }
+  h.record = { lastSettled: st.lastSettled, lastValue: st.lastValue.toString(), fundingBps: st.fundingBps, feeBps: st.feeBps, tiers: st.tiers.map((t) => strs({ c: t.c, isLong: t.isLong, gen: t.gen, held: t.held, shares: t.shares })), vaults };
+  writeAtomic(historyFile(pool, dataRoot), JSON.stringify(h));
+}
+
 // ---------------------------------------------------------------- step 5: plan and the gap
 /** The plan for the current day: the queue, others, streaks and both vaults' decisions (pure given the reads). */
 async function planFor(pool, S, streak, fill) {
@@ -352,6 +399,7 @@ async function runPool(pool, keeper, dataRoot, { dry = false } = {}) {
     }
   }
   const streak = dry ? loadStreaks(pool, dataRoot) : await updateStreakFile(pool, S, dataRoot, fill);
+  if (!dry) { try { await updateHistory(pool, S, dataRoot, fill); } catch (e) { log(pool, `history not updated: ${noUrl(e)}`); } }   // display only
   let P = await planFor(pool, S, streak, fill);
   if (!P) { log(pool, "no trading day open: no plan"); return S.failed; }
   const userCutoff = P.cur.cutoff - P.st.userLeadSecs;
