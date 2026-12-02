@@ -1,0 +1,85 @@
+# Solana vaults — phase 2 interface (server ↔ web)
+
+Two people build phase 2 at the same time: **S** (keeper, strategy, desk, server endpoints, scripts) and **W** (the
+web pages). This file is the contract between them. Change it only together, and say so in the commit.
+
+## File ownership
+
+| Owner | Files |
+|---|---|
+| S | `server/solana-vault/**` (new), `server/solana-perp/{chain.mjs,bot.mjs,site.mjs,*.test.mjs}`, `idl/**`, `scripts/**`, `deploy/**`, `server/solana-perps.json` |
+| W | `web/**` only. `web/src/perp-*.ts` are shared with the Base site (base.sharepot.xyz): anything new there must be off for Base (Base has no vaults and no user lead) |
+| nobody | `programs/**` (phase 1, done), anything outside this worktree |
+
+## Product rules (from the owner, 2026-12-02/03)
+
+- Stable vault: deposit USDC, fills the **short** side via the hedge tier when longs are crowded; 0x while matched.
+- Stock vault: deposit USDC and/or SPYx, keeps half USDC + half stock; the stock half goes into Long 2x when shorts
+  are crowded (= 1x), plain stock otherwise (= 0.5x). It never sells stock to change state; it trades only to turn
+  deposits into half/half and to pay withdrawals.
+- Users of the pool **and** vault members stop `pool.user_lead_secs` (20 min) before each cutoff. Only the two vaults
+  act in that gap, from the final queue. A user request in the gap is refused (`UserWindowClosed`), not moved.
+- Keeper rules (thresholds are config, these are the defaults):
+  - "others" = everyone except the two vaults; `L`, `S` = others' in-pool exposure (Σ c × tokens per side) after
+    this close's queue (entries `dep_in` of both buckets, exits `red_queued` valued at the tier's share value);
+    `T = L + S`, `r = (L − S) / T`.
+  - streaks: per pool, the number of consecutive settled closes with `r ≥ 0.20` (long streak) / `r ≤ −0.20` (short
+    streak), updated once per settled close.
+  - stable vault enters when `r ≥ 0.20` and long streak ≥ 3 and the stock vault is out; target hedge tokens
+    `V* = T × (√(1 + r) − 1)` (in tokens), capped by what it can afford after pending withdrawals. While in: top up
+    only if target > 1.25 × current; reduce to target if current > `L − S` (would be unmatched); exit fully if
+    `r < 0.05`. Mirror image for the stock vault with shorts crowded (its long exposure is capped by the on-chain 1x
+    guard: Long 2x tokens ≤ its USDC).
+  - never both vaults newly in at once; withdrawals due at this close are freed first (exit enough at this close).
+  - after every close: price it (`close_day`), then immediately sell to cover `owed_usdc` (no member should wait).
+
+## `GET /api/vault-plan` (S writes, W reads)
+
+The keeper writes `<dataDir>/vault-plan.json` on every run while a day is open (and once more after acting in the
+gap, with `final: true`); `site.mjs` serves it as-is with `Cache-Control: max-age=30`, or `null` if missing/older
+than 15 min. Amounts are raw token units as decimal strings (SPYx: 8 decimals; USDC: 6).
+
+```json
+{
+  "at": 1796250000,
+  "pool": "7EfW9acZvE9NQWLYop2dcgdDLxp8um7QdRPXuTd9Vc7A",
+  "day": 3,
+  "userCutoff": 1796244000,
+  "cutoff": 1796245200,
+  "final": false,
+  "value": "74457375330",
+  "tiers": [ { "i": 0, "c": 2, "isLong": true, "tokens": "95053842", "queueIn": "0", "queueOut": "0" } ],
+  "others": { "long": "320000000", "short": "800000000" },
+  "streak": { "long": 0, "short": 2 },
+  "vaults": {
+    "stable": { "vault": "<pda>", "kind": 0, "inPool": "0", "action": "stay-out", "amount": "0",
+                "reason": "shorts ahead 43%: the stable vault only fills the short side when longs are ahead",
+                "navUsd": "1000000000", "exposure": 0 },
+    "stock":  { "vault": "<pda>", "kind": 1, "inPool": "0", "action": "wait", "amount": "0",
+                "reason": "shorts ahead 43% for 2 closes; enters after 3",
+                "navUsd": "1000000000", "exposure": 0.5 }
+  },
+  "forecast": { "long": "320000000", "short": "800000000", "matchedLong": 1, "matchedShort": 0.4,
+                "fundingBpsPerDay": 4.3, "payer": "short" }
+}
+```
+
+- `action` ∈ `stay-out | wait | enter | top-up | hold | reduce | exit`; `amount` = tokens it will move (or moved, when
+  `final`) at this close. `reason` is English; W maps actions to its own translated sentences and may show `reason`
+  only as a detail.
+- `forecast` = the state after this close if nothing else changes: both sides incl. queue and the vaults' actions;
+  `matchedLong = min(1, short/long)`, `matchedShort = min(1, long/short)`; funding = `funding_bps × |L−S|/(L+S)`
+  per day, paid by `payer`. W computes "and with your order of A in tier t" client-side with the same formulas.
+
+## Faucet (S extends, W calls)
+
+`POST /api/faucet` keeps its current body and rules for SPYx; adds `{"address": "...", "token": "usdc"}` → mints
+test USDC (amount and limits like SPYx's, same CSRF/Origin/IP rules). `GET /api/health` gains
+`"vaults": [{ "kind": 0, "vault": "...", "authority": "...", "usdcMint": "..." }, { "kind": 1, ... }]` and
+`"usdcMint"`, `"userLeadSecs"`.
+
+## On-chain reads (W, directly from the browser)
+
+Vault program `6ijx8wEhvUx9DymkaWMe77DH9o4UjDpeQD2RWymL9MGd`, IDL `idl/sharepot_vault.json`; accounts and PDAs in
+`programs/sharepot-vault/SPEC.md`. The perp IDL in `idl/sharepot_perp.json` is the new layout (`user_lead_secs`,
+`vaults` at the end of Pool).
