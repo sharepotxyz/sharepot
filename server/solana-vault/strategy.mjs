@@ -1,0 +1,333 @@
+// SharePot vaults on Solana: the keeper's rules as pure functions (no RPC, no keys), tested by strategy.test.mjs. The
+// keeper (keeper.mjs) reads the chain, calls these, and sends what they say. Rules: server/solana-vault/INTERFACE.md
+// "Keeper rules"; amounts are raw token units as BigInt (stock: the pool token, 8 decimals for SPYx; USDC: 6).
+//
+//  * "others" = every position in the pool except the two vaults' own. Their exposure after this close's queue:
+//    per tier, held + entries queued (dep_in, both buckets) − exits queued (red_queued at the tier's share value),
+//    minus the vaults' own tokens in that tier; L = Σ c × tokens on the long side, S on the short side, T = L + S,
+//    r = (L − S) / T. Every threshold test is done in integers (D × 10 000 ≥ bps × T), never with a rounded r.
+//  * Streaks: consecutive settled closes with r ≥ 0.20 (long) / r ≤ −0.20 (short), r taken from the pool as it stands
+//    after that settlement. Skipped days are no close: they neither count nor break a streak. A keeper that missed a
+//    settled close (it was down for a whole day) cannot know r at it and restarts the streak from the close it sees.
+//  * Stable vault (fills the short side through the hedge tier) enters when r ≥ 0.20, the long streak ≥ 3 and the
+//    stock vault is out; mirror image for the stock vault (long side, Long 2x) with shorts ahead. Target in tokens:
+//    V* = T(√(1 + |r|) − 1) / c = (√(T² + T·|D|) − T) / c — the size that maximises the funding the vault collects,
+//    H·(D − H)/(T + H) — capped by what it can afford (stable: its NAV after the withdrawals due at this close; stock:
+//    its stock and, the 1x guard, its USDC after them). While in: top up only if V* > 1.25 × current; reduce to V* if
+//    current > |L − S| (part would be unmatched); exit fully once |r| < 0.05 on its side; always reduce to the cap first
+//    (withdrawals due at this close are freed before anything else).
+//  * Never both vaults in after one close: a vault enters only when the other holds nothing after this close.
+//  * After a close: the stable vault sells all its loose stock (it is 0x: USDC or hedged stock only); the stock vault
+//    turns the deposits priced at that close into half USDC / half stock and sells the withdrawing members' share of
+//    its stock (it never trades to change state); then anything still short of what members are owed is sold.
+
+export const STABLE = 0, STOCK = 1;
+export const BPS = 10_000n;
+export const DEFAULTS = Object.freeze({ enterBps: 2000n, exitBps: 500n, streakCloses: 3, topUpBps: 12_500n, minTokens: 10_000n });
+
+const big = (x) => (typeof x === "bigint" ? x : BigInt(x));
+export const minB = (a, b) => (a < b ? a : b);
+export const maxB = (a, b) => (a > b ? a : b);
+export const ceilDiv = (a, b) => (a <= 0n ? 0n : (a + b - 1n) / b);
+
+/** floor(√n) for n ≥ 0. */
+export function isqrt(n) {
+  n = big(n);
+  if (n < 0n) throw new Error("isqrt of a negative number");
+  if (n < 2n) return n;
+  let x = 1n << BigInt((n.toString(2).length + 1) >> 1);   // ≥ √n
+  for (;;) { const y = (x + n / x) >> 1n; if (y >= x) return x; x = y; }
+}
+
+// ---------------------------------------------------------------- units
+/** Tokens a number of shares of `tier` ({held, shares}) is worth, rounded down. */
+export const sharesToTokens = (sh, tier) => (tier.shares > 0n ? (big(sh) * tier.held) / tier.shares : 0n);
+/** Shares of `tier` worth `tok` tokens (rounded up by default: an exit of these frees at least `tok`). */
+export function tokensToShares(tok, tier, up = true) {
+  if (tier.held === 0n || tier.shares === 0n) return 0n;
+  const n = big(tok) * tier.shares;
+  return up ? ceilDiv(n, tier.held) : n / tier.held;
+}
+/** USDC raw units of `x` raw stock units at perp value `value` (= the program's usd(): x × value × 10^usdcDec /
+ *  (valueScale × 10^stockDec)), rounded down or up. `m` = { usdcDecimals, stockDecimals, valueScale }. */
+export function usdOf(x, value, m, up = false) {
+  const num = big(value) * 10n ** BigInt(m.usdcDecimals), den = big(m.valueScale) * 10n ** BigInt(m.stockDecimals);
+  return up ? ceilDiv(big(x) * num, den) : (big(x) * num) / den;
+}
+/** Raw stock units worth `u` USDC raw units at `value`, rounded down or up. */
+export function tokensOfUsd(u, value, m, up = false) {
+  const num = big(value) * 10n ** BigInt(m.usdcDecimals), den = big(m.valueScale) * 10n ** BigInt(m.stockDecimals);
+  if (num === 0n) return 0n;
+  return up ? ceilDiv(big(u) * den, num) : (big(u) * den) / num;
+}
+
+// ---------------------------------------------------------------- the pool's queue and the vaults' share of it
+/** Entries and exits waiting for the next close(s): every unsettled Day account in `days` (normDay, any order), summed
+ *  per tier. `depIn` gross (both buckets), `redShares` only of the tier's current generation (an older one is void). */
+export function queueOf(pool, days) {
+  const n = pool.tiers.length, depIn = Array(n).fill(0n), redShares = Array(n).fill(0n);
+  for (const d of days) {
+    if (!d) continue;
+    for (let i = 0; i < n; i++) {
+      depIn[i] += d.batches[i][0].depIn + d.batches[i][1].depIn;
+      if (d.redGen[i] === pool.tiers[i].gen) redShares[i] += d.redQueued[i][0] + d.redQueued[i][1];
+    }
+  }
+  return { depIn, redShares };
+}
+
+/**
+ * One vault's tokens in its tier. `pos` = normPos or null; `filledShares` = shares of its filled entries not booked yet
+ * (the keeper credits them first, so normally 0); `feeShares` = the pool's waiting fee shares when the vault is the
+ * treasury and its tier the hedge tier (they are its own); entries/exits of days after `lastSettled` are still queued;
+ * those of `day` (the day being decided) are this gap's own requests.
+ *   now   — tokens it has in the tier now (its queued exits are still in the tier until their close)
+ *   after — after the queue fills (queued exits gone, queued entries in)
+ *   base  — like `after` but without this day's own requests: what the decision starts from
+ */
+export function vaultHoldings({ tier, pos, filledShares = 0n, feeShares = 0n, lastSettled, day }) {
+  let booked = 0n, outAll = 0n, outDay = 0n, inAll = 0n, inDay = 0n;
+  if (pos) {
+    if (pos.gen === tier.gen) booked = pos.shares;
+    for (const x of pos.exits) if (x.day > lastSettled && x.redGen === tier.gen) { outAll += x.red; if (x.day === day) outDay += x.red; }
+    for (const e of pos.entries) if (e.day > lastSettled) { inAll += e.dep; if (e.day === day) inDay += e.dep; }
+  }
+  const heldShares = booked + filledShares + feeShares;
+  return {
+    heldShares, queuedOutShares: outAll, reqOutShares: outDay, queuedIn: inAll, reqIn: inDay,
+    now: sharesToTokens(heldShares + outAll, tier),
+    after: sharesToTokens(heldShares, tier) + inAll,
+    base: sharesToTokens(heldShares + outDay, tier) + inAll - inDay,
+  };
+}
+
+/**
+ * Others' exposure after the queue. `queue` = queueOf(...); `vaults` = [{ tier: index, after: tokens }] (the vaults'
+ * own tokens after the queue, from vaultHoldings). Returns per tier { i, c, isLong, tokens (held now), queueIn,
+ * queueOut (exits at the share value), others } and the sums `long`, `short` (Σ c × others' tokens).
+ */
+export function othersAfterQueue(pool, queue, vaults) {
+  let long = 0n, short = 0n;
+  const tiers = pool.tiers.map((t, i) => {
+    const queueOut = sharesToTokens(queue.redShares[i], t);
+    let others = t.held + queue.depIn[i] - queueOut;
+    for (const v of vaults) if (v.tier === i) others -= v.after;
+    if (others < 0n) others = 0n;
+    if (t.isLong) long += BigInt(t.c) * others; else short += BigInt(t.c) * others;
+    return { i, c: t.c, isLong: t.isLong, tokens: t.held, queueIn: queue.depIn[i], queueOut, others };
+  });
+  return { tiers, long, short };
+}
+
+/** Others' exposure as the pool stands after its last settlement (no queue): `vaults` = [{ tier, now }]. */
+export function othersSettled(pool, vaults) {
+  let long = 0n, short = 0n;
+  pool.tiers.forEach((t, i) => {
+    let o = t.held;
+    for (const v of vaults) if (v.tier === i) o -= v.now;
+    if (o < 0n) o = 0n;
+    if (t.isLong) long += BigInt(t.c) * o; else short += BigInt(t.c) * o;
+  });
+  return { long, short };
+}
+
+/** r as a plain number (display only; every rule compares in integers). */
+export const ratio = (L, S) => (L + S > 0n ? Number(L - S) / Number(L + S) : 0);
+/** |r| ≥ bps/10 000 with the crowded side `longs` (true) or shorts (false). */
+export function ahead(L, S, longs, bps) {
+  const T = L + S, D = longs ? L - S : S - L;
+  return T > 0n && D > 0n && D * BPS >= big(bps) * T;
+}
+
+// ---------------------------------------------------------------- streaks
+/**
+ * `prev` = { day, long, short } (the last settled day counted, 0 at first); `lastSettled` = the pool's last settled or
+ * skipped day; `settledDays` = the days in (prev.day, lastSettled] that SETTLED (skipped ones left out); L, S = others'
+ * exposure after the last of them. Returns the new { day, long, short }.
+ */
+export function updateStreaks(prev, { lastSettled, settledDays, L, S }, cfg = DEFAULTS) {
+  const p = { day: prev?.day ?? 0, long: prev?.long ?? 0, short: prev?.short ?? 0 };
+  if (lastSettled <= p.day) return p;
+  const n = settledDays.filter((d) => d > p.day && d <= lastSettled).length;
+  if (n === 0) return { ...p, day: lastSettled };                       // only skipped days: no close happened
+  const fresh = n === 1 && p.day > 0;                                      // exactly the next close: extend; else restart
+  const lng = ahead(L, S, true, cfg.enterBps), sht = ahead(L, S, false, cfg.enterBps);
+  return { day: lastSettled, long: lng ? (fresh ? p.long + 1 : 1) : 0, short: sht ? (fresh ? p.short + 1 : 1) : 0 };
+}
+
+// ---------------------------------------------------------------- targets and caps
+/** V* in tokens of a tier with multiple c: (√(T² + T·D) − T) / c, D = the crowded side's lead (> 0). */
+export function vStar(L, S, kind, c = 1) {
+  const T = L + S, D = kind === STABLE ? L - S : S - L;
+  if (T <= 0n || D <= 0n) return 0n;
+  return (isqrt(T * T + T * D) - T) / BigInt(c);
+}
+/** Stable vault: the most hedge tokens it may hold after this close — its NAV kept by the members who stay
+ *  ((1 − f) × NAV, f = shares leaving at this close / all shares), in tokens at `value`. */
+export function stableCap({ navUsd, redShares, totalShares, value, m }) {
+  if (totalShares <= 0n || navUsd <= 0n) return 0n;
+  return tokensOfUsd((navUsd * (totalShares - redShares)) / totalShares, value, m, false);
+}
+/** Stock vault: the most Long 2x tokens after this close — the stock the staying members keep (after any USDC it still
+ *  owes is sold out of it) and, the 1x guard, no more than their USDC is worth. `usdcOwn` = USDC net of pending
+ *  deposits and of what is owed (may be < 0); `stockOwn` = its own stock, loose and in the pool. */
+export function stockCap({ usdcOwn, stockOwn, redShares, totalShares, value, m }) {
+  if (totalShares <= 0n) return 0n;
+  const keep = (x) => (x * (totalShares - redShares)) / totalShares;
+  let stock = keep(stockOwn), usdc = 0n;
+  if (usdcOwn < 0n) stock -= tokensOfUsd(-usdcOwn, value, m, true); else usdc = keep(usdcOwn);
+  return maxB(0n, minB(stock, tokensOfUsd(usdc, value, m, false)));
+}
+
+const pct = (L, S) => `${Math.round(Math.abs(ratio(L, S)) * 100)}%`;
+const fmt = (raw, dec = 8) => (Number(raw) / 10 ** dec).toLocaleString("en-US", { maximumFractionDigits: 4 });
+
+/**
+ * The decision for one vault at this close. kind STABLE / STOCK; L, S = others' exposure after the queue; streak =
+ * { long, short }; base = its tokens after this close if it does nothing now; cap = stableCap / stockCap; otherOut = the
+ * other vault holds nothing after this close; c = its tier's multiple. Returns { action, target, amount, reason }:
+ * action ∈ stay-out | wait | enter | top-up | hold | reduce | exit, target = its tokens after this close, amount =
+ * tokens it moves (|target − base|).
+ */
+export function decide({ kind, L, S, streak, base, cap, otherOut, c = 1, cfg = DEFAULTS }) {
+  const stable = kind === STABLE, side = stable ? "longs" : "shorts", other = stable ? "the stock vault" : "the stable vault";
+  const fills = stable ? "the short side" : "the long side", n = stable ? streak.long : streak.short;
+  const lead = pct(L, S), crowded = ahead(L, S, stable, cfg.enterBps), stay = ahead(L, S, stable, cfg.exitBps);
+  const D = stable ? L - S : S - L, v = vStar(L, S, kind, c), capped = maxB(cap, 0n), min = cfg.minTokens;
+  const out = (action, reason) => ({ action, target: base, amount: 0n, reason });
+  const move = (action, target, reason) => ({ action, target, amount: target > base ? target - base : base - target, reason });
+  const capNote = (t) => (t < v ? `, capped at ${fmt(t)} by what it can afford after the withdrawals due` : "");
+  if (base < min) {
+    if (!crowded) {
+      if (L + S === 0n) return out("stay-out", "the pool is empty");
+      if (D <= 0n) return out("stay-out", `${stable ? "shorts" : "longs"} ahead ${lead}: the ${stable ? "stable" : "stock"} vault only fills ${fills} when ${side} are ahead`);
+      return out("stay-out", `${side} ahead ${lead}: enters only when ${side} are ${Number(cfg.enterBps) / 100}% ahead`);
+    }
+    if (n < cfg.streakCloses) return out("wait", `${side} ahead ${lead} for ${n} close${n === 1 ? "" : "s"}; enters after ${cfg.streakCloses}`);
+    if (!otherOut) return out("wait", `${side} ahead ${lead}, but ${other} is in: the two vaults are never in at once`);
+    const t = minB(v, capped);
+    if (t < min) return out("stay-out", `${side} ahead ${lead} for ${n} closes, but the vault has nothing to put in${cap < v ? " after the withdrawals due" : ""}`);
+    return move("enter", t, `${side} ahead ${lead} for ${n} closes: fills ${fills} with ${fmt(t)} tokens (T(√(1+r)−1) = ${fmt(v)}${capNote(t)})`);
+  }
+  if (!stay) return move("exit", 0n, `${side} ahead only ${D > 0n ? lead : "0%"} (below ${Number(cfg.exitBps) / 100}%): exits fully`);
+  let want = base, why = "hold";
+  if (BigInt(c) * base > D) { want = v; why = "unmatched"; }
+  else if (v * BPS > cfg.topUpBps * base && otherOut) { want = v; why = "top-up"; }
+  if (want > capped) { want = capped; why = want < base ? "cap" : why; }
+  if (want < min) return move("exit", 0n, why === "cap" ? "the withdrawals due take all it holds: exits fully" : `${side} ahead ${lead}: its target is below the smallest move, exits fully`);
+  const d = want > base ? want - base : base - want;
+  if (d < min) return out("hold", `${side} ahead ${lead}: holds ${fmt(base)} (target ${fmt(v)}; tops up above ${Number(cfg.topUpBps) / 100}% of it)`);
+  if (want > base) return move("top-up", want, `${side} ahead ${lead}: target ${fmt(v)} is more than ${Number(cfg.topUpBps) / 100}% of its ${fmt(base)}: tops up${capNote(want)}`);
+  if (why === "cap") return move("reduce", want, `withdrawals due at this close: frees ${fmt(base - want)} tokens first`);
+  return move("reduce", want, `${side} ahead ${lead}: ${fmt(base)} would be partly unmatched (lead ${fmt(D)}): reduces to the target ${fmt(want)}`);
+}
+
+/** Which vault decides first: the one that is in (its exit can free the way for the other), else the stable one. */
+export const decideOrder = (stableBase, stockBase, min = DEFAULTS.minTokens) => (stockBase >= min && stableBase < min ? [STOCK, STABLE] : [STABLE, STOCK]);
+
+// ---------------------------------------------------------------- what to send in the gap
+/**
+ * Requests that move the vault from `base` to `target` tokens after this close, given what it already requested for
+ * this day (`reqIn` entry tokens, `reqOutShares` exit shares) — so a second run in the same gap sends nothing more.
+ * `availShares` = shares it can still exit. Returns { enter, cancel, exitShares } (0n = nothing).
+ */
+export function gapOrders({ target, base, reqIn, reqOutShares, availShares, tier, minTokens = DEFAULTS.minTokens }) {
+  let wantIn = 0n, wantOut = 0n;
+  if (target > base) wantIn = target - base;
+  else if (target < base) wantOut = target === 0n ? availShares + reqOutShares : minB(availShares + reqOutShares, tokensToShares(base - target, tier, true));
+  const r = { enter: 0n, cancel: 0n, exitShares: 0n };
+  if (wantIn >= reqIn + minTokens) r.enter = wantIn - reqIn;
+  else if (reqIn >= wantIn + minTokens) r.cancel = reqIn - wantIn;
+  if (wantOut > reqOutShares) {
+    const sh = minB(wantOut - reqOutShares, availShares);
+    if (target === 0n || sharesToTokens(sh, tier) >= minTokens) r.exitShares = sh;
+  }
+  return r;
+}
+
+// ---------------------------------------------------------------- after a close
+/** The program's close_day NAV (port of engine.rs close_day): value of the current total_shares, rounded down. */
+export function navAtClose({ usdcBalance, stockBalance, posTokens, owedUsdc, pendingUsdc, pendingStock, value, m }) {
+  const a = usdcBalance + usdOf(stockBalance + posTokens, value, m, false);
+  const l = owedUsdc + pendingUsdc + usdOf(pendingStock, value, m, true);
+  return a - l;
+}
+
+/**
+ * The trade sent in the same transaction as close_day (so it happens exactly once per close). Inputs are the vault's
+ * state just before the close and the requests that close prices (`depUsdc`, `depStock`, `redShares`, summed over the
+ * VaultDays closed). Stable vault: sell all its loose stock. Stock vault: buy or sell the difference between the
+ * deposits' stock half and their stock, minus the withdrawing members' share of its stock (it keeps the rest as it is).
+ * Returns { buy, stock, usdc } (stock = tokens moved, usdc = USDC paid / received at `value`, rounded in the vault's
+ * favour) or null when there is nothing (or only dust) to trade.
+ */
+export function closeTrade(kind, s, m, minTokens = DEFAULTS.minTokens) {
+  const { usdcBalance, stockBalance, pendingUsdc, pendingStock, owedUsdc, posTokens, totalShares, redShares, depUsdc, depStock, value } = s;
+  const looseAfter = stockBalance - (pendingStock - depStock);            // its own loose stock once this close is priced
+  if (kind === STABLE) return sellQuote(looseAfter, value, m, minTokens);
+  const own = stockBalance - pendingStock + posTokens;
+  const w = totalShares > 0n ? (own * redShares) / totalShares : 0n;      // the leavers' share of its stock
+  const depValue = depUsdc + usdOf(depStock, value, m, false);
+  const half = tokensOfUsd(depValue / 2n, value, m, false);
+  const delta = half - depStock - w;
+  if (delta < 0n) return sellQuote(minB(-delta, looseAfter), value, m, minTokens);
+  if (delta < minTokens) return null;
+  // a buy may not dig into what is owed after this close (the program checks it too)
+  const nav = navAtClose({ usdcBalance, stockBalance, posTokens, owedUsdc, pendingUsdc, pendingStock, value, m });
+  const owedAfter = owedUsdc + (totalShares > 0n && nav > 0n ? (redShares * nav) / totalShares : 0n);
+  const spendable = usdcBalance - owedAfter - (pendingUsdc - depUsdc);
+  let stock = delta, usdc = usdOf(stock, value, m, false);
+  if (usdc > spendable) { stock = tokensOfUsd(maxB(spendable, 0n), value, m, false); usdc = usdOf(stock, value, m, false); }
+  return stock >= minTokens && usdc > 0n ? { buy: true, stock, usdc } : null;
+}
+
+/** A sale of `stock` loose tokens at `value`: the desk pays ceil(usd) (the vault's favour). */
+export function sellQuote(stock, value, m, minTokens = DEFAULTS.minTokens) {
+  if (stock < minTokens) return null;
+  const usdc = usdOf(stock, value, m, true);
+  return usdc > 0n ? { buy: false, stock, usdc } : null;
+}
+/** A purchase of `stock` tokens at `value`: the vault pays floor(usd) (its favour). */
+export function buyQuote(stock, value, m, minTokens = DEFAULTS.minTokens) {
+  if (stock < minTokens) return null;
+  const usdc = usdOf(stock, value, m, false);
+  return usdc > 0n ? { buy: true, stock, usdc } : null;
+}
+
+/** The program's price bound for a trade (vault engine check_buy_price / check_sell_price), checked before sending so a
+ *  wrong quote is our bug report, not a failed transaction. `v` = { tradeBoundBps, usdcDecimals, stockDecimals,
+ *  valueScale }, `value` = pool.last_value. */
+export function withinBound(q, v, value) {
+  const b = BigInt(v.tradeBoundBps);
+  if (q.buy) return q.usdc <= (usdOf(q.stock, value, v, false) * (BPS + b)) / BPS;
+  return q.usdc >= ceilDiv(usdOf(q.stock, value, v, true) * (BPS - b), BPS);
+}
+
+/** Whatever members are owed beyond the vault's USDC (net of pending deposits, which a claim never uses): the loose
+ *  stock to sell for it, rounded up so the USDC received covers it, at most what is loose. */
+export function shortfallSale({ usdcBalance, pendingUsdc, owedUsdc, looseStock, value, m, minTokens = 1n }) {
+  const need = pendingUsdc + owedUsdc - usdcBalance;
+  if (need <= 0n || looseStock <= 0n) return null;
+  return sellQuote(minB(tokensOfUsd(need, value, m, true), looseStock), value, m, minTokens);
+}
+
+// ---------------------------------------------------------------- the plan's forecast
+const round = (x, d) => Math.round(x * 10 ** d) / 10 ** d;
+/** Both sides after this close incl. the vaults' actions; fill ratios; funding per day and who pays it. */
+export function forecast({ long, short, fundingBps }) {
+  const T = long + short;
+  const matched = (a, b) => (a > 0n ? round(Math.min(1, Number(b) / Number(a)), 4) : 1);
+  return {
+    long: long.toString(), short: short.toString(), matchedLong: matched(long, short), matchedShort: matched(short, long),
+    fundingBpsPerDay: T > 0n ? round((fundingBps * Number(long > short ? long - short : short - long)) / Number(T), 2) : 0,
+    payer: long > short ? "long" : short > long ? "short" : null,
+  };
+}
+/** A vault's exposure to the stock as a multiple of its NAV after this close: loose stock counts 1x; stable: its hedge
+ *  tokens count 1x on the unmatched part; stock: Long 2x tokens count 1x + 1x on the matched part. */
+export function exposureOf({ kind, loose, inPool, matched, value, m, nav }) {
+  if (nav <= 0n) return 0;
+  const lo = Number(usdOf(loose, value, m)), p = Number(usdOf(inPool, value, m));
+  const x = kind === STABLE ? lo + p * (1 - matched) : lo + p * (1 + matched);
+  return round(x / Number(nav), 4);
+}
