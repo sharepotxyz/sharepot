@@ -14,7 +14,7 @@ import { Connection, Keypair, LAMPORTS_PER_SOL, PublicKey, SystemProgram, Transa
 import {
   TOKEN_2022_PROGRAM_ID as T22, TOKEN_PROGRAM_ID as TCL, ExtensionType, AccountState, getMintLen, createInitializeMintInstruction, createInitializeMetadataPointerInstruction,
   createInitializePermanentDelegateInstruction, createInitializeDefaultAccountStateInstruction, createInitializeScaledUiAmountConfigInstruction,
-  createInitializePausableConfigInstruction, createInitializeTransferHookInstruction, getAssociatedTokenAddressSync, createAssociatedTokenAccountIdempotentInstruction, createMintToInstruction,
+  createInitializePausableConfigInstruction, createInitializeTransferHookInstruction, getAssociatedTokenAddressSync, createAssociatedTokenAccountIdempotentInstruction, createMintToInstruction, createTransferInstruction,
 } from "@solana/spl-token";
 
 const { BN, AnchorProvider, Program, Wallet } = anchor;
@@ -158,8 +158,12 @@ async function main() {
   await userDo(K.shortB, (u) => u.deposit(1, 3, 20n * ONE));
   const member = async (kind, who, f) => { const v = await vaultOf(kind), vix = await VC.vaultIxs(P, v), book = await VC.memberBookDays(v, who.publicKey); return C.send([await f(vix, book, v)], [who]); };
   await member(0, K.alice, (x, book) => x.deposit(K.alice.publicKey, 1, 5000n * USD, 0n, book));
-  await member(1, K.bob, (x, book) => x.deposit(K.bob.publicKey, 1, 2000n * USD, 10n * ONE, book));
-  log("day 1: longA 100 SPYx Long 2x, shortB 20 SPYx Short 1x; alice $5,000 → stable vault; bob $2,000 + 10 SPYx → stock vault");
+  // audit ⑥: before the pool's first close the stock has no value, so a stock deposit is refused (NoPrice)
+  let noPrice = "";
+  try { await member(1, K.bob, (x, book) => x.deposit(K.bob.publicKey, 1, 2000n * USD, 10n * ONE, book)); noPrice = "accepted!"; } catch (e) { noPrice = errText(e); }
+  check("a stock deposit before the pool's first close is refused (NoPrice)", /NoPrice/.test(noPrice), noPrice.slice(0, 160));
+  await member(1, K.bob, (x, book) => x.deposit(K.bob.publicKey, 1, 3000n * USD, 0n, book));
+  log("day 1: longA 100 SPYx Long 2x, shortB 20 SPYx Short 1x; alice $5,000 → stable vault; bob $3,000 → stock vault");
 
   const waitSettled = (d) => waitFor(`day ${d} settled`, async () => (await st()).lastSettled >= d, DAY * 4);
   const waitPriced = (kind, d) => waitFor(`${kind ? "stock" : "stable"} vault priced day ${d}`, async () => (await vaultOf(kind)).lastPricedDay >= d, DAY * 2);
@@ -177,11 +181,11 @@ async function main() {
   check("a stranger prices day 1 for both vaults (close_day needs no signer)", (await vaultOf(0)).lastPricedDay === 1 && (await vaultOf(1)).lastPricedDay === 1);
   fs.rmSync(pauseFile);
   // the stock vault's half/half follows from its state, at the desk's live price (the last close, right after it)
-  const sv1 = await waitFor("the stock vault half/half after a close someone else sent", async () => { const v = await vaultOf(1); return (await bal(new PublicKey(v.usdcAccount))) < 2000n * USD ? v : null; }, DAY);
+  const sv1 = await waitFor("the stock vault half/half after a close someone else sent", async () => { const v = await vaultOf(1); return (await bal(new PublicKey(v.usdcAccount))) < 3000n * USD ? v : null; }, DAY);
   const u1 = await bal(new PublicKey(sv1.usdcAccount)), s1 = await bal(new PublicKey(sv1.stockAccount));
-  // at the desk's live price: the last close right after it ($100: exactly 5 more), day 2's ($101) later in the day
-  check("stock vault, first close priced by a stranger: $2,000 + 10 SPYx at $100 still become $1,500 + ≈15 SPYx (bought from the desk from its state, not tied to the close)",
-    u1 >= 1500n * USD && u1 < 1500n * USD + 10_000n && s1 > (1495n * ONE) / 100n && s1 <= 15n * ONE, `USDC ${usd(u1)}, stock ${tok(s1)}`);
+  // at the desk's live price: the last close right after it ($100: exactly 15), day 2's ($101) later in the day
+  check("stock vault, first close priced by a stranger: $3,000 at $100 still becomes $1,500 + ≈15 SPYx (bought from the desk from its state, not tied to the close)",
+    u1 >= 1500n * USD && u1 < 1500n * USD + 10_000n && s1 > (1485n * ONE) / 100n && s1 <= 15n * ONE, `USDC ${usd(u1)}, stock ${tok(s1)}`);
   const stv1 = await vaultOf(0);
   const fees1 = (await st()).feeShares;
   check("stable vault, first close: alice's $5,000 priced at 1e6 shares per raw unit; as the treasury it also owns day 1's entry fees (hedge shares)",
@@ -326,6 +330,20 @@ async function main() {
   await waitFor("the stock vault's entry booked", async () => { const p = await vposOf(1); return p && p.entries.length === 0 && p.shares > 0n; }, DAY);
   const p10 = await waitPlan("day 10", (p) => p.day === 10 && p.vaults.stock.inPool !== "0", DAY);
   check("plan day 10: the stock vault holds, about 1x the stock", ["hold", "top-up", "reduce"].includes(p10.vaults.stock.action) && p10.vaults.stock.exposure > 0.9 && p10.vaults.stock.exposure < 1.1, `${p10.vaults.stock.action}, exposure ${p10.vaults.stock.exposure}`);
+
+  // ---------------------------------------------------------------- a gift is not money of the vault (audit F-A)
+  // USDC sent straight to the stable vault's account: its books ignore it, so neither its NAV (the keeper's plan, the
+  // program's) nor anyone's share price moves; only the admin's top_up adds to the books
+  const stvG = await vaultOf(0), giftAta = uAta(K.mallory.publicKey);
+  const navG0 = BigInt(plan().vaults.stable.navUsd);
+  await C.send([createAssociatedTokenAccountIdempotentInstruction(K.mallory.publicKey, giftAta, K.mallory.publicKey, usdcMint, TCL), createMintToInstruction(usdcMint, giftAta, K.faucet.publicKey, 1000n * USD, [], TCL),
+    createTransferInstruction(giftAta, new PublicKey(stvG.usdcAccount), K.mallory.publicKey, 1000n * USD, [], TCL)], [K.mallory, K.faucet]);
+  const giftAt = await chainNow();
+  const pG = await waitPlan("a plan after the gift", (p) => p.at > giftAt + 2, DAY);
+  const stvG1 = await vaultOf(0), balG = await bal(new PublicKey(stvG1.usdcAccount));
+  check("a gift of $1,000 into the stable vault's USDC account is not counted: its books, its NAV and the plan ignore it",
+    balG - stvG1.usdcLedger >= 1000n * USD && BigInt(pG.vaults.stable.navUsd) - navG0 < 10n * USD && navG0 - BigInt(pG.vaults.stable.navUsd) < 10n * USD,
+    `balance ${usd(balG)}, ledger ${usd(stvG1.usdcLedger)}, plan NAV ${usd(navG0)} → ${usd(BigInt(pG.vaults.stable.navUsd))}`);
 
   // ---------------------------------------------------------------- the site's indexes and the keeper's history
   const getJson = async (p) => (await fetch(`${SITE}${p}`)).json();
