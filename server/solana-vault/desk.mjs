@@ -1,19 +1,24 @@
 // The desk of the SharePot vaults on a test network: the counterparty of every vault trade. It trades only through the
-// vault program's `trade` instruction (the keeper and the desk both sign), always at the pool's last settled value
-// (pool.last_value) with the rounding in the vault's favour — a purchase costs floor(usd(stock)), a sale pays
-// ceil(usd(stock)) — so a vault's NAV never moves by trading with it. The program bounds the price anyway (±3 %).
+// vault program's `trade` instruction (the keeper and the desk both sign), at the live price — the last close moved by
+// the stock's move since (strategy.mjs deskValue: Yahoo's last regular trade, at most 2 minutes old while the market is
+// open) — with the rounding in the vault's favour: a purchase costs floor(usd(stock)), a sale pays ceil(usd(stock)).
+// So the stable vault buys its hedge at today's price, not yesterday's close (audit 2026-12-02, reliability 清單外-5:
+// it was not 0x on its entry day). The program bounds the price (±3 % of the last close): beyond it, no trade.
+// The desk key lives with the keeper on the Tokyo host, never on the web server (audit 清單外 D).
 //
 // It keeps itself stocked from the network's faucet key (FAUCET_KEYPAIR, the key the site's faucet pays from):
 //   * mock USDC: the faucet key is the mint authority (scripts/solana-vault-init.mjs creates the mint that way): minted.
 //   * the pool's test stock (mock SPYx): the faucet key holds its supply; its mint authority is the devnet deployer
 //     (= the pool admin, which never lives on the VPS), so the desk is topped up by transfer, never by minting.
 // Test networks only (solana-perps.json `test: true`): on a real network a desk is a real market maker, not this.
-//   env: VAULT_DESK_KEY_FILE (the desk key), FAUCET_KEYPAIR, DESK_MIN_USDC (100000 USDC), DESK_MIN_STOCK (200 tokens)
+//   env: VAULT_DESK_KEY_FILE (the desk key), FAUCET_KEYPAIR, DESK_MIN_USDC (100000 USDC), DESK_MIN_STOCK (200 tokens):
+//        both checked by config.mjs and passed in (a typo fails the run loudly instead of crashing at import)
 import fs from "node:fs";
 import { Keypair, PublicKey } from "@solana/web3.js";
 import { TOKEN_PROGRAM_ID, getAssociatedTokenAddressSync, createAssociatedTokenAccountIdempotentInstruction, createMintToInstruction, createTransferCheckedInstruction } from "@solana/spl-token";
-import { cfg, conn, tokenProgramOf } from "../solana-perp/chain.mjs";
+import { CHAIN_KEY, cfg, conn, tokenProgramOf } from "../solana-perp/chain.mjs";
 import { withRetry } from "../retry.mjs";
+import { notify } from "../notify.mjs";
 import { balanceOf } from "./vchain.mjs";
 import { withinBound } from "./strategy.mjs";
 
@@ -35,15 +40,13 @@ export async function openDesk({ keyFile = process.env.VAULT_DESK_KEY_FILE, fauc
   };
 }
 
-const MIN_USDC = BigInt(Math.round(Number(process.env.DESK_MIN_USDC ?? 100_000) * 1e6));
-const MIN_STOCK = BigInt(Math.round(Number(process.env.DESK_MIN_STOCK ?? 200) * 1e8));
-
 /**
  * Instructions (and extra signers) that make sure the desk can deliver `needUsdc` USDC and `needStock` stock now, with
- * DESK_MIN_* left over: creates its token accounts, mints USDC / transfers stock from the faucet key. `payer` pays the
- * account rent and the fee. Throws when it cannot (no faucet key, faucet short of stock, not a test network).
+ * `mins` (DESK_MIN_*, raw units) left over: creates its token accounts, mints USDC / transfers stock from the faucet key.
+ * `payer` pays the account rent and the fee. Throws when it cannot (no faucet key, faucet short of stock, not a test
+ * network); a faucet that cannot cover the desk any more also alerts (the site's faucet hands out the same stock).
  */
-export async function restock(desk, payer, { needUsdc = 0n, needStock = 0n } = {}) {
+export async function restock(desk, payer, { needUsdc = 0n, needStock = 0n } = {}, { usdc: MIN_USDC = 100_000n * 1_000_000n, stock: MIN_STOCK = 200n * 100_000_000n } = {}) {
   const [hasU, hasS] = await Promise.all([balanceOf(desk.usdc), balanceOf(desk.stock)]);
   const ixs = [], signers = [];
   // below what it must pay now plus its minimum: topped up to that plus twice the minimum
@@ -62,7 +65,10 @@ export async function restock(desk, payer, { needUsdc = 0n, needStock = 0n } = {
   }
   if (shortS > 0n) {
     const from = getAssociatedTokenAddressSync(desk.stockMint, f, false, desk.stockTp), have = await balanceOf(from);
-    if (have < shortS) throw new Error(`the faucet key holds ${have} of the stock token, the desk needs ${shortS}: top the faucet up (the mint authority is the deployer key)`);
+    if (have < shortS) {
+      notify(`Vaults ${CHAIN_KEY}: the faucet cannot stock the vault desk`, `The faucet key ${f.toBase58()} holds ${have} raw units of the stock token; the desk needs ${shortS}. Vault trades fail until the deployer mints more to the faucet (Tokyo).`, `vault-desk-faucet-${CHAIN_KEY}`, 360);
+      throw new Error(`the faucet key holds ${have} of the stock token, the desk needs ${shortS}: top the faucet up (the mint authority is the deployer key)`);
+    }
     const dec = (await withRetry(() => conn.getParsedAccountInfo(desk.stockMint, "confirmed"), 4, "stock mint")).value.data.parsed.info.decimals;
     ixs.push(createAssociatedTokenAccountIdempotentInstruction(payer, desk.stock, desk.publicKey, desk.stockMint, desk.stockTp),
       createTransferCheckedInstruction(from, desk.stockMint, desk.stock, f, shortS, dec, [], desk.stockTp));

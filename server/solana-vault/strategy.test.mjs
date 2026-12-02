@@ -251,29 +251,61 @@ test("gap orders: what to send now, idempotent across runs of one gap; cancel, e
   assert.deepEqual(K.gapOrders({ target: 0n + 1n, base: 2n, reqIn: 0n, reqOutShares: 0n, availShares: 10n, tier: t3, minTokens: 1n }), { enter: 0n, cancel: 0n, exitShares: 4n });
 });
 
-test("close trade: stable sells its loose stock; stock turns deposits half/half and sells the leavers' share", () => {
-  const base = { usdcBalance: 0n, stockBalance: 0n, pendingUsdc: 0n, pendingStock: 0n, owedUsdc: 0n, posTokens: 0n, totalShares: 0n, redShares: 0n, depUsdc: 0n, depStock: 0n, value: V100 };
-  const q = (kind, s) => K.closeTrade(kind, { ...base, ...s }, M);
-  // stable: 20 tokens came back from an exit → sold at the close, the desk pays ceil
-  assert.deepEqual(q(K.STABLE, { stockBalance: tok(20), usdcBalance: usd(3000), totalShares: 5n }), { buy: false, stock: tok(20), usdc: usd(2000) });
-  assert.equal(q(K.STABLE, { usdcBalance: usd(3000) }), null, "nothing loose");
-  // stock vault, first close: $2,000 USDC + 10 tokens in → $3,000 → 15 tokens: buy 5 for $500
-  assert.deepEqual(q(K.STOCK, { usdcBalance: usd(2000), stockBalance: tok(10), pendingUsdc: usd(2000), pendingStock: tok(10), depUsdc: usd(2000), depStock: tok(10) }), { buy: true, stock: tok(5), usdc: usd(500) });
-  // stock only in → sell half
-  assert.deepEqual(q(K.STOCK, { stockBalance: tok(10), pendingStock: tok(10), depStock: tok(10) }), { buy: false, stock: tok(5), usdc: usd(500) });
-  // exactly half/half in → nothing
-  assert.equal(q(K.STOCK, { usdcBalance: usd(1000), stockBalance: tok(10), pendingUsdc: usd(1000), pendingStock: tok(10), depUsdc: usd(1000), depStock: tok(10) }), null);
-  // a member with a quarter of the shares leaves: a quarter of its stock (loose 10 + 10 in the pool... only 10 loose) is sold
-  assert.deepEqual(q(K.STOCK, { usdcBalance: usd(2000), stockBalance: tok(10), posTokens: tok(10), totalShares: 4n, redShares: 1n }), { buy: false, stock: tok(5), usdc: usd(500) });
-  // ... capped by what is loose
-  assert.deepEqual(q(K.STOCK, { usdcBalance: usd(2000), stockBalance: tok(2), posTokens: tok(18), totalShares: 4n, redShares: 1n }), { buy: false, stock: tok(2), usdc: usd(200) });
-  // netting: a deposit of $1,000 USDC (buys $500 of stock) against a leaver's 5 tokens → sells 0 … buys 0: 5 − 5
-  assert.equal(q(K.STOCK, { usdcBalance: usd(3000), stockBalance: tok(20), pendingUsdc: usd(1000), depUsdc: usd(1000), totalShares: 4n, redShares: 1n }), null);
-  // a purchase never digs into what is owed after the close: $2,000 owed now, $900 of free USDC → buys $900 only
-  const capped = q(K.STOCK, { usdcBalance: usd(3900), owedUsdc: usd(2000), stockBalance: tok(20), pendingUsdc: usd(1000), depUsdc: usd(1000), totalShares: 4n, redShares: 0n, posTokens: 0n });
-  assert.deepEqual(capped, { buy: true, stock: tok(5), usdc: usd(500) });
-  const tight = q(K.STOCK, { usdcBalance: usd(2300), owedUsdc: usd(2000), stockBalance: tok(20), pendingUsdc: usd(1000), depUsdc: usd(1000), totalShares: 4n });
-  assert.deepEqual(tight, { buy: true, stock: tok(3), usdc: usd(300) });
+test("stock vault half/half from its state alone (whoever sent the close): the band, deposits, leavers, what is owed first, loose stock only", () => {
+  const r = (s) => K.stockRebalance({ usdcOwn: 0n, looseStock: 0n, inPool: 0n, value: V100, m: M, ...s });
+  // audit 2026-12-02 清單外 B: a stranger priced the first close; the deposits ($2,000 + 10 tokens at $100) are the
+  // vault's own now, so its state alone says buy $500 (= 5 tokens at the last close) — nothing depends on the close tx
+  assert.deepEqual(r({ usdcOwn: usd(2000), looseStock: tok(10) }), { buy: true, usdc: usd(500) });
+  assert.deepEqual(r({ looseStock: tok(10) }), { buy: false, stock: tok(5) }, "stock only: sell half");
+  assert.equal(r({ usdcOwn: usd(1000), looseStock: tok(10) }), null, "half/half: nothing");
+  // the band: 5 % of the NAV (rounded down) — 102 of 2,102 ($105) is inside it, 110 of 2,110 ($105) is not
+  assert.equal(r({ usdcOwn: usd(1102), looseStock: tok(10) }), null);
+  assert.deepEqual(r({ usdcOwn: usd(1110), looseStock: tok(10) }), { buy: true, usdc: usd(55) });
+  assert.equal(r({ usdcOwn: usd(1110), looseStock: tok(10), bandBps: 1000n }), null, "the band is a setting");
+  // in Long 2x the same: its tokens in the pool are its stock, so entering or leaving trades nothing
+  assert.equal(r({ usdcOwn: usd(1000), inPool: tok(10) }), null);
+  assert.equal(r({ usdcOwn: usd(1000), looseStock: tok(4), inPool: tok(6) }), null);
+  // a quarter leaves at a close: $500 owed out of $1,000 USDC, 10 tokens ($1,000) → sells $250 (2.5 tokens)
+  assert.deepEqual(r({ usdcOwn: usd(500), looseStock: tok(10) }), { buy: false, stock: tok(2.5) });
+  // everyone but a few leave: it owes $500 more than its USDC → half the difference ($750) covers it
+  assert.deepEqual(r({ usdcOwn: -usd(500), looseStock: tok(10) }), { buy: false, stock: tok(7.5) });
+  // insolvent at the last close: it only pays what is owed, as far as its loose stock goes
+  assert.deepEqual(r({ usdcOwn: -usd(1500), looseStock: tok(10) }), { buy: false, stock: tok(10) });
+  assert.equal(r({ usdcOwn: -usd(1500) }), null);
+  // never what is in the pool (that moves only in the gap): 1 loose token of the 20 it has
+  assert.deepEqual(r({ usdcOwn: 0n, looseStock: tok(1), inPool: tok(19) }), { buy: false, stock: tok(1) });
+  assert.equal(r({ usdcOwn: usd(0.0002), looseStock: 0n, inPool: 0n }), null, "dust");
+  assert.equal(r({ usdcOwn: usd(2000), looseStock: tok(10), value: 0n }), null, "no close yet");
+});
+
+test("the desk's price: last close x live / last official close; fresh while open, the last close while closed", () => {
+  const wall = 1_800_000_000, live = (x) => ({ ok: true, price: 101.5, lastClose: 100, at: wall - 30, open: true, ...x });
+  const d = K.deskValue({ lastValue: V100, live: live(), wallNow: wall, maxAgeSecs: 120 });
+  assert.equal(d.value, 10_150_000_000n); assert.equal(d.movePct, 1.5);
+  // the multiplier is in the last value: only the move comes from the live source
+  assert.equal(K.deskValue({ lastValue: 7_445_737_533n, live: live({ price: 744.57, lastClose: 744.57 }), wallNow: wall }).value, 7_445_737_533n);
+  const stale = K.deskValue({ lastValue: V100, live: live({ at: wall - 121 }), wallNow: wall, maxAgeSecs: 120 });
+  assert.equal(stale.value, null); assert.match(stale.why, /121 s old/);
+  assert.equal(K.deskValue({ lastValue: V100, live: live({ at: wall - 7200, open: false }), wallNow: wall }).value, 10_150_000_000n, "a closed market's last price stands");
+  assert.match(K.deskValue({ lastValue: V100, live: { ok: false, reason: "Yahoo down" }, wallNow: wall }).why, /no live price \(Yahoo down\)/);
+  assert.equal(K.deskValue({ lastValue: 0n, live: live(), wallNow: wall }).value, null);
+  // beyond the program's ±3 % bound: no trade, and the plan says why
+  const up = K.deskValue({ lastValue: V100, live: live({ price: 103.5 }), wallNow: wall });
+  const q = K.buyQuote(tok(10), up.value, M, 1n);
+  assert.equal(q.usdc, usd(1035));
+  assert.match(K.boundNote(q, M, V100, up.movePct), /moved \+3\.5% since the last close: .* outside the program's ±3% bound/);
+  const ok = K.buyQuote(tok(10), K.deskValue({ lastValue: V100, live: live({ price: 102.9 }), wallNow: wall }).value, M, 1n);
+  assert.equal(K.boundNote(ok, M, V100, 2.9), null);
+  // a purchase for a sum: whole raw tokens at the desk's price, never more than the sum
+  assert.deepEqual(K.buyForUsdc(usd(1000), up.value, M, 1n), { buy: true, stock: 966_183_574n, usdc: 999_999_999n });
+});
+
+test("stray accounts of a vault's Authority: one listing with balances, empties and its own account skipped, largest first, capped", () => {
+  const own = "Own1111111111111111111111111111111111111111";
+  const accs = Array.from({ length: 400 }, (_, i) => ({ pubkey: `Empty${i}`, amount: "0" })).concat([{ pubkey: own, amount: "999" }, { pubkey: "Dust", amount: "7" }, { pubkey: "Claimed", amount: "500000000" }]);
+  assert.deepEqual(K.sweepPlan(accs, own, 8).map((a) => a.pubkey), ["Claimed", "Dust"]);
+  const many = Array.from({ length: 30 }, (_, i) => ({ pubkey: `D${i}`, amount: String(i + 1) }));
+  assert.deepEqual(K.sweepPlan(many, own, 8).map((a) => a.pubkey), ["D29", "D28", "D27", "D26", "D25", "D24", "D23", "D22"]);
 });
 
 test("quotes round in the vault's favour and stay inside the program's bound; shortfall sales cover what is owed", () => {

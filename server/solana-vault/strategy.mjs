@@ -26,13 +26,19 @@
 //    close where members leave. The stable vault keeps VAULT_RESERVE_BPS (1 %) of its NAV in USDC for what a close
 //    adds to the NAV but not to its cash (fee shares, funding on what stays invested).
 //  * Never both vaults in after one close: a vault enters only when the other holds nothing after this close.
-//  * After a close: the stable vault sells all its loose stock (it is 0x: USDC or hedged stock only); the stock vault
-//    turns the deposits priced at that close into half USDC / half stock and sells the withdrawing members' share of
-//    its stock (it never trades to change state); then anything still short of what members are owed is sold.
+//  * Trades are state-based, never tied to sending a close (anyone may send close_day; audit 2026-12-02 清單外 B):
+//    outside the gap the stable vault sells any loose stock it has (it is 0x: USDC or hedged stock only), and the
+//    stock vault keeps its own USDC and its own stock (loose + in the pool, at the last close) within VAULT_BAND_BPS
+//    (5 %) of its NAV of each other by trading half the difference — that turns priced deposits into half/half and
+//    pays leavers (their share of its stock is sold) whoever priced the close. It never sells stock to change state:
+//    entering or leaving Long 2x moves stock between loose and the pool, which the band does not see.
+//  * The desk quotes the live price: last close × (live price / last official close), from a live price at most
+//    VAULT_LIVE_MAX_AGE_SECS old while the market is open (the last session's final price while it is closed), and
+//    only inside the program's ±trade bound of the last close; without one the vault does not trade (and says why).
 
 export const STABLE = 0, STOCK = 1;
 export const BPS = 10_000n;
-export const DEFAULTS = Object.freeze({ enterBps: 2000n, exitBps: 500n, streakCloses: 3, topUpBps: 12_500n, minTokens: 10_000n, reserveBps: 100n, inBps: 100n });
+export const DEFAULTS = Object.freeze({ enterBps: 2000n, exitBps: 500n, streakCloses: 3, topUpBps: 12_500n, minTokens: 10_000n, reserveBps: 100n, inBps: 100n, bandBps: 500n });
 /** The fewest tokens in its tier that make a vault "in": inBps of its NAV, and never below minTokens. */
 export const inMinOf = (navUsd, value, m, cfg = DEFAULTS) => maxB(cfg.minTokens, navUsd > 0n ? tokensOfUsd((navUsd * cfg.inBps) / BPS, value, m, false) : 0n);
 
@@ -279,31 +285,63 @@ export function navAtClose({ usdcBalance, stockBalance, posTokens, owedUsdc, pen
 }
 
 /**
- * The trade sent in the same transaction as close_day (so it happens exactly once per close). Inputs are the vault's
- * state just before the close and the requests that close prices (`depUsdc`, `depStock`, `redShares`, summed over the
- * VaultDays closed). Stable vault: sell all its loose stock. Stock vault: buy or sell the difference between the
- * deposits' stock half and their stock, minus the withdrawing members' share of its stock (it keeps the rest as it is).
- * Returns { buy, stock, usdc } (stock = tokens moved, usdc = USDC paid / received at `value`, rounded in the vault's
- * favour) or null when there is nothing (or only dust) to trade.
+ * The stock vault's half/half, from its state alone (whoever sent the close; outside the gap). `usdcOwn` = USDC net of
+ * pending deposits and of what is owed (may be < 0 right after a close that priced withdrawals), `looseStock` = its
+ * stock not pending, `inPool` = its tokens in the perp (held, queued, unclaimed), all valued at the last close
+ * (`value`). When the two halves differ by more than `bandBps` of its NAV it trades half the difference: { buy: true,
+ * usdc } spends that much USDC on stock, { buy: false, stock } sells that many loose tokens (never more than are loose:
+ * what is in the pool moves only in the gap). Whatever it owes beyond its USDC is always covered first, as far as its
+ * loose stock goes. null = inside the band (or dust).
  */
-export function closeTrade(kind, s, m, minTokens = DEFAULTS.minTokens) {
-  const { usdcBalance, stockBalance, pendingUsdc, pendingStock, owedUsdc, posTokens, totalShares, redShares, depUsdc, depStock, value } = s;
-  const looseAfter = stockBalance - (pendingStock - depStock);            // its own loose stock once this close is priced
-  if (kind === STABLE) return sellQuote(looseAfter, value, m, minTokens);
-  const own = stockBalance - pendingStock + posTokens;
-  const w = totalShares > 0n ? (own * redShares) / totalShares : 0n;      // the leavers' share of its stock
-  const depValue = depUsdc + usdOf(depStock, value, m, false);
-  const half = tokensOfUsd(depValue / 2n, value, m, false);
-  const delta = half - depStock - w;
-  if (delta < 0n) return sellQuote(minB(-delta, looseAfter), value, m, minTokens);
-  if (delta < minTokens) return null;
-  // a buy may not dig into what is owed after this close (the program checks it too)
-  const nav = navAtClose({ usdcBalance, stockBalance, posTokens, owedUsdc, pendingUsdc, pendingStock, value, m });
-  const owedAfter = owedUsdc + (totalShares > 0n && nav > 0n ? (redShares * nav) / totalShares : 0n);
-  const spendable = usdcBalance - owedAfter - (pendingUsdc - depUsdc);
-  let stock = delta, usdc = usdOf(stock, value, m, false);
-  if (usdc > spendable) { stock = tokensOfUsd(maxB(spendable, 0n), value, m, false); usdc = usdOf(stock, value, m, false); }
-  return stock >= minTokens && usdc > 0n ? { buy: true, stock, usdc } : null;
+export function stockRebalance({ usdcOwn, looseStock, inPool, value, m, bandBps = DEFAULTS.bandBps, minTokens = DEFAULTS.minTokens }) {
+  if (!value) return null;
+  const stockUsd = usdOf(maxB(looseStock, 0n) + inPool, value, m), nav = usdcOwn + stockUsd;
+  const sell = (usd) => { const stock = minB(maxB(looseStock, 0n), tokensOfUsd(usd, value, m, true)); return stock > 0n && (stock >= minTokens || usdcOwn < 0n) ? { buy: false, stock } : null; };
+  if (nav <= 0n) return usdcOwn < 0n ? sell(-usdcOwn) : null;                // insolvent at the last close: only pay what is owed
+  const diff = usdcOwn - stockUsd, band = (nav * big(bandBps)) / BPS;
+  if (diff > band) {
+    const usdc = diff / 2n;
+    return tokensOfUsd(usdc, value, m) >= minTokens ? { buy: true, usdc } : null;
+  }
+  if (-diff > band || usdcOwn < 0n) return sell(maxB(-diff / 2n, -usdcOwn));
+  return null;
+}
+
+/**
+ * The value (pool units, like pool.last_value) the desk trades at now: the last close moved by the stock's move since
+ * it, `lastValue × price / lastClose` (the issuer's multiplier is in lastValue; the move comes from one source, prices
+ * in dollars with 4 decimals). `live` = sources.liveOf(): { ok, price, lastClose, at (unix, wall clock), open } or
+ * { ok: false, reason }. While the market is open the price must be at most `maxAgeSecs` old; while it is closed it is
+ * the last session's final price (liveOf checks that) and stands. Returns { value, movePct } or { value: null, why }.
+ * Whether a quote at this value fits the program's bound is withinBound()'s call (the keeper checks every quote).
+ */
+export function deskValue({ lastValue, live, wallNow, maxAgeSecs = 120 }) {
+  if (!lastValue) return { value: null, why: "the pool has no settled close yet" };
+  if (!live?.ok) return { value: null, why: `no live price (${String(live?.reason ?? "not read").slice(0, 160)})` };
+  if (live.open && wallNow - live.at > maxAgeSecs) return { value: null, why: `the live price is ${Math.round(wallNow - live.at)} s old (at most ${maxAgeSecs} s while the market is open)` };
+  const p = BigInt(Math.round(live.price * 10_000)), c = BigInt(Math.round(live.lastClose * 10_000));
+  if (!(p > 0n && c > 0n)) return { value: null, why: `not a price: ${live.price} / ${live.lastClose}` };
+  const value = (big(lastValue) * p) / c;
+  return { value, movePct: Math.round((Number(p - c) / Number(c)) * 10_000) / 100 };
+}
+/** Why a quote at the desk's value is refused by the program's bound, for the plan (null when it fits). */
+export function boundNote(q, v, lastValue, movePct) {
+  if (!q || withinBound(q, v, lastValue)) return null;
+  return `the stock moved ${movePct >= 0 ? "+" : ""}${movePct}% since the last close: a trade at the live price is outside the program's ±${Number(v.tradeBoundBps) / 100}% bound`;
+}
+/** A purchase spending at most `usdc` at `value` (as many whole raw tokens as it buys; the vault pays floor(usd)). */
+export function buyForUsdc(usdc, value, m, minTokens = DEFAULTS.minTokens) {
+  return buyQuote(tokensOfUsd(maxB(usdc, 0n), value, m, false), value, m, minTokens);
+}
+
+/**
+ * Which other token accounts of a vault's Authority to sweep this run (audit 清單外 A: anyone can open hundreds of
+ * empty ones). `accounts` = [{ pubkey, amount }] as one getTokenAccountsByOwner (jsonParsed) call lists them, with
+ * their balances; the vault's own account is left out, empty ones are skipped, the largest go first (an exit claimed
+ * elsewhere is one big account; dust gifts are many small ones) and at most `max` are taken.
+ */
+export function sweepPlan(accounts, own, max) {
+  return accounts.filter((a) => a.pubkey !== own && big(a.amount) > 0n).sort((a, b) => (big(b.amount) > big(a.amount) ? 1 : big(b.amount) < big(a.amount) ? -1 : 0)).slice(0, max);
 }
 
 /** A sale of `stock` loose tokens at `value`: the desk pays ceil(usd) (the vault's favour). */

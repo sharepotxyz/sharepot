@@ -3,7 +3,7 @@
 // and the real issuer mint's ScaledUiAmount multiplier read from Solana mainnet. A local test run (SOLANA_PERP_NET=
 // localnet only) can swap in a fake calendar and fake closes from a JSON file, so days are seconds long.
 import fs from "node:fs";
-import { sessions, closeMove, nyDate, addDays } from "../prices.mjs";
+import { sessions, closeMove, nyDate, addDays, yahooDaily } from "../prices.mjs";
 import { withRetry } from "../retry.mjs";
 import { NET, cfg } from "./chain.mjs";
 
@@ -52,7 +52,29 @@ export const realSources = {
   /** `opts.closedSessions`: sessions skipped on-chain since the last settled day (see closeMove: an unscheduled closure). */
   closeOf: (symbol, date, now, opts = {}) => closeMove(symbol, date, now, null, opts),
   multiplierAt: (pool, ts) => mainnetMultiplierAt(pool.mainnetMint, ts),
+  liveOf: (symbol, lastDate) => yahooLive(symbol, lastDate),
 };
+
+/**
+ * The stock's price now and its close on `lastDate` (the session of the pool's last settled value), both from Yahoo's
+ * chart (read-only, no key) — the vault desk quotes last value × price / lastClose (server/solana-vault/strategy.mjs
+ * deskValue). While a NYSE session is open: the last regular trade and its time (the caller checks its age). While the
+ * market is closed: the last session's final regular price, only if Yahoo's last trade reached that session's bell
+ * (a stale feed is refused, not taken as the close). Wall clock, not the chain's. { ok, price, at, lastClose, open } or
+ * { ok: false, reason }.
+ */
+export async function yahooLive(symbol, lastDate, wall = Math.floor(Date.now() / 1000)) {
+  const today = nyDate(wall), cal = await sessions(addDays(today, -10), today);
+  const open = cal.find((s) => s.open <= wall && wall < s.close) ?? null;
+  const y = await yahooDaily(symbol, addDays(lastDate, -4), today);
+  const last = y.bars.find((b) => b.date === lastDate);
+  if (!last || !(last.close > 0)) return { ok: false, reason: `Yahoo has no ${symbol} close for ${lastDate}` };
+  if (!(y.lastTradePrice > 0) || !y.lastTradeTs) return { ok: false, reason: `Yahoo gave no regular-market ${symbol} price` };
+  if (open) return { ok: true, price: y.lastTradePrice, at: y.lastTradeTs, lastClose: last.close, open: true };
+  const prev = cal.filter((s) => s.close <= wall).pop();
+  if (!prev || y.lastTradeTs < prev.close - 120) return { ok: false, reason: `the market is closed and Yahoo's last ${symbol} trade (${new Date(y.lastTradeTs * 1000).toISOString()}) is not the ${prev?.date ?? "last"} session's close` };
+  return { ok: true, price: y.lastTradePrice, at: wall, lastClose: last.close, open: false };
+}
 
 // ---------------------------------------------------------------- fake (local tests only)
 // SOLANA_PERP_FAKE_FILE = { "start": unix, "daySecs": 60, "base": "2030-01-01", "closes": { "2030-01-02": 100, … },
@@ -80,6 +102,18 @@ function fakeSources(file) {
       return { ok: true, value: 0, detail: { symbol, source: "fake", date, close, crossCheck: { source: "fake", agreed: true, close } }, evidence: { source: `fake:${file}`, response: JSON.stringify({ date, close }) } };
     },
     multiplierAt: async (pool, ts) => ({ multiplier: String(read().multiplier ?? "1"), rule: "fake multiplier", config: null, evidence: { source: "fake", response: "{}" } }),
+    // the vault desk's live price at chain time `now`: during session i the price is the last close (session i − 1)
+    // in the first half of the session and session i's own close in the second half (where the vaults' gap is), so a
+    // test's trades after a close are at that close and a gap's at the coming one. `liveAt` (unix, optional) pins the
+    // quote's time, to test a stale feed. Fresh otherwise (at = the wall clock now).
+    liveOf: async (symbol, lastDate, now) => {
+      const f = read(), last = f.closes?.[lastDate];
+      if (!(last > 0)) return { ok: false, reason: `no fake close for ${symbol} ${lastDate}` };
+      const i = Math.floor((now - f.start) / f.daySecs) + 1, inSecond = now - (f.start + (i - 1) * f.daySecs) >= f.daySecs / 2;
+      const price = f.closes?.[dateAt(f, inSecond ? i : i - 1)];
+      if (!(price > 0)) return { ok: false, reason: `no fake price for ${symbol} at ${now}` };
+      return { ok: true, price, at: f.liveAt ?? Math.floor(Date.now() / 1000), lastClose: last, open: true };
+    },
   };
 }
 

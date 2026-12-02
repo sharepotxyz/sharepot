@@ -9,8 +9,10 @@ const EXEC = process.env.NOTIFY_EXEC ?? null;
 // Throttle state lives on disk: the resolver is a fresh process every cron run, so an in-memory map would re-send.
 const STATE = process.env.NOTIFY_STATE ?? path.join(os.homedir(), ".sharepot-notify.json");
 // Both networks alert alike and may share one chat and one state file: every alert names its network, and a devnet
-// alert never throttles the mainnet one of the same name.
-const NET = process.env.CLUSTER ?? "devnet";
+// alert never throttles the mainnet one of the same name. The Solana perp jobs and the vault keeper name their network
+// in SOLANA_PERP_NET (CLUSTER is the older jobs'): a mainnet keeper must not alert as "devnet" (audit 2026-12-02,
+// reliability 清單外-7).
+const NET = process.env.CLUSTER || process.env.SOLANA_PERP_NET || "devnet";
 const loadState = () => { try { return JSON.parse(fs.readFileSync(STATE, "utf8")); } catch { return {}; } };
 // Callers fire and forget (an alert must never slow or break the step that raised it), so a cron script that ends
 // with process.exit(0) has to let the sends in flight finish first: notifyFlush() below. Each send is bounded (the

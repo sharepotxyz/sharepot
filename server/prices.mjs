@@ -117,7 +117,8 @@ export async function yahooDaily(symbol, start, end) {
     .filter((b) => typeof b.close === "number");
   // meta.regularMarketTime = time of the last regular-session trade Yahoo has seen; before it reaches the closing bell
   // the newest bar is still a live intraday price, not the official close.
-  return { bars, raw, url, lastTradeTs: Number(r.meta?.regularMarketTime ?? 0) || null };
+  // meta.regularMarketPrice = that last regular-session trade (the vault desk's live price, server/solana-vault)
+  return { bars, raw, url, lastTradeTs: Number(r.meta?.regularMarketTime ?? 0) || null, lastTradePrice: Number(r.meta?.regularMarketPrice ?? 0) || null };
 }
 function alpacaHeaders() {
   let id = process.env.ALPACA_KEY_ID, secret = process.env.ALPACA_SECRET_KEY;
