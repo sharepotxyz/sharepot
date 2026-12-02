@@ -15,8 +15,13 @@ web pages). This file is the contract between them. Change it only together, and
 
 - Stable vault: deposit USDC, fills the **short** side via the hedge tier when longs are crowded; 0x while matched.
 - Stock vault: deposit USDC and/or SPYx, keeps half USDC + half stock; the stock half goes into Long 2x when shorts
-  are crowded (= 1x), plain stock otherwise (= 0.5x). It never sells stock to change state; it trades only to turn
-  deposits into half/half and to pay withdrawals.
+  are crowded (= 1x), plain stock otherwise (= 0.5x). It never sells stock to change state (entering or leaving Long 2x
+  only moves its stock between loose and the pool). It trades with the desk only to stay half/half, from its state
+  alone (S, 2026-12-03, audit 清單外 B: anyone may send `close_day`, so nothing may hang on the keeper sending it):
+  whenever outside the gap, if its own USDC (`usdc − owed − pending`) and its own stock (loose + Long 2x tokens, at the
+  last close) differ by more than `VAULT_BAND_BPS` (5 %) of its NAV, it trades half the difference (buys with USDC, or
+  sells loose stock — never what is in the pool). That turns priced deposits into half/half and pays leavers; what it
+  owes beyond its USDC is always covered first. Inside the band it does not trade.
 - Users of the pool **and** vault members stop `pool.user_lead_secs` (20 min) before each cutoff. Only the two vaults
   act in that gap, from the final queue. A user request in the gap is refused (`UserWindowClosed`), not moved.
 - Keeper rules (thresholds are config, these are the defaults):
@@ -37,15 +42,28 @@ web pages). This file is the contract between them. Change it only together, and
     plus its reserve; and it does not enter or top up at a close where members leave (action `wait`/`hold`). The
     stable vault keeps 1 % of its NAV in USDC (`VAULT_RESERVE_BPS`) for what a close adds to its NAV but not to its
     cash (fee shares, funding on what stays invested), so a claim right after the close is covered.
-  - after every close: price it (`close_day`), then immediately sell to cover `owed_usdc` (no member should wait).
-    The trade that belongs to a close (stable: sell its loose stock; stock: deposits to half/half, the leavers' share
-    of its stock sold) is sent in the same transaction as `close_day`, so it happens exactly once.
+  - after every close: price it (`close_day`) as soon as the settled close allows; trades are state-based (S,
+    2026-12-03): outside the gap the stable vault sells any loose stock it has and the stock vault keeps its band
+    (above). When the keeper sends the close itself it puts the trade the state will call for into the same
+    transaction, so a member can claim the moment the close lands; if someone else priced it, the next run (≤ 2 min)
+    makes the same trade from the state.
+  - the desk quotes the live price (S, 2026-12-03, reliability 清單外-5: the stable vault was not 0x on its entry day):
+    `last close × (live price / last official close)`, the live price being Yahoo's last regular trade at most
+    `VAULT_LIVE_MAX_AGE_SECS` (120 s) old while the market is open, the last session's final price while it is closed;
+    a quote outside the program's ±`trade_bound_bps` of the last close is not traded. In the gap, without such a price
+    the stable vault does not buy (its action becomes `wait` — or a smaller `enter`/`top-up` with what it already has —
+    and `reason` says why); outside the gap the trade waits for the next run.
+  - one vault's failure never stops the other, in the gap too; a vault that should leave and could not keeps the
+    other from entering (never both in).
 
 ## `GET /api/vault-plan` (S writes, W reads)
 
 The keeper writes `<dataDir>/vault-plan.json` on every run while a day is open (and once more after acting in the
 gap, with `final: true`); `site.mjs` serves it as-is with `Cache-Control: max-age=30`, or `null` if missing/older
-than 15 min. Amounts are raw token units as decimal strings (SPYx: 8 decimals; USDC: 6).
+than 15 min. Amounts are raw token units as decimal strings (SPYx: 8 decimals; USDC: 6). Since 2026-12-03 the keeper
+runs on its own host (the Tokyo one: the keys that move vault money are not on the web server) and copies
+`vault-plan.json`, `vault-history.json` and `vault-status.json` into the site's data dir after writing them (scp to a
+temporary name, then a rename); for W nothing changes.
 
 ```json
 {
@@ -73,7 +91,7 @@ than 15 min. Amounts are raw token units as decimal strings (SPYx: 8 decimals; U
 ```
 
 - `action` ∈ `stay-out | wait | enter | top-up | hold | reduce | exit`; `amount` = tokens it will move (or moved, when
-  `final`) at this close. `vaults.stable` / `vaults.stock` is `null` while that vault does not exist on-chain;
+  `final`) at this close. In a final plan the `forecast` counts what the vaults actually requested on-chain. `vaults.stable` / `vaults.stock` is `null` while that vault does not exist on-chain;
   `inPool` = its tokens in its tier after this close if it does nothing more (raw, string). `reason` is English; W maps actions to its own translated sentences and may show `reason`
   only as a detail.
 - `forecast` = the state after this close if nothing else changes: both sides incl. queue and the vaults' actions;
@@ -86,6 +104,12 @@ than 15 min. Amounts are raw token units as decimal strings (SPYx: 8 decimals; U
 test USDC (amount and limits like SPYx's, same CSRF/Origin/IP rules). `GET /api/health` gains
 `"vaults": [{ "kind": 0, "vault": "...", "authority": "...", "usdcMint": "..." }, { "kind": 1, ... }]` and
 `"usdcMint"`, `"userLeadSecs"`.
+Since 2026-12-03 (audit R11/F022) `/api/health` also has `"vaultKeeper": [{ symbol, pool, at, ageSecs, stale, ok,
+failingSince, failing, error, keeperSol, keeperSolLow, gap, lastGap }]` (one per pool; empty with vaults off), from the
+`vault-status.json` the keeper publishes after every run: `stale` = no status for `VAULT_KEEPER_STALE_SECS` (600 s),
+`failing` = failing for 30 min, `gap` = the gap in progress, `lastGap` = the last one that ended: `{ day, cutoff,
+result: "done" | "missed" | "none", vaults: { stable, stock: { action, amount, done, left, note } } }`. The top-level
+`"ok"` is `false` when a keeper is stale or failing (it was always `true`).
 As built (S): `FAUCET_USDC` = 5,000 test USDC per claim (+ SOL for fees when low, as for SPYx); the limits are counted
 per token (an address may take SPYx and USDC once a day each; 5 a day per network and the daily total, each). Unknown
 `token` → 400; no USDC on the network → 403. Each `vaults` entry also has `"pool"` (its perp pool); the list is empty
@@ -112,15 +136,20 @@ pool.
   treasury; `"0"` for the stock vault); `*Usd` = those at that close's value (USDC raw, signed). Raw units as decimal
   strings. A vault not in the pool at that close has zeros; `null` = the vault did not exist; a close the keeper did not
   see the pool before has `"note"` and both vaults `null`.
+- The site's index of the vaults' events is bounded (S, 2026-12-03, audit 清單外 C): a `MemberSynced` that booked
+  nothing (`shares` and `owed` both 0 — anyone may send those for anyone's membership) is not kept, each vault keeps
+  its newest 5,000 rows and each address its newest 200 member rows (older ones dropped).
 - `GET /api/vault-events?s=SYM&kind=0|1` (`max-age=15`) — one vault's own events, newest first (≤ 300): `{ pool, symbol,
   kind, vault, indexedAt, rows: [{ ev, ts, tx, a }] }` with `ev` ∈ the vault program's events (`Deposited`,
   `WithdrawRequested`, `Claimed`, `MemberSynced`, `DayPriced`, `DayClosed`, `PerpEntered`, `PerpExitRequested`,
   `PerpCancelled`, `PerpClaimed`, `ExitResolved`, `Swept`, `Traded`, `VaultConfigChanged`, `VaultCreated`), `a` = its
   fields (camelCase, amounts as decimal strings, keys base58), e.g. `Traded { vault, buyStock, paid, received }`,
   `DayClosed { vault, settledDay, value, nav, navHi, totalSharesBefore, minted, burned, owedAdded, days }`.
-- `GET /api/vault-activity/<address>` — one wallet's vault rows in every pool, newest first: `{ address, indexedAt,
-  rows: [{ sym, pool, kind, vault, ev, ts, tx, day, usdc, stock, shares }] }`, `ev` ∈ `Deposited | WithdrawRequested |
-  MemberSynced | Claimed` (`usdc` of a `Claimed` row = paid; of a `MemberSynced` row = owed booked).
+- `GET /api/vault-activity/<address>?limit=&offset=` — one wallet's vault rows in every pool, newest first, one page:
+  `{ address, indexedAt, total, next, rows: [{ sym, pool, kind, vault, ev, ts, tx, day, usdc, stock, shares }] }`,
+  `ev` ∈ `Deposited | WithdrawRequested | MemberSynced | Claimed` (`usdc` of a `Claimed` row = paid; of a
+  `MemberSynced` row = owed booked). `limit` 1–200 (default 100), `next` = the `offset` of the next page or `null`
+  (S, 2026-12-03: it used to return every row).
 
 ## On-chain reads (W, directly from the browser)
 
