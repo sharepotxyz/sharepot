@@ -1,6 +1,10 @@
 // End-to-end run of the SharePot vaults on a local validator (started by scripts/solana-vault-e2e.sh; see that file).
 // The scripted users and members act on their own keys; the keeper, the desk, the perp daily job, the site and the bots
-// are the real programs, run as separate processes. Every amount checked is recomputed here from the chain.
+// are the real programs, run as separate processes. Every amount checked is recomputed here from the chain. As
+// deployed, the keeper keeps its own data dir and publishes its plan, history and status into the site's (through
+// fake scp/ssh here), and the desk quotes the fake calendar's live price. Since the pre-launch audit of 2026-12-02 it
+// also checks: a stranger's close_day does not cost the stock vault its half/half, the stable vault is 0x on its
+// entry day, /api/health sees the keeper, its transactions carry a priority fee and it raised no unexpected alert.
 import fs from "node:fs";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
@@ -118,10 +122,21 @@ async function main() {
   check("pool after setup: user lead, the two vault Authorities, the stable vault as treasury", s0.userLeadSecs === LEAD && s0.vaults[0] === authOf(0).toBase58() && s0.vaults[1] === authOf(1).toBase58() && s0.treasury === authOf(0).toBase58(),
     JSON.stringify({ lead: s0.userLeadSecs, vaults: s0.vaults, treasury: s0.treasury }));
 
-  // ---------------------------------------------------------------- keeper (pausable), site
-  const pauseFile = path.join(DIR, "keeper.pause"), pausedFile = path.join(DIR, "keeper.paused");
+  // ---------------------------------------------------------------- keeper (pausable, on "its own host"), site
+  // As deployed: the keeper keeps its own data dir (the Tokyo host) and copies its public files into the site's (the
+  // VPS) with scp + ssh — here fake ones on its PATH that copy into this run's DIR (the "site user's home").
+  const pauseFile = path.join(DIR, "keeper.pause"), pausedFile = path.join(DIR, "keeper.paused"), keeperData = path.join(DIR, "keeper-data"), bin = path.join(DIR, "bin");
+  fs.mkdirSync(bin, { recursive: true });
+  fs.writeFileSync(path.join(bin, "scp"), `#!/bin/sh\nwhile [ $# -gt 0 ]; do case "$1" in -q) shift;; -o|-i) shift 2;; *) break;; esac; done\nfor a in "$@"; do last="$a"; done\ndir="$FAKE_REMOTE/\${last#*:}"; [ -d "$dir" ] || { echo "scp: $dir: no such directory" >&2; exit 1; }\nn=$#; i=1; for a in "$@"; do [ $i -lt $n ] && cp "$a" "$dir"; i=$((i+1)); done\n`, { mode: 0o755 });
+  // its alerts are kept (title, body, key; NUL-separated) to check that nothing went wrong that it would have reported
+  const alertStub = path.join(bin, "alert"), alertsFile = path.join(DIR, "keeper-alerts.bin");
+  fs.writeFileSync(alertStub, `#!/bin/sh\nprintf '%s\\0' "$1" "$2" "$3" >> '${alertsFile}'\n`, { mode: 0o755 });
+  const keeperAlerts = () => { try { const p = fs.readFileSync(alertsFile, "utf8").split("\0"); const o = []; for (let i = 0; i + 2 < p.length; i += 3) o.push(p[i]); return o; } catch { return []; } };
+  fs.writeFileSync(path.join(bin, "ssh"), `#!/bin/sh\nwhile [ $# -gt 0 ]; do case "$1" in -o|-i) shift 2;; *) break;; esac; done\nshift; cd "$FAKE_REMOTE" && sh -c "$*"\n`, { mode: 0o755 });
   run("keeper", `while true; do if [ -f '${pauseFile}' ]; then touch '${pausedFile}'; else rm -f '${pausedFile}'; node server/solana-vault/keeper.mjs; fi; sleep 1; done`,
-    { VAULT_KEEPER_KEY_FILE: keyFile.keeper, VAULT_DESK_KEY_FILE: keyFile.desk, FAUCET_KEYPAIR: keyFile.faucet, VAULT_GAP_MARGIN_SECS: String(MARGIN), VAULT_RUN_DEADLINE_SECS: "60" });
+    { VAULT_KEEPER_KEY_FILE: keyFile.keeper, VAULT_DESK_KEY_FILE: keyFile.desk, FAUCET_KEYPAIR: keyFile.faucet, VAULT_GAP_MARGIN_SECS: String(MARGIN), VAULT_RUN_DEADLINE_SECS: "60",
+      DATA_DIR: keeperData, SOLANA_PERP_FAKE_FILE: fakeFile, VAULT_PUSH_HOST: "sharepot@site.invalid", VAULT_PUSH_KEY: path.join(DIR, "keys", "no-such-key"), VAULT_PUSH_DIR: "data",
+      PATH: `${bin}:${process.env.PATH}`, FAKE_REMOTE: DIR, NOTIFY_EXEC: alertStub, NOTIFY_STATE: path.join(DIR, "keeper-notify.json") });
   run("site", "exec node server/solana-perp/site.mjs", { PORT: String(PORT), STATIC_DIR: path.join(REPO, "web/dist-solana-perp-vault-e2e"), FAUCET_KEYPAIR: keyFile.faucet, FAUCET_TOKENS: "20", FAUCET_USDC: "10000", SYNC_SECS: "5", SOLANA_PERP_FAKE_FILE: fakeFile });
   await waitFor("site", async () => { try { return (await fetch(`${SITE}/api/health`)).ok; } catch { return false; } }, 60);
   const health = await waitFor("health with the user lead", async () => { const h = await (await fetch(`${SITE}/api/health`)).json(); return h.userLeadSecs === LEAD ? h : null; }, 90);
@@ -148,15 +163,26 @@ async function main() {
 
   const waitSettled = (d) => waitFor(`day ${d} settled`, async () => (await st()).lastSettled >= d, DAY * 4);
   const waitPriced = (kind, d) => waitFor(`${kind ? "stock" : "stable"} vault priced day ${d}`, async () => (await vaultOf(kind)).lastPricedDay >= d, DAY * 2);
+  // the plan as the site has it (copied there by the keeper) and the keeper's own copy
   const planFile = path.join(DIR, "data", "perp", "solana-localnet", P.address, "vault-plan.json");
+  const keeperDir = path.join(keeperData, "perp", "solana-localnet", P.address);
   const plan = () => { try { return JSON.parse(fs.readFileSync(planFile, "utf8")); } catch { return null; } };
   const waitPlan = (what, fn, secs = DAY * 2) => waitFor(`plan: ${what}`, async () => { const p = plan(); return p && fn(p) ? p : null; }, secs);
 
+  // audit 清單外 B: a stranger prices the first close of both vaults before the keeper can (close_day is anyone's)
+  fs.writeFileSync(pauseFile, "");
+  await waitFor("keeper paused", async () => fs.existsSync(pausedFile), 90);
   await waitSettled(1);
-  await waitPriced(1, 1); await waitPriced(0, 1);
-  const sv1 = await vaultOf(1), stv1 = await vaultOf(0);
-  check("stock vault, first close: $2,000 + 10 SPYx at $100 become exactly $1,500 + 15 SPYx (the desk sold 5 at the close, in the same transaction)",
-    (await bal(new PublicKey(sv1.usdcAccount))) === 1500n * USD && (await bal(new PublicKey(sv1.stockAccount))) === 15n * ONE, `USDC ${usd(await bal(new PublicKey(sv1.usdcAccount)))}, stock ${tok(await bal(new PublicKey(sv1.stockAccount)))}`);
+  for (const kind of [0, 1]) { const v = await vaultOf(kind), vix = await VC.vaultIxs(P, v); await C.send([await vix.closeDay(1, [1])], [K.mallory]); }
+  check("a stranger prices day 1 for both vaults (close_day needs no signer)", (await vaultOf(0)).lastPricedDay === 1 && (await vaultOf(1)).lastPricedDay === 1);
+  fs.rmSync(pauseFile);
+  // the stock vault's half/half follows from its state, at the desk's live price (the last close, right after it)
+  const sv1 = await waitFor("the stock vault half/half after a close someone else sent", async () => { const v = await vaultOf(1); return (await bal(new PublicKey(v.usdcAccount))) < 2000n * USD ? v : null; }, DAY);
+  const u1 = await bal(new PublicKey(sv1.usdcAccount)), s1 = await bal(new PublicKey(sv1.stockAccount));
+  // at the desk's live price: the last close right after it ($100: exactly 5 more), day 2's ($101) later in the day
+  check("stock vault, first close priced by a stranger: $2,000 + 10 SPYx at $100 still become $1,500 + ≈15 SPYx (bought from the desk from its state, not tied to the close)",
+    u1 >= 1500n * USD && u1 < 1500n * USD + 10_000n && s1 > (1495n * ONE) / 100n && s1 <= 15n * ONE, `USDC ${usd(u1)}, stock ${tok(s1)}`);
+  const stv1 = await vaultOf(0);
   const fees1 = (await st()).feeShares;
   check("stable vault, first close: alice's $5,000 priced at 1e6 shares per raw unit; as the treasury it also owns day 1's entry fees (hedge shares)",
     stv1.totalShares === 5000n * USD * 1_000_000n && (await bal(new PublicKey(stv1.usdcAccount))) === 5000n * USD && stv1.lastNav > 5000n * USD && fees1 > 0n, `last NAV ${usd(stv1.lastNav)}, fee shares ${fees1}`);
@@ -167,6 +193,7 @@ async function main() {
   // ---------------------------------------------------------------- day 4's gap: the stable vault enters, a user is refused
   const p4 = await waitPlan("day 4 with 3 closes of longs ahead", (p) => p.day === 4 && p.streak.long === 3, DAY * 4);
   check("plan day 4 (before the gap): the stable vault will enter, not final yet", p4.vaults.stable.action === "enter" && p4.final === false && p4.userCutoff === cutoff(4) - LEAD, `${p4.vaults.stable.action} ${p4.vaults.stable.amount}: ${p4.vaults.stable.reason}`);
+  const navBefore4 = BigInt(p4.vaults.stable.navUsd);   // at day 3's close, before it enters
   await waitFor("day 4's gap", async () => (await chainNow()) >= cutoff(4) - LEAD + 1, DAY * 2);
   // the bots run once inside the gap (in the background: six of them take ~15 s); they must send nothing
   const botEnv = { KEYS_DIR: path.join(DIR, "bots"), STATE_FILE: path.join(DIR, "bot-state.json"), FAUCET_KEYPAIR: keyFile.faucet, FORCE: "1", BOT_MARGIN_SECS: "3" };
@@ -214,6 +241,10 @@ async function main() {
     return (await bal(new PublicKey(v.usdcAccount))) + (tokens * s.lastValue * 1_000_000n) / (100_000_000n * ONE) - v.owedUsdc - v.pendingUsdc - (v.pendingStock * s.lastValue * 1_000_000n) / (100_000_000n * ONE);
   };
   const navA = await nav(0);
+  // reliability 清單外-5: it bought its hedge in the gap at the live price (day 4's close), not at day 3's, so the day's
+  // move did not touch it: its NAV moved only by fees/funding on its fee dust (the old desk: ≈ +0.27 % here)
+  check(`stable vault 0x on its entry day: NAV ${usd(navBefore4)} at day 3's close → ${usd(navA)} at day 4's (the stock +0.5 %), bought at the live price`,
+    navA - navBefore4 < (navBefore4 * 5n) / 10_000n && navBefore4 - navA < (navBefore4 * 5n) / 10_000n, `moved ${(Number(navA - navBefore4) / Number(navBefore4) * 100).toFixed(4)} %`);
 
   // ---------------------------------------------------------------- day 5: alice withdraws 60 %; freed in the gap; paid right after the close
   const sv = await vaultOf(0), am0 = await VC.readMember(sv.address, K.alice.publicKey), unbooked = await VC.memberShares(sv, am0);
@@ -270,7 +301,7 @@ async function main() {
   fs.rmSync(pauseFile);
   await waitFor("the keeper sweeps and resolves it", async () => { const v = await vaultOf(0); return v.pexits.length === 0 && (await bal(stray)) === 0n && (await bal(new PublicKey(v.stockAccount))) === 0n; }, 60);
   const klog = fs.readFileSync(path.join(DIR, "keeper.log"), "utf8");
-  check("the keeper swept the stray tokens back, resolved the exit and sold them", /swept .* back into the vault/.test(klog) && /resolved its exit of day 6/.test(klog), "");
+  check("the keeper swept the stray tokens back (one listing of the Authority's accounts), resolved the exit and sold them", /swept .* back into the vault/.test(klog) && /resolved its exit\(s\) of day 6/.test(klog), "");
   const stv6 = await vaultOf(0);
   check("the stable vault is all USDC again; its books are whole (NAV ≈ what alice's 40 % is worth)", stv6.pendingStock === 0n && Number(await nav(0)) > 0.4 * Number(navA) * 0.99, `NAV ${usd(await nav(0))}`);
 
@@ -337,12 +368,24 @@ async function main() {
   await browser.close();
   check("/vault: no console errors", errors.filter((e) => !/favicon/.test(e)).length === 0, errors.slice(0, 4).join(" | ").slice(0, 400));
 
-  // ---------------------------------------------------------------- the keeper's own record
+  // ---------------------------------------------------------------- the keeper's own record, its host and the site's
   const kl = fs.readFileSync(path.join(DIR, "keeper.log"), "utf8").split("\n");
   const failed = kl.filter((l) => /FAILED/.test(l));
-  check("keeper: no failed run", failed.length === 0, failed.slice(0, 3).join(" | ").slice(0, 400));
-  const streaks = JSON.parse(fs.readFileSync(path.join(DIR, "data", "perp", "solana-localnet", P.address, "vault-streaks.json"), "utf8"));
-  check("the keeper writes only its streaks (what it decides from), the plan and the history", streaks.pool === P.address && streaks.short >= 3 && fs.readdirSync(path.join(DIR, "data", "perp", "solana-localnet", P.address)).filter((f) => /^vault-[a-z]+\.json$/.test(f)).sort().join(",") === "vault-history.json,vault-plan.json,vault-streaks.json");
+  check("keeper: no failed run (and every publish to the site went through)", failed.length === 0, failed.slice(0, 3).join(" | ").slice(0, 400));
+  const streaks = JSON.parse(fs.readFileSync(path.join(keeperDir, "vault-streaks.json"), "utf8"));
+  const siteDir = path.join(DIR, "data", "perp", "solana-localnet", P.address), vfiles = (d) => fs.readdirSync(d).filter((f) => /^vault-[a-z]+\.json$/.test(f)).sort().join(",");
+  check("the keeper keeps its streaks and gap record on its own host and publishes the plan, the history and its status to the site's",
+    streaks.pool === P.address && streaks.short >= 3 && vfiles(keeperDir) === "vault-gap.json,vault-history.json,vault-plan.json,vault-status.json,vault-streaks.json" && vfiles(siteDir) === "vault-history.json,vault-plan.json,vault-status.json"
+    && fs.readFileSync(path.join(siteDir, "vault-history.json"), "utf8") === fs.readFileSync(path.join(keeperDir, "vault-history.json"), "utf8"), `${vfiles(keeperDir)} | ${vfiles(siteDir)}`);
+  const hk = await getJson("/api/health");
+  check("/api/health: the keeper is fresh, its last gap is recorded, ok", hk.ok === true && hk.vaultKeeper.length === 1 && hk.vaultKeeper[0].stale === false && hk.vaultKeeper[0].ageSecs < 60 && ["done", "none"].includes(hk.vaultKeeper[0].lastGap?.result) && hk.vaultKeeper[0].keeperSol > 1,
+    JSON.stringify(hk.vaultKeeper).slice(0, 400));
+  const gapRec = JSON.parse(fs.readFileSync(path.join(keeperDir, "vault-gap.json"), "utf8"));
+  const bad = keeperAlerts().filter((t) => !/claimed outside the vault/.test(t));
+  check("the keeper raised no alert but the expected one (the exit claimed behind its back): no missed gap, no failure, no stale publish", bad.length === 0 && keeperAlerts().length >= 1 && !/missed/.test(JSON.stringify(gapRec)), bad.slice(0, 4).join(" | ").slice(0, 400));
+  const entrySig = ve.rows.find((r) => r.ev === "PerpEntered")?.tx, entryTx = entrySig && await conn.getTransaction(entrySig, { commitment: "confirmed", maxSupportedTransactionVersion: 0 });
+  const progs = entryTx ? entryTx.transaction.message.compiledInstructions.map((i) => entryTx.transaction.message.staticAccountKeys[i.programIdIndex].toBase58()) : [];
+  check("the keeper's transactions carry a compute-unit price (priority fee)", progs[0] === "ComputeBudget111111111111111111111111111111", progs.join(","));
 
   console.log(JSON.stringify({ passed: results.filter((r) => r.ok).length, failed: failures, results }, null, 1));
   fs.writeFileSync(path.join(DIR, "results.json"), JSON.stringify(results, null, 1));
