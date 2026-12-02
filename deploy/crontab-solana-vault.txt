@@ -1,0 +1,10 @@
+# SharePot vaults on Solana devnet — the keeper's line for the `sharepot` user's crontab (a fragment: SHELL, PATH and
+# S=/home/sharepot come from the header of deploy/crontab.txt), once scripts/solana-vault-init.mjs has run and
+# server/solana-perps.json has `vaultProgramId` and `usdcMint` (without them the keeper logs "no vaults" and exits 0).
+# keeper.mjs is idempotent and decides from the chain each run (only the streak counter is kept on disk, in
+# $S/data/perp/solana-devnet/<pool>/vault-streaks.json, next to the vault-plan.json the site serves as /api/vault-plan).
+# Every 2 minutes: the gap in which the vaults act is the pool's user lead (20 min) less VAULT_GAP_MARGIN_SECS (2 min),
+# so about nine runs fall inside it. Keys: the keeper (pays every fee) and the desk; the faucet key tops the desk up.
+# A run stops itself after VAULT_RUN_DEADLINE_SECS=100 (log + Telegram, exit 3); `timeout` (110 s, then SIGKILL 10 s on)
+# is the backstop; flock -n keeps two runs from overlapping. Failing runs alert after 30 min (every 6 h at most).
+*/2 * * * * cd $S/apps/sharepot && SOLANA_PERP_NET=devnet CLUSTER_RPC=$(cat $S/secrets/devnet/rpc-url 2>/dev/null || echo https://api.devnet.solana.com) DATA_DIR=$S/data VAULT_KEEPER_KEY_FILE=$S/secrets/devnet/vault-keeper.json VAULT_DESK_KEY_FILE=$S/secrets/devnet/vault-desk.json FAUCET_KEYPAIR=$S/secrets/devnet/faucet.json VAULT_RUN_DEADLINE_SECS=100 flock -n $S/locks/vault-keeper-solana-devnet.lock timeout -k 10 110 node server/solana-vault/keeper.mjs >> $S/logs/vault-keeper-solana-devnet.log 2>&1

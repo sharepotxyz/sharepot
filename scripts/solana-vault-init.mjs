@@ -1,0 +1,233 @@
+// One-off, by hand: set up the SharePot vaults on a perp pool. Prints what it would do (addresses only, never a key)
+// unless --yes; every step checks its precondition, skips what is already done, and stops at the first one that fails.
+// Run it again after a failure: it picks up where it stopped. deploy/solana-vault.md has the whole order.
+//
+//   node scripts/solana-vault-init.mjs keys --keeper-key <file> --desk-key <file>
+//        creates the keeper and desk keys if missing (mode 600) and prints their addresses
+//   SOLANA_PERP_NET=devnet CLUSTER_RPC=<url> node scripts/solana-vault-init.mjs setup --admin <pool admin key> \
+//        --keeper <pubkey>|--keeper-key <file> --desk <pubkey>|--desk-key <file> --faucet-key <faucet key> \
+//        [--symbol SPY] [--usdc-mint <address>] [--user-lead 1200] [--value-scale 100000000] [--desk-usdc 1000000] \
+//        [--desk-stock 1000] [--keeper-sol 1] [--yes]
+//   SOLANA_PERP_NET=devnet CLUSTER_RPC=<url> node scripts/solana-vault-init.mjs retire-seed --treasury-key <old treasury key> [--symbol SPY] [--yes]
+//
+// `setup`, in this order (the perp program upgrade and the vault program deploy are solana CLI steps done before):
+//   1. migrate_pool       the perp pool grows to the new layout (admin). Until then the upgraded perp program cannot read it.
+//   2. vault program      must be deployed at solana-perps.json `vaultProgramId` (checked, not deployed here).
+//   3. mock USDC          classic SPL Token, 6 decimals, mint authority = the faucet key (the site's faucet and the desk
+//                         mint from it), no freeze authority. Reused if --usdc-mint / solana-perps.json `usdcMint` exists.
+//   4. init_vault x 2     stable (kind 0) on the pool's hedge tier; stock (kind 1) on its Long 2x tier (long, c = 1);
+//                         keeper and desk as given; value scale 1e8 (SPY values are close x multiplier in 8 decimals).
+//   5. perp Vaults        [stable Authority, stock Authority]: they may request until the cutoff.
+//   6. perp UserLead      users (and vault members) stop --user-lead seconds before each cutoff (20 min).
+//   7. perp Treasury      the stable vault's Authority: its hedge is fee-free and every fee becomes its hedge shares.
+//                         The old treasury's own hedge position (devnet: Ak3j…, a 200 SPYx seed) stays where it is, now
+//                         an ordinary position; `retire-seed` (separate, optional) exits it — fee-free only if run
+//                         BEFORE this step, 0.1 % (to the stable vault) after.
+//   8. credit x 2         opens both vaults' perp positions (the admin pays the rent; the keeper would otherwise).
+//   9. desk               its USDC and stock accounts, --desk-usdc minted and --desk-stock sent from the faucet key.
+//  10. keeper SOL         tops the keeper up to --keeper-sol (it pays every fee and the rent of its positions' days).
+// Then put the printed `vaultProgramId` / `usdcMint` into server/solana-perps.json (the keeper and the site switch on).
+import fs from "node:fs";
+import path from "node:path";
+import { Keypair, LAMPORTS_PER_SOL, PublicKey, SystemProgram, Transaction } from "@solana/web3.js";
+import {
+  TOKEN_PROGRAM_ID, MINT_SIZE, createInitializeMint2Instruction, getAssociatedTokenAddressSync, createAssociatedTokenAccountIdempotentInstruction,
+  createMintToInstruction, createTransferCheckedInstruction,
+} from "@solana/spl-token";
+
+const mode = process.argv[2], args = process.argv.slice(3);
+const opt = (k, d) => { const i = args.indexOf(`--${k}`); return i >= 0 ? args[i + 1] : d; };
+const YES = args.includes("--yes");
+const load = (f) => { if (!f || !fs.existsSync(f)) throw new Error(`key file ${f ?? "(not given)"} is missing`); return Keypair.fromSecretKey(Uint8Array.from(JSON.parse(fs.readFileSync(f, "utf8")))); };
+const say = (...a) => console.log(...a);
+const step = (n, name) => say(`\n[${n}] ${name}`);
+
+if (mode === "keys") {
+  for (const k of ["keeper-key", "desk-key"]) {
+    const f = opt(k); if (!f) throw new Error(`--${k} <file> is required`);
+    if (!fs.existsSync(f)) { fs.mkdirSync(path.dirname(f), { recursive: true, mode: 0o700 }); fs.writeFileSync(f, JSON.stringify(Array.from(Keypair.generate().secretKey)), { mode: 0o600 }); say(`${k}: created ${f}`); }
+    say(`${k}: ${load(f).publicKey.toBase58()}`);
+  }
+  process.exit(0);
+}
+
+const C = await import("../server/solana-perp/chain.mjs");
+const VC = await import("../server/solana-vault/vchain.mjs");
+const pool = C.POOLS.find((p) => p.symbol === opt("symbol", "SPY"));
+if (!pool) throw new Error(`no ${opt("symbol", "SPY")} pool in solana-perps.json ${C.NET}`);
+const send = (ixs, signers) => C.send(ixs, signers);
+const P = new PublicKey(pool.address);
+const perp = C.program;
+
+if (mode === "retire-seed") {
+  const t = load(opt("treasury-key")), st = await C.readPool(pool), owner = t.publicKey, tier = st.hedgeTier;
+  const pos = await perp.account.position.fetchNullable(C.posPda(P, owner, tier));
+  say(`old treasury ${owner.toBase58()}, pool ${pool.address}, hedge tier ${tier}; the pool's treasury now: ${st.treasury}${st.treasury === owner.toBase58() ? " (still this key: its exit is fee-free)" : " (not this key: its exit pays the 0.1 % fee, to the treasury)"}`);
+  if (!pos) { say("it has no hedge position: nothing to retire"); process.exit(0); }
+  const p = C.normPos(pos), u = await C.userIxs(pool, owner, st), now = await C.chainNow();
+  for (const x of p.exits) {
+    const s = await C.fillingDay(pool, x.day);
+    if (!s) { say(`exit of day ${x.day} waits for its close`); continue; }
+    say(`withdraw its filled exit of day ${x.day} (settled at day ${s.day})`);
+    if (YES) say("  claim:", await send([u.ensureAta(), await u.claim(tier, x.day, s.day)], [t]));
+  }
+  const shares = p.gen === st.tiers[tier].gen ? p.shares : 0n;
+  if (shares > 0n) {
+    const cur = await C.currentDay(pool, st, now);
+    if (!cur || now >= cur.cutoff - st.userLeadSecs - 60) { say("no day open for users right now (user cutoff passed): run it again after the close"); process.exit(0); }
+    say(`exit all ${shares} hedge shares (≈ ${Number((shares * st.tiers[tier].held) / st.tiers[tier].shares) / 1e8} tokens) at day ${cur.day}'s close`);
+    if (YES) say("  exit:", await send([await u.redeem(cur.day, tier, shares)], [t]));
+  }
+  if (!YES) say("\ndry run: add --yes to send");
+  process.exit(0);
+}
+
+if (mode !== "setup") { say("usage: solana-vault-init.mjs keys|setup|retire-seed … (see the header)"); process.exit(2); }
+
+const admin = load(opt("admin"));
+const pubOf = (k) => (opt(`${k}-key`) ? load(opt(`${k}-key`)).publicKey : opt(k) ? new PublicKey(opt(k)) : null);
+const keeper = pubOf("keeper"), desk = pubOf("desk");
+if (!keeper || !desk) throw new Error("--keeper/--keeper-key and --desk/--desk-key are required");
+const faucet = opt("faucet-key") ? load(opt("faucet-key")) : null;
+const userLead = Number(opt("user-lead", 1200)), valueScale = BigInt(opt("value-scale", "100000000"));
+const deskUsdc = BigInt(Math.round(Number(opt("desk-usdc", 1_000_000)) * 1e6)), deskStock = BigInt(Math.round(Number(opt("desk-stock", 1000)) * 1e8));
+const keeperSol = Number(opt("keeper-sol", 1));
+if (!VC.VAULT_PROGRAM_ID) throw new Error(`solana-perps.json ${C.NET} has no vaultProgramId`);
+const vp = VC.vprogram;
+const conn = C.conn;
+const done = (what) => say(`  done: ${what}`);
+const would = async (what, fn) => { if (!YES) return say(`  would: ${what}`); say(`  ${what}: ${await fn()}`); };
+const stop = (why) => { say(`  STOP: ${why}`); process.exit(1); };
+
+say(JSON.stringify({ net: C.NET, pool: pool.address, perpProgram: C.programId.toBase58(), vaultProgram: VC.VAULT_PROGRAM_ID.toBase58(), admin: admin.publicKey.toBase58(),
+  keeper: keeper.toBase58(), desk: desk.toBase58(), faucet: faucet?.publicKey.toBase58() ?? null, userLeadSecs: userLead }, null, 1));
+
+// 1. migrate_pool
+step(1, "migrate_pool (perp pool → the layout with user_lead_secs and vaults)");
+{
+  const info = await conn.getAccountInfo(P);
+  if (!info) stop(`pool ${pool.address} not found`);
+  const newLen = C.POOL_LEN;
+  if (info.data.length >= newLen) done(`pool is ${info.data.length} bytes: already migrated`);
+  else {
+    say(`  pool is ${info.data.length} bytes, the new layout ${newLen}`);
+    const ix = await perp.methods.migratePool().accountsPartial({ pool: P, admin: admin.publicKey, systemProgram: SystemProgram.programId }).instruction();
+    const sim = await conn.simulateTransaction(Object.assign(new Transaction().add(ix), { feePayer: admin.publicKey, recentBlockhash: (await conn.getLatestBlockhash()).blockhash }));
+    if (sim.value.err) stop(`migrate_pool does not simulate (${JSON.stringify(sim.value.err)}): is the perp program upgraded (solana program deploy, deploy/solana-vault.md) and --admin the pool's admin?\n  ${(sim.value.logs ?? []).slice(-3).join("\n  ")}`);
+    await would("migrate_pool", () => send([ix], [admin]));
+  }
+}
+const st0 = await C.readPool(pool);
+if (st0.admin !== admin.publicKey.toBase58()) stop(`--admin is ${admin.publicKey.toBase58()}, the pool's admin is ${st0.admin}`);
+
+// 2. vault program
+step(2, `vault program ${VC.VAULT_PROGRAM_ID.toBase58()} deployed`);
+{
+  const info = await conn.getAccountInfo(VC.VAULT_PROGRAM_ID);
+  if (!info?.executable) stop("not deployed: solana program deploy --program-id <the vault program keypair> target/deploy/sharepot_vault.so");
+  done("executable");
+}
+
+// 3. mock USDC
+step(3, "mock USDC mint (classic SPL Token, 6 decimals, mint authority = the faucet key)");
+let usdcMint = opt("usdc-mint") ? new PublicKey(opt("usdc-mint")) : VC.USDC_MINT;
+if (usdcMint && (await conn.getAccountInfo(usdcMint))) {
+  const m = (await conn.getParsedAccountInfo(usdcMint)).value.data.parsed.info;
+  done(`reusing ${usdcMint.toBase58()} (decimals ${m.decimals}, mint authority ${m.mintAuthority})`);
+  if (m.decimals !== 6) stop("the USDC mint must have 6 decimals");
+  if (faucet && m.mintAuthority !== faucet.publicKey.toBase58()) say(`  WARNING: the faucet key ${faucet.publicKey.toBase58()} is not its mint authority: the site's USDC faucet and the desk's top-ups will fail`);
+} else {
+  if (!faucet) stop("--faucet-key is required to create the mock USDC (its mint authority)");
+  const mk = Keypair.generate();
+  usdcMint = mk.publicKey;
+  say(`  new mint ${usdcMint.toBase58()}`);
+  await would("create mint", async () => send([
+    SystemProgram.createAccount({ fromPubkey: admin.publicKey, newAccountPubkey: mk.publicKey, space: MINT_SIZE, lamports: await conn.getMinimumBalanceForRentExemption(MINT_SIZE), programId: TOKEN_PROGRAM_ID }),
+    createInitializeMint2Instruction(mk.publicKey, 6, faucet.publicKey, null, TOKEN_PROGRAM_ID)], [admin, mk]));
+  if (!YES) say("  (a dry run cannot go on without the mint: the steps below assume it)");
+}
+
+// 4. both vaults
+const stockTier = st0.tiers.findIndex((t) => t.isLong && t.c === 1);
+if (stockTier < 0) stop("the pool has no Long 2x tier (long, c = 1)");
+const kinds = [{ kind: VC.STABLE, tier: st0.hedgeTier, name: "stable" }, { kind: VC.STOCK, tier: stockTier, name: "stock" }];
+const stockTp = await C.tokenProgramOf(pool.mint);
+for (const k of kinds) {
+  const v = VC.vaultAddr(P, k.kind), auth = VC.authAddr(v);
+  step(4, `init_vault ${k.name} (kind ${k.kind}, tier ${k.tier}): vault ${v.toBase58()}, authority ${auth.toBase58()}`);
+  const have = await vp.account.vault.fetchNullable(v);
+  if (have) {
+    done(`exists (keeper ${have.keeper.toBase58()}, desk ${have.desk.toBase58()}, usdc ${have.usdcMint.toBase58()})`);
+    if (!have.usdcMint.equals(usdcMint)) stop(`the ${k.name} vault uses USDC ${have.usdcMint.toBase58()}, not ${usdcMint.toBase58()}`);
+    if (!have.keeper.equals(keeper) || !have.desk.equals(desk)) say("  NOTE: its keeper/desk differ from the ones given (change them with the vault's configure)");
+    continue;
+  }
+  await would("init_vault", async () => send([await vp.methods.initVault({ kind: k.kind, tier: k.tier, valueScale: new C.BN(valueScale.toString()), keeper, desk }).accountsPartial({
+    vault: v, authority: auth, perpPool: P, usdcMint, stockMint: new PublicKey(pool.mint), usdcAccount: VC.usdcAccAddr(v), stockAccount: VC.stockAccAddr(v), admin: admin.publicKey,
+    usdcTokenProgram: TOKEN_PROGRAM_ID, stockTokenProgram: stockTp, systemProgram: SystemProgram.programId }).instruction()], [admin]));
+}
+const auths = kinds.map((k) => VC.authAddr(VC.vaultAddr(P, k.kind)));
+const configure = async (change) => send([await perp.methods.configure(change).accountsPartial({ pool: P, signer: admin.publicKey }).instruction()], [admin]);
+const st1 = await C.readPool(pool);
+
+// 5. the vaults may request until the cutoff
+step(5, `perp configure Vaults([${auths.map((a) => a.toBase58()).join(", ")}])`);
+if (st1.vaults[0] === auths[0].toBase58() && st1.vaults[1] === auths[1].toBase58()) done("set");
+else await would("configure Vaults", () => configure({ vaults: { 0: auths } }));
+
+// 6. the user lead
+step(6, `perp configure UserLead(${userLead})`);
+if (st1.userLeadSecs === userLead) done("set");
+else await would("configure UserLead", () => configure({ userLead: { 0: new C.BN(userLead) } }));
+
+// 7. the stable vault becomes the treasury
+step(7, `perp configure Treasury(${auths[0].toBase58()}) — the stable vault's Authority`);
+if (st1.treasury === auths[0].toBase58()) done("set");
+else {
+  const old = new PublicKey(st1.treasury), oldPos = await perp.account.position.fetchNullable(C.posPda(P, old, st1.hedgeTier));
+  if (oldPos && BigInt(oldPos.shares.toString()) > 0n) say(`  NOTE: the old treasury ${old.toBase58()} keeps its hedge position (${oldPos.shares.toString()} shares) as an ordinary one; retire-seed exits it (fee-free only before this step)`);
+  await would("configure Treasury", () => configure({ treasury: { 0: auths[0] } }));
+}
+
+// 8. both vaults' perp positions
+for (const [i, k] of kinds.entries()) {
+  const pos = C.posPda(P, auths[i], k.tier);
+  step(8, `credit: the ${k.name} vault's perp position ${pos.toBase58()}`);
+  if (await conn.getAccountInfo(pos)) done("exists");
+  else await would("credit", async () => send([await C.ix.credit(pool, auths[i], k.tier, admin.publicKey)], [admin]));
+}
+
+// 9. the desk
+step(9, `desk ${desk.toBase58()}: ${Number(deskUsdc) / 1e6} USDC (minted) and ${Number(deskStock) / 1e8} ${pool.tokenSymbol} (from the faucet key)`);
+{
+  const dU = getAssociatedTokenAddressSync(usdcMint, desk, false, TOKEN_PROGRAM_ID), dS = getAssociatedTokenAddressSync(new PublicKey(pool.mint), desk, false, stockTp);
+  const bal = async (a) => { try { return BigInt((await conn.getTokenAccountBalance(a)).value.amount); } catch { return 0n; } };
+  const hasU = await bal(dU), hasS = await bal(dS);
+  say(`  accounts ${dU.toBase58()} (USDC ${Number(hasU) / 1e6}), ${dS.toBase58()} (${pool.tokenSymbol} ${Number(hasS) / 1e8})`);
+  if (hasU >= deskUsdc && hasS >= deskStock) done("funded");
+  else {
+    if (!faucet) stop("--faucet-key is required to fund the desk");
+    const ixs = [createAssociatedTokenAccountIdempotentInstruction(admin.publicKey, dU, desk, usdcMint, TOKEN_PROGRAM_ID), createAssociatedTokenAccountIdempotentInstruction(admin.publicKey, dS, desk, new PublicKey(pool.mint), stockTp)];
+    if (hasU < deskUsdc) ixs.push(createMintToInstruction(usdcMint, dU, faucet.publicKey, deskUsdc - hasU, [], TOKEN_PROGRAM_ID));
+    if (hasS < deskStock) {
+      const from = getAssociatedTokenAddressSync(new PublicKey(pool.mint), faucet.publicKey, false, stockTp), have = await bal(from);
+      if (have < deskStock - hasS) stop(`the faucet key holds ${Number(have) / 1e8} ${pool.tokenSymbol}, the desk needs ${Number(deskStock - hasS) / 1e8}`);
+      ixs.push(createTransferCheckedInstruction(from, new PublicKey(pool.mint), dS, faucet.publicKey, deskStock - hasS, 8, [], stockTp));
+    }
+    await would("fund the desk", () => send(ixs, [admin, faucet]));
+  }
+}
+
+// 10. the keeper's SOL
+step(10, `keeper ${keeper.toBase58()} SOL ≥ ${keeperSol}`);
+{
+  const have = await conn.getBalance(keeper), want = Math.round(keeperSol * LAMPORTS_PER_SOL);
+  if (have >= want) done(`${have / LAMPORTS_PER_SOL} SOL`);
+  else await would(`send ${(want - have) / LAMPORTS_PER_SOL} SOL from the admin`, () => send([SystemProgram.transfer({ fromPubkey: admin.publicKey, toPubkey: keeper, lamports: want - have })], [admin]));
+}
+
+say(`\nserver/solana-perps.json ${C.NET}: "vaultProgramId": "${VC.VAULT_PROGRAM_ID.toBase58()}", "usdcMint": "${usdcMint.toBase58()}"`);
+say(JSON.stringify({ result: YES ? "sent" : "dry-run", vaultProgramId: VC.VAULT_PROGRAM_ID.toBase58(), usdcMint: usdcMint.toBase58(),
+  vaults: kinds.map((k, i) => ({ kind: k.kind, tier: k.tier, vault: VC.vaultAddr(P, k.kind).toBase58(), authority: auths[i].toBase58() })) }));
+if (!YES) say("dry run: add --yes to send");
+process.exit(0);
