@@ -25,7 +25,7 @@ test.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 const chain = await import("./chain.mjs");
 const { realSources: src } = await import("./sources.mjs");
 const { nyToUnix } = await import("../prices.mjs");
-const { scheduleProblems, scheduleAhead, settledContext } = await import("./perp.mjs");
+const { scheduleProblems, scheduleAhead, settledContext, holdAlerts } = await import("./perp.mjs");
 const { State } = chain;
 
 const now = Math.floor(Date.parse("2026-12-01T15:00:00Z") / 1000);   // Tue 10:00 in New York
@@ -113,3 +113,26 @@ test("deadline: a run against an RPC that never answers stops itself, logs, aler
     assert.equal(alerts().filter((x) => /perp-deadline-solana-localnet-run$/.test(x)).length, 1);
   } finally { hang.closeAllConnections(); hang.close(); }
 });
+
+// audit F007: a held day's Telegrams name the skip deadline, warn in its last 4 h, and say "stuck → rescue" after it
+test("holdAlerts: quiet while waiting, then the deadline and both commands, a last-4-h warning, and stuck after it", () => {
+  const H = 3600, cutoff = 1_000_000, next = cutoff + 24 * H;
+  const at = (now, alert = false) => holdAlerts({ label: "SPY", symbol: "SPY", chainTitle: "Perp t SPY", day: 7, date: "2026-12-07", reason: "Nasdaq has no close yet", alert, cutoff, next, now, holdAlertSecs: 8 * H });
+  assert.deepEqual(at(cutoff + 2 * H), [], "an ordinary wait for the second source alerted");
+  const held = at(cutoff + 9 * H);
+  assert.equal(held.length, 1);
+  assert.match(held[0].body, /跳過期限:1970-01-13T13:46:40.000Z/);
+  assert.match(held[0].body, /perp\.mjs skip 7/);
+  assert.match(held[0].body, /solana-perp-admin-propose\.sh rescue SPY 7/);
+  assert.equal(at(cutoff + 1 * H, true).length, 1, "an alert-worthy reason waits for nothing");
+  const late = at(next - 3 * H);
+  assert.deepEqual(late.map((a) => a.key), ["perp-hold-SPY-7", "perp-skipdeadline-SPY-7"]);
+  assert.match(late[1].title, /3\.0 h left/);
+  const stuck = at(next + 60);
+  assert.deepEqual(stuck.map((a) => a.key), ["perp-stuck-SPY-7"]);
+  assert.match(stuck[0].body, /rescue SPY 7/);
+  const noNext = holdAlerts({ label: "SPY", symbol: "SPY", chainTitle: "t", day: 7, date: "d", reason: "r", alert: false, cutoff, next: null, now: cutoff + 9 * H, holdAlertSecs: 8 * H });
+  assert.equal(noNext.length, 1);
+  assert.match(noNext[0].body, /先排程/);
+});
+

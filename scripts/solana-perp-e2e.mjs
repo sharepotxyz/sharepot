@@ -96,7 +96,8 @@ async function main() {
 
   // ---------------------------------------------------------------- fake calendar and closes (operator: A, verifier: B)
   const cutoff1 = (await chainNow()) + DAY1_IN, start = cutoff1 - DAY, base = "2030-01-01";
-  const closes = { 1: 100, 2: 105, 3: 99.75, 4: 101, 5: 102, 6: 100.5, 7: 101, 8: 102 };
+  // day 6 has no close in either source (audit F007): it is held, outlives its skip deadline and is rescued by the admin
+  const closes = { 1: 100, 2: 105, 3: 99.75, 4: 101, 5: 102, 7: 101, 8: 102 };
   const fake = (over = {}) => ({ start, daySecs: DAY, base, multiplier: "1", closes: Object.fromEntries(Object.entries({ ...closes, ...over }).map(([i, c]) => [addDays(base, Number(i)), c])) });
   const fakeA = path.join(DIR, "fake-operator.json"), fakeB = path.join(DIR, "fake-verifier.json");
   fs.writeFileSync(fakeA, JSON.stringify(fake({ 4: 101.5 })));   // day 4: the operator's source is wrong on purpose
@@ -228,6 +229,23 @@ async function main() {
   await waitSettled(5);
   const bot2 = spawnSync("node", ["server/solana-perp/bot.mjs", "status"], { cwd: REPO, env: { ...env, ...botEnv }, encoding: "utf8" });
   check("bots: status lists positions after their entries settled", bot2.status === 0 && (bot2.stdout.match(/shares [-y]*y/g) ?? []).length >= 5, bot2.stdout.split("\n").slice(0, 6).join(" | ").slice(0, 400));
+
+  // J. day 6 cannot be priced: the admin rescue refuses while the day can still be skipped, then (past day 7's cutoff,
+  //    when the contract no longer lets anyone skip it) carries day 5's value over and settles at once
+  const rescue = () => spawnSync("node", ["server/solana-perp/perp.mjs", "admin-rescue", "6"], { cwd: REPO, encoding: "utf8",
+    env: { ...env, PERP_SYMBOL: "SPY", PERP_ADMIN_KEY_FILE: process.env.E2E_ADMIN, SOLANA_PERP_FAKE_FILE: fakeA, PERP_PROPOSE_DELAY_SECS: "1", DATA_DIR: path.join(DIR, "data") } });
+  await waitFor("day 6's bell", async () => (await chainNow()) > cutoff(6) + 3, DAY * 2);
+  const early = rescue(), d6early = await C.readDay(P, 6);
+  check("rescue refuses while day 6 can still be skipped (before day 7's cutoff)", early.status !== 0 && /can still be skipped/.test(early.stdout + early.stderr) && d6early.state !== 3, (early.stdout + early.stderr).slice(-200));
+  await waitFor("day 7's bell", async () => (await chainNow()) > cutoff(7) + 3, DAY * 2);
+  const d6held = await C.readDay(P, 6);
+  check("day 6 is still held after its skip deadline (no close in either source)", d6held.state === 1, `state ${d6held.state}`);
+  const late = rescue(), d6 = await C.readDay(P, 6), d5 = await C.readDay(P, 5);
+  check("rescue past the deadline settles day 6 at day 5's value", late.status === 0 && d6.state === 3 && d6.value === d5.value && d5.value === 102n * ONE, `${(late.stdout + late.stderr).slice(-200)} | state ${d6.state} value ${d6.value}`);
+  const ev6 = JSON.parse(fs.readFileSync(path.join(DIR, "data", "perp", "solana-localnet", P.address, "evidence-6.json"), "utf8"));
+  check("rescue evidence says why and carries day 5's value", ev6.kind === "rescue" && ev6.value === String(102n * ONE) && ev6.carriedFromDay === 5, JSON.stringify(ev6).slice(0, 200));
+  await waitSettled(7);
+  check("the pool moves on after the rescue: day 7 settles at its own close", (await C.readDay(P, 7)).value === 101n * ONE);
 
   // I. every page, desktop English and 375 px Traditional Chinese: renders, no console error, no sideways scroll
   for (const [w, lang] of [[1280, "en"], [375, "zh-TW"]]) {

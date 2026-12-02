@@ -15,6 +15,9 @@
 // `PERP_SYMBOL=SPY … perp.mjs skip <day>` skips a day that never traded. A close more than the pool's daily cap (50 %)
 // from the last one is beyond the operator key: the job holds the day and sends a Telegram, and
 // `PERP_SYMBOL=SPY PERP_ADMIN_KEY_FILE=<admin key> perp.mjs admin-propose <day>` (by hand) proposes it.
+// A day that cannot be priced must be skipped before the next day's cutoff (the contract refuses later); past that,
+// `PERP_SYMBOL=SPY PERP_ADMIN_KEY_FILE=<admin key> perp.mjs admin-rescue <day>` (by hand, Tokyo: the wrapper
+// /root/stocklana/solana-perp-admin-propose.sh rescue SPY <day>) carries the last settled value over and settles at once.
 // `perp.mjs status` prints each pool's state.
 // Both the job and `verify` also check the whole on-chain schedule ahead (every unsettled day's cutoff must be its
 // date's NYSE closing bell, and no upcoming session may be blocked by a later cutoff) and send a Telegram if not.
@@ -162,6 +165,26 @@ export async function scheduleAhead(pool, operator, st, now, src, days = null) {
 }
 
 /** Proposes or settles the next day in line. Returns what it did. */
+/** Pure: the Telegrams for a held day (audit F007). `next` is the following day's cutoff or null. The first one (after
+ *  HOLD_ALERT_SECS, or at once for an alert-worthy reason) now names the skip deadline — the contract refuses to skip a
+ *  day once the next day's cutoff has passed — and what to run before and after it; a second one comes in the last 4 h
+ *  before that deadline; past it, a third says the pool is stuck until the admin rescues the day. */
+export function holdAlerts({ label, symbol, chainTitle, day, date, reason, alert, cutoff, next, now, holdAlertSecs = HOLD_ALERT_SECS }) {
+  const out = [];
+  const skipCmd = `PERP_SYMBOL=${symbol} node server/solana-perp/perp.mjs skip ${day}(或東京:/root/stocklana/solana-perp-admin-propose.sh skip ${symbol} ${day})`;
+  const rescueCmd = `/root/stocklana/solana-perp-admin-propose.sh rescue ${symbol} ${day}`;
+  const deadline = next == null ? "\n後面沒有排好的日子:先排程,才能跳過這天。"
+    : now < next ? `\n跳過期限:${iso(next)}(下一個收盤;合約之後拒絕跳過)。休市或價格確定拿不到就在期限前跳過:${skipCmd}\n過了期限只能由管理員救援(沿用上次結算值、立即結算):${rescueCmd}`
+    : "";
+  if (next != null && now >= next) {
+    out.push({ title: `${chainTitle}: day ${day} (${date}) is past its skip deadline — the pool is stuck`, body: `${reason}\n${iso(next)} 起這天已不能跳過,所有進場、出場都在排隊。在東京跑:${rescueCmd}(沿用上次結算值、立即結算;能算出收盤價的話改用 solana-perp-admin-propose.sh ${symbol} ${day})`, key: `perp-stuck-${label}-${day}`, minutes: 360 });
+    return out;
+  }
+  if (alert || now - cutoff > holdAlertSecs) out.push({ title: `${chainTitle}: day ${day} (${date}) held`, body: reason + deadline, key: `perp-hold-${label}-${day}`, minutes: 360 });
+  if (next != null && now >= next - 4 * 3600) out.push({ title: `${chainTitle}: day ${day} (${date}) still held — ${((next - now) / 3600).toFixed(1)} h left to skip it`, body: reason + deadline, key: `perp-skipdeadline-${label}-${day}`, minutes: 120 });
+  return out;
+}
+
 export async function advance(pool, operator, st, now, dataRoot, src) {
   const day = st.lastSettled + 1;
   if (day > st.lastScheduled) return "nothing scheduled";
@@ -179,7 +202,8 @@ export async function advance(pool, operator, st, now, dataRoot, src) {
     try { r = await valueFor(pool, date, e.cutoff, now, src, { closedSessions: skipped }); }
     catch (err) { r = { ok: false, reason: `the price sources failed: ${noUrl(err)}` }; }
     if (!r.ok) {
-      if (r.alert || now - e.cutoff > HOLD_ALERT_SECS) notify(`${title(pool)}: day ${day} (${date}) held`, r.reason, `perp-hold-${pool.label}-${day}`, 360);
+      const nx = day + 1 <= st.lastScheduled ? await readDay(pool, day + 1) : null;
+      for (const a of holdAlerts({ label: pool.label, symbol: pool.symbol, chainTitle: title(pool), day, date, reason: r.reason, alert: r.alert, cutoff: e.cutoff, next: nx?.cutoff ?? null, now })) notify(a.title, a.body, a.key, a.minutes);
       return `day ${day} (${date}) held: ${r.reason}`;
     }
     const mv = overCap(st.lastValue, r.value, st.maxMoveBps);
@@ -283,6 +307,34 @@ async function adminPropose(pool, day, dataRoot, src) {
   return `day ${day} (${date}) proposed by the admin at ${Number(r.value) / 1e8}, ${pct(mv)} (${sig}); evidence ${file}`;
 }
 
+/** By hand, with the admin key (audit F007): a day that cannot be priced and can no longer be skipped (the next day's
+ *  cutoff has passed) carries the last settled value over — a day with no move: entries and exits of that day fill at
+ *  that value and nobody gains or loses on it — with an evidence file that says why, and is settled at once (the
+ *  admin may). Refuses while the day can still be skipped, or when this host can price it (propose that instead);
+ *  FORCE=1 overrides both, for a value the sources give but that is known to be wrong. */
+async function adminRescue(pool, day, dataRoot, src) {
+  const admin = keypairFrom(process.env.PERP_ADMIN_KEY_FILE);
+  const st = await readPool(pool), now = await chainNow(), force = process.env.FORCE === "1";
+  if (st.admin !== admin.publicKey.toBase58()) throw new Error(`PERP_ADMIN_KEY_FILE is ${admin.publicKey.toBase58()}, not the pool's admin ${st.admin}`);
+  if (day !== st.lastSettled + 1) throw new Error(`day ${day} is not next in line (the next is ${st.lastSettled + 1})`);
+  if (!st.lastSettled || !st.lastValue) throw new Error(`no settled value to carry over yet: day ${day} has to be priced or skipped`);
+  const e = await readDay(pool, day);
+  if (e?.state !== State.Scheduled) throw new Error(`day ${day} is not waiting for a proposal (state ${e?.state})`);
+  const date = src.dateOf(e.cutoff);
+  if (now < e.cutoff + PROPOSE_DELAY) throw new Error(`day ${day} (${date}): too soon after the bell`);
+  const nx = day + 1 <= st.lastScheduled ? await readDay(pool, day + 1) : null;
+  if (nx && now < nx.cutoff && !force) throw new Error(`day ${day} (${date}) can still be skipped until ${iso(nx.cutoff)}: skip it instead (solana-perp-admin-propose.sh skip ${pool.symbol} ${day})`);
+  let r; try { r = await valueFor(pool, date, e.cutoff, now, src, { closedSessions: (await settledContext(pool, st, src)).skipped }); } catch (err) { r = { ok: false, reason: `the price sources failed: ${noUrl(err)}` }; }
+  if (r.ok && !force) throw new Error(`day ${day} (${date}) has a value on this host (${Number(r.value) / 1e8}): propose it (solana-perp-admin-propose.sh ${pool.symbol} ${day} if past the cap), do not rescue`);
+  const doc = { kind: "rescue", chain: CHAIN_KEY, pool: pool.address, symbol: pool.symbol, day, date, cutoff: e.cutoff, value: st.lastValue.toString(), carriedFromDay: st.lastSettled,
+    reason: r.ok ? `forced by the admin (sources gave ${Number(r.value) / 1e8})` : r.reason, rescuedAt: iso(now),
+    note: "No valid close could be proposed before this day's skip deadline. The last settled value is carried over: no move for this day; entries and exits fill at it." };
+  const { text, hash } = evidenceBytes(doc), file = path.join(dataDir(pool, dataRoot), `evidence-${day}.json`);
+  writeAtomic(file, text);
+  const sig = await send([await ix.propose(pool, day, admin.publicKey, st.lastValue, hash), await ix.settle(pool, day, admin.publicKey)], [admin]);
+  return `day ${day} (${date}) rescued by the admin: last settled value ${Number(st.lastValue) / 1e8} carried over and settled (${sig}); evidence ${file}`;
+}
+
 async function runPool(pool, operator, dataRoot, src) {
   const now = await chainNow();
   let st = await readPool(pool);
@@ -327,11 +379,12 @@ async function main() {
   const src = sourcesFor();
   const pools = selectedPools();
   if (mode === "status") { for (const p of pools) log(p, await status(p)); return; }
-  if (mode === "skip" || mode === "admin-propose") {
+  if (mode === "skip" || mode === "admin-propose" || mode === "admin-rescue") {
     const day = Number(process.argv[3]);
     if (!day) throw new Error(`usage: PERP_SYMBOL=<SYM> perp.mjs ${mode} <day>`);
     if (pools.length !== 1) throw new Error(`${mode} is for one pool: set PERP_SYMBOL to one of ${POOLS.map((p) => p.symbol).join(", ")}`);
     if (mode === "skip") { const op = keypairFrom(process.env.SOLANA_PERP_OPERATOR_KEY_FILE); log(pools[0], `skip day ${day}: ${await send([await ix.skip(pools[0], day, op.publicKey)], [op])}`); }
+    else if (mode === "admin-rescue") log(pools[0], await adminRescue(pools[0], day, dataRoot, src));
     else log(pools[0], await adminPropose(pools[0], day, dataRoot, src));
     return;
   }
