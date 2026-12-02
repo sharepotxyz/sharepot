@@ -1,0 +1,2968 @@
+{
+  "address": "6ijx8wEhvUx9DymkaWMe77DH9o4UjDpeQD2RWymL9MGd",
+  "metadata": {
+    "name": "sharepot_vault",
+    "version": "0.1.0",
+    "spec": "0.1.0"
+  },
+  "instructions": [
+    {
+      "name": "claim",
+      "docs": [
+        "Books priced requests and pays everything the member is owed, only to a USDC account of the member. Anyone",
+        "may trigger it. Refused (nothing paid) while the vault's USDC, net of pending deposits, does not cover it."
+      ],
+      "discriminator": [
+        62,
+        198,
+        214,
+        193,
+        213,
+        159,
+        108,
+        210
+      ],
+      "accounts": [
+        {
+          "name": "vault",
+          "writable": true
+        },
+        {
+          "name": "member",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  109,
+                  101,
+                  109,
+                  98,
+                  101,
+                  114
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "vault"
+              },
+              {
+                "kind": "account",
+                "path": "member.owner",
+                "account": "Member"
+              }
+            ]
+          }
+        },
+        {
+          "name": "authority",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  97,
+                  117,
+                  116,
+                  104
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "vault"
+              }
+            ]
+          }
+        },
+        {
+          "name": "usdc_mint",
+          "relations": [
+            "vault"
+          ]
+        },
+        {
+          "name": "usdc_account",
+          "writable": true,
+          "relations": [
+            "vault"
+          ]
+        },
+        {
+          "name": "owner_usdc",
+          "docs": [
+            "Always a USDC account of the member: anyone may trigger a claim, the money only goes to its owner."
+          ],
+          "writable": true
+        },
+        {
+          "name": "usdc_token_program"
+        }
+      ],
+      "args": []
+    },
+    {
+      "name": "close_day",
+      "docs": [
+        "Anyone: prices every open vault day ≤ the latest settled perp day at its close.",
+        "remaining_accounts: the VaultDay of every open day ≤ settled_day.day (writable), none missing."
+      ],
+      "discriminator": [
+        156,
+        214,
+        132,
+        15,
+        27,
+        77,
+        42,
+        79
+      ],
+      "accounts": [
+        {
+          "name": "vault",
+          "writable": true
+        },
+        {
+          "name": "perp_pool",
+          "relations": [
+            "vault"
+          ]
+        },
+        {
+          "name": "settled_day",
+          "docs": [
+            "The latest settled perp day."
+          ]
+        },
+        {
+          "name": "authority",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  97,
+                  117,
+                  116,
+                  104
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "vault"
+              }
+            ]
+          }
+        },
+        {
+          "name": "position"
+        },
+        {
+          "name": "usdc_account",
+          "relations": [
+            "vault"
+          ]
+        },
+        {
+          "name": "stock_account",
+          "relations": [
+            "vault"
+          ]
+        }
+      ],
+      "args": []
+    },
+    {
+      "name": "configure",
+      "discriminator": [
+        245,
+        7,
+        108,
+        117,
+        95,
+        196,
+        54,
+        217
+      ],
+      "accounts": [
+        {
+          "name": "vault",
+          "writable": true
+        },
+        {
+          "name": "signer",
+          "signer": true
+        }
+      ],
+      "args": [
+        {
+          "name": "change",
+          "type": {
+            "defined": {
+              "name": "VaultConfig"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "deposit",
+      "docs": [
+        "Deposits USDC (and, stock vault only, stock) for pricing at the close of the current member window's day.",
+        "remaining_accounts: priced VaultDays of the member's pending requests (they get booked first)."
+      ],
+      "discriminator": [
+        242,
+        35,
+        198,
+        137,
+        82,
+        225,
+        242,
+        182
+      ],
+      "accounts": [
+        {
+          "name": "vault",
+          "writable": true
+        },
+        {
+          "name": "perp_pool",
+          "relations": [
+            "vault"
+          ]
+        },
+        {
+          "name": "day",
+          "docs": [
+            "The perp day of the current member window (checked by the engine)."
+          ]
+        },
+        {
+          "name": "vday",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  118,
+                  100,
+                  97,
+                  121
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "vault"
+              },
+              {
+                "kind": "account",
+                "path": "day.day",
+                "account": "Day"
+              }
+            ]
+          }
+        },
+        {
+          "name": "member",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  109,
+                  101,
+                  109,
+                  98,
+                  101,
+                  114
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "vault"
+              },
+              {
+                "kind": "account",
+                "path": "user"
+              }
+            ]
+          }
+        },
+        {
+          "name": "usdc_mint",
+          "relations": [
+            "vault"
+          ]
+        },
+        {
+          "name": "stock_mint",
+          "relations": [
+            "vault"
+          ]
+        },
+        {
+          "name": "usdc_account",
+          "writable": true,
+          "relations": [
+            "vault"
+          ]
+        },
+        {
+          "name": "stock_account",
+          "writable": true,
+          "relations": [
+            "vault"
+          ]
+        },
+        {
+          "name": "user_usdc",
+          "docs": [
+            "Required when depositing USDC."
+          ],
+          "writable": true,
+          "optional": true
+        },
+        {
+          "name": "user_stock",
+          "docs": [
+            "Required when depositing stock."
+          ],
+          "writable": true,
+          "optional": true
+        },
+        {
+          "name": "user",
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "usdc_token_program"
+        },
+        {
+          "name": "stock_token_program"
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": [
+        {
+          "name": "usdc_amount",
+          "type": "u64"
+        },
+        {
+          "name": "stock_amount",
+          "type": "u64"
+        }
+      ]
+    },
+    {
+      "name": "init_vault",
+      "docs": [
+        "Perp pool admin: creates the pool's vault of `kind` with its two token accounts (owned by the Authority PDA)."
+      ],
+      "discriminator": [
+        77,
+        79,
+        85,
+        150,
+        33,
+        217,
+        52,
+        106
+      ],
+      "accounts": [
+        {
+          "name": "vault",
+          "writable": true
+        },
+        {
+          "name": "authority",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  97,
+                  117,
+                  116,
+                  104
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "vault"
+              }
+            ]
+          }
+        },
+        {
+          "name": "perp_pool"
+        },
+        {
+          "name": "usdc_mint"
+        },
+        {
+          "name": "stock_mint"
+        },
+        {
+          "name": "usdc_account",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  117,
+                  115,
+                  100,
+                  99
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "vault"
+              }
+            ]
+          }
+        },
+        {
+          "name": "stock_account",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  115,
+                  116,
+                  111,
+                  99,
+                  107
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "vault"
+              }
+            ]
+          }
+        },
+        {
+          "name": "admin",
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "usdc_token_program"
+        },
+        {
+          "name": "stock_token_program"
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": [
+        {
+          "name": "args",
+          "type": {
+            "defined": {
+              "name": "InitVaultArgs"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "perp_cancel",
+      "docs": [
+        "Keeper: takes back `amount` (0 = all) of the vault's entry waiting for the current perp day's close; the",
+        "refund (minus the perp's kept fee, if any) lands in the vault's stock account."
+      ],
+      "discriminator": [
+        159,
+        96,
+        176,
+        5,
+        135,
+        37,
+        203,
+        80
+      ],
+      "accounts": [
+        {
+          "name": "vault",
+          "writable": true
+        },
+        {
+          "name": "keeper",
+          "signer": true
+        },
+        {
+          "name": "authority",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  97,
+                  117,
+                  116,
+                  104
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "vault"
+              }
+            ]
+          }
+        },
+        {
+          "name": "perp_pool",
+          "writable": true,
+          "relations": [
+            "vault"
+          ]
+        },
+        {
+          "name": "day",
+          "writable": true
+        },
+        {
+          "name": "position",
+          "writable": true
+        },
+        {
+          "name": "perp_vault",
+          "writable": true
+        },
+        {
+          "name": "stock_mint",
+          "relations": [
+            "vault"
+          ]
+        },
+        {
+          "name": "stock_account",
+          "writable": true,
+          "relations": [
+            "vault"
+          ]
+        },
+        {
+          "name": "stock_token_program"
+        },
+        {
+          "name": "perp_program",
+          "address": "HyjRRsY22B6WBYqUH44ztH2J77E7kMNQ4A24rYcVzQ7X"
+        }
+      ],
+      "args": [
+        {
+          "name": "amount",
+          "type": "u64"
+        }
+      ]
+    },
+    {
+      "name": "perp_claim",
+      "docs": [
+        "Anyone: withdraws the vault's perp exit queued for `day_no` (filled at `settled_day`) into the vault's stock",
+        "account. remaining_accounts: passed to the perp (settled days that book filled entries)."
+      ],
+      "discriminator": [
+        136,
+        75,
+        69,
+        189,
+        14,
+        237,
+        187,
+        190
+      ],
+      "accounts": [
+        {
+          "name": "vault",
+          "writable": true
+        },
+        {
+          "name": "authority",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  97,
+                  117,
+                  116,
+                  104
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "vault"
+              }
+            ]
+          }
+        },
+        {
+          "name": "perp_pool",
+          "writable": true,
+          "relations": [
+            "vault"
+          ]
+        },
+        {
+          "name": "position",
+          "writable": true
+        },
+        {
+          "name": "settled_day"
+        },
+        {
+          "name": "perp_vault",
+          "writable": true
+        },
+        {
+          "name": "stock_mint",
+          "relations": [
+            "vault"
+          ]
+        },
+        {
+          "name": "stock_account",
+          "writable": true,
+          "relations": [
+            "vault"
+          ]
+        },
+        {
+          "name": "stock_token_program"
+        },
+        {
+          "name": "perp_program",
+          "address": "HyjRRsY22B6WBYqUH44ztH2J77E7kMNQ4A24rYcVzQ7X"
+        }
+      ],
+      "args": [
+        {
+          "name": "day_no",
+          "type": "u64"
+        }
+      ]
+    },
+    {
+      "name": "perp_enter",
+      "docs": [
+        "Keeper: enters `amount` of the vault's stock into its perp tier for the current perp day.",
+        "remaining_accounts: passed to the perp (settled days that book the position's filled entries)."
+      ],
+      "discriminator": [
+        166,
+        10,
+        250,
+        178,
+        39,
+        123,
+        55,
+        69
+      ],
+      "accounts": [
+        {
+          "name": "vault",
+          "writable": true
+        },
+        {
+          "name": "keeper",
+          "signer": true
+        },
+        {
+          "name": "authority",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  97,
+                  117,
+                  116,
+                  104
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "vault"
+              }
+            ]
+          }
+        },
+        {
+          "name": "perp_pool",
+          "writable": true,
+          "relations": [
+            "vault"
+          ]
+        },
+        {
+          "name": "day",
+          "writable": true
+        },
+        {
+          "name": "position",
+          "docs": [
+            "The vault's position (created beforehand by the perp's permissionless `credit`, so the Authority never pays)."
+          ],
+          "writable": true
+        },
+        {
+          "name": "perp_vault",
+          "writable": true
+        },
+        {
+          "name": "stock_mint",
+          "relations": [
+            "vault"
+          ]
+        },
+        {
+          "name": "stock_account",
+          "writable": true,
+          "relations": [
+            "vault"
+          ]
+        },
+        {
+          "name": "usdc_account",
+          "relations": [
+            "vault"
+          ]
+        },
+        {
+          "name": "stock_token_program"
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        },
+        {
+          "name": "perp_program",
+          "address": "HyjRRsY22B6WBYqUH44ztH2J77E7kMNQ4A24rYcVzQ7X"
+        }
+      ],
+      "args": [
+        {
+          "name": "amount",
+          "type": "u64"
+        }
+      ]
+    },
+    {
+      "name": "perp_exit",
+      "docs": [
+        "Keeper: queues `shares` of the vault's perp position to exit at the current perp day's close."
+      ],
+      "discriminator": [
+        86,
+        167,
+        137,
+        208,
+        78,
+        108,
+        144,
+        239
+      ],
+      "accounts": [
+        {
+          "name": "vault",
+          "writable": true
+        },
+        {
+          "name": "keeper",
+          "signer": true
+        },
+        {
+          "name": "authority",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  97,
+                  117,
+                  116,
+                  104
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "vault"
+              }
+            ]
+          }
+        },
+        {
+          "name": "perp_pool",
+          "writable": true,
+          "relations": [
+            "vault"
+          ]
+        },
+        {
+          "name": "day",
+          "writable": true
+        },
+        {
+          "name": "position",
+          "writable": true
+        },
+        {
+          "name": "perp_program",
+          "address": "HyjRRsY22B6WBYqUH44ztH2J77E7kMNQ4A24rYcVzQ7X"
+        }
+      ],
+      "args": [
+        {
+          "name": "shares",
+          "type": "u128"
+        }
+      ]
+    },
+    {
+      "name": "resolve_exit",
+      "docs": [
+        "Anyone: accounts for the vault's exit of `day_no` that was claimed outside the vault, once its tokens are in",
+        "the vault's stock account (claimed straight there, or moved there by `sweep`)."
+      ],
+      "discriminator": [
+        133,
+        254,
+        110,
+        42,
+        133,
+        45,
+        225,
+        176
+      ],
+      "accounts": [
+        {
+          "name": "vault",
+          "writable": true
+        },
+        {
+          "name": "authority",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  97,
+                  117,
+                  116,
+                  104
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "vault"
+              }
+            ]
+          }
+        },
+        {
+          "name": "position"
+        },
+        {
+          "name": "settled_day",
+          "docs": [
+            "The settled perp day that filled the exit."
+          ]
+        },
+        {
+          "name": "stock_account",
+          "relations": [
+            "vault"
+          ]
+        }
+      ],
+      "args": [
+        {
+          "name": "day_no",
+          "type": "u64"
+        }
+      ]
+    },
+    {
+      "name": "sweep",
+      "docs": [
+        "Anyone: moves the whole balance of another token account owned by the vault's Authority (USDC or stock) into",
+        "the vault's own account of that mint."
+      ],
+      "discriminator": [
+        40,
+        23,
+        234,
+        175,
+        14,
+        61,
+        154,
+        177
+      ],
+      "accounts": [
+        {
+          "name": "vault"
+        },
+        {
+          "name": "authority",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  97,
+                  117,
+                  116,
+                  104
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "vault"
+              }
+            ]
+          }
+        },
+        {
+          "name": "mint"
+        },
+        {
+          "name": "from",
+          "docs": [
+            "Any other token account of `mint` owned by the Authority."
+          ],
+          "writable": true
+        },
+        {
+          "name": "to",
+          "docs": [
+            "The vault's own account of `mint`."
+          ],
+          "writable": true
+        },
+        {
+          "name": "token_program"
+        }
+      ],
+      "args": []
+    },
+    {
+      "name": "sync_member",
+      "docs": [
+        "Books the member's priced requests (anyone; for clients)."
+      ],
+      "discriminator": [
+        63,
+        147,
+        210,
+        27,
+        36,
+        208,
+        197,
+        156
+      ],
+      "accounts": [
+        {
+          "name": "vault"
+        },
+        {
+          "name": "member",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  109,
+                  101,
+                  109,
+                  98,
+                  101,
+                  114
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "vault"
+              },
+              {
+                "kind": "account",
+                "path": "member.owner",
+                "account": "Member"
+              }
+            ]
+          }
+        }
+      ],
+      "args": []
+    },
+    {
+      "name": "trade",
+      "docs": [
+        "Keeper and desk: swaps the vault's USDC for the desk's stock (`buy_stock`) or back, at a price within",
+        "trade_bound_bps of the pool's last close, measured on what actually arrived. A buy may not spend USDC owed to",
+        "members."
+      ],
+      "discriminator": [
+        178,
+        144,
+        26,
+        216,
+        241,
+        187,
+        206,
+        130
+      ],
+      "accounts": [
+        {
+          "name": "vault",
+          "writable": true
+        },
+        {
+          "name": "keeper",
+          "signer": true
+        },
+        {
+          "name": "desk",
+          "signer": true,
+          "relations": [
+            "vault"
+          ]
+        },
+        {
+          "name": "perp_pool",
+          "relations": [
+            "vault"
+          ]
+        },
+        {
+          "name": "authority",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  97,
+                  117,
+                  116,
+                  104
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "vault"
+              }
+            ]
+          }
+        },
+        {
+          "name": "usdc_mint",
+          "relations": [
+            "vault"
+          ]
+        },
+        {
+          "name": "stock_mint",
+          "relations": [
+            "vault"
+          ]
+        },
+        {
+          "name": "usdc_account",
+          "writable": true,
+          "relations": [
+            "vault"
+          ]
+        },
+        {
+          "name": "stock_account",
+          "writable": true,
+          "relations": [
+            "vault"
+          ]
+        },
+        {
+          "name": "desk_usdc",
+          "writable": true
+        },
+        {
+          "name": "desk_stock",
+          "writable": true
+        },
+        {
+          "name": "usdc_token_program"
+        },
+        {
+          "name": "stock_token_program"
+        }
+      ],
+      "args": [
+        {
+          "name": "buy_stock",
+          "type": "bool"
+        },
+        {
+          "name": "amount_in",
+          "type": "u64"
+        },
+        {
+          "name": "amount_out",
+          "type": "u64"
+        }
+      ]
+    },
+    {
+      "name": "withdraw",
+      "docs": [
+        "Queues `shares` for pricing at the close of the current member window's day. Allowed while paused."
+      ],
+      "discriminator": [
+        183,
+        18,
+        70,
+        156,
+        148,
+        109,
+        161,
+        34
+      ],
+      "accounts": [
+        {
+          "name": "vault",
+          "writable": true
+        },
+        {
+          "name": "perp_pool",
+          "relations": [
+            "vault"
+          ]
+        },
+        {
+          "name": "day"
+        },
+        {
+          "name": "vday",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  118,
+                  100,
+                  97,
+                  121
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "vault"
+              },
+              {
+                "kind": "account",
+                "path": "day.day",
+                "account": "Day"
+              }
+            ]
+          }
+        },
+        {
+          "name": "member",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  109,
+                  101,
+                  109,
+                  98,
+                  101,
+                  114
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "vault"
+              },
+              {
+                "kind": "account",
+                "path": "user"
+              }
+            ]
+          }
+        },
+        {
+          "name": "user",
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": [
+        {
+          "name": "shares",
+          "type": "u128"
+        }
+      ]
+    }
+  ],
+  "accounts": [
+    {
+      "name": "Member",
+      "discriminator": [
+        54,
+        19,
+        162,
+        21,
+        29,
+        166,
+        17,
+        198
+      ]
+    },
+    {
+      "name": "Vault",
+      "discriminator": [
+        211,
+        8,
+        232,
+        43,
+        2,
+        152,
+        117,
+        119
+      ]
+    },
+    {
+      "name": "VaultDay",
+      "discriminator": [
+        87,
+        227,
+        47,
+        41,
+        78,
+        213,
+        204,
+        121
+      ]
+    }
+  ],
+  "events": [
+    {
+      "name": "Claimed",
+      "discriminator": [
+        217,
+        192,
+        123,
+        72,
+        108,
+        150,
+        248,
+        33
+      ]
+    },
+    {
+      "name": "DayClosed",
+      "discriminator": [
+        152,
+        8,
+        69,
+        146,
+        232,
+        175,
+        151,
+        96
+      ]
+    },
+    {
+      "name": "DayPriced",
+      "discriminator": [
+        253,
+        175,
+        155,
+        203,
+        186,
+        62,
+        148,
+        214
+      ]
+    },
+    {
+      "name": "Deposited",
+      "discriminator": [
+        111,
+        141,
+        26,
+        45,
+        161,
+        35,
+        100,
+        57
+      ]
+    },
+    {
+      "name": "ExitResolved",
+      "discriminator": [
+        118,
+        199,
+        253,
+        57,
+        169,
+        108,
+        235,
+        79
+      ]
+    },
+    {
+      "name": "MemberSynced",
+      "discriminator": [
+        100,
+        27,
+        192,
+        66,
+        158,
+        148,
+        218,
+        88
+      ]
+    },
+    {
+      "name": "PerpCancelled",
+      "discriminator": [
+        103,
+        53,
+        180,
+        205,
+        144,
+        47,
+        6,
+        167
+      ]
+    },
+    {
+      "name": "PerpClaimed",
+      "discriminator": [
+        252,
+        18,
+        28,
+        236,
+        123,
+        226,
+        188,
+        253
+      ]
+    },
+    {
+      "name": "PerpEntered",
+      "discriminator": [
+        209,
+        167,
+        8,
+        87,
+        10,
+        209,
+        240,
+        0
+      ]
+    },
+    {
+      "name": "PerpExitRequested",
+      "discriminator": [
+        178,
+        157,
+        239,
+        167,
+        47,
+        119,
+        211,
+        97
+      ]
+    },
+    {
+      "name": "Swept",
+      "discriminator": [
+        254,
+        138,
+        9,
+        198,
+        192,
+        61,
+        165,
+        135
+      ]
+    },
+    {
+      "name": "Traded",
+      "discriminator": [
+        225,
+        202,
+        73,
+        175,
+        147,
+        43,
+        160,
+        150
+      ]
+    },
+    {
+      "name": "VaultConfigChanged",
+      "discriminator": [
+        92,
+        114,
+        229,
+        82,
+        31,
+        138,
+        224,
+        140
+      ]
+    },
+    {
+      "name": "VaultCreated",
+      "discriminator": [
+        117,
+        25,
+        120,
+        254,
+        75,
+        236,
+        78,
+        115
+      ]
+    },
+    {
+      "name": "WithdrawRequested",
+      "discriminator": [
+        114,
+        16,
+        240,
+        206,
+        93,
+        128,
+        151,
+        39
+      ]
+    }
+  ],
+  "errors": [
+    {
+      "code": 6000,
+      "name": "NotAdmin",
+      "msg": "only the admin"
+    },
+    {
+      "code": 6001,
+      "name": "NotKeeper",
+      "msg": "only the keeper or the admin"
+    },
+    {
+      "code": 6002,
+      "name": "NotDesk",
+      "msg": "the desk must be the vault's desk and sign"
+    },
+    {
+      "code": 6003,
+      "name": "BadConfig",
+      "msg": "bad configuration"
+    },
+    {
+      "code": 6004,
+      "name": "Paused",
+      "msg": "vault paused: no new deposits (withdrawals still work)"
+    },
+    {
+      "code": 6005,
+      "name": "Zero",
+      "msg": "amount must be > 0"
+    },
+    {
+      "code": 6006,
+      "name": "TooSmall",
+      "msg": "deposit below $1"
+    },
+    {
+      "code": 6007,
+      "name": "CapReached",
+      "msg": "vault full"
+    },
+    {
+      "code": 6008,
+      "name": "StockIntoStable",
+      "msg": "the stable vault takes USDC only"
+    },
+    {
+      "code": 6009,
+      "name": "NoDayScheduled",
+      "msg": "the next perp day is not scheduled yet"
+    },
+    {
+      "code": 6010,
+      "name": "WrongDay",
+      "msg": "wrong perp day for the current member window"
+    },
+    {
+      "code": 6011,
+      "name": "PendingOtherDay",
+      "msg": "a request for another day is still waiting for its price"
+    },
+    {
+      "code": 6012,
+      "name": "TooManyOpenDays",
+      "msg": "too many days waiting for a price: close_day first"
+    },
+    {
+      "code": 6013,
+      "name": "DayPriced",
+      "msg": "this day is already priced"
+    },
+    {
+      "code": 6014,
+      "name": "InsufficientShares",
+      "msg": "not enough shares"
+    },
+    {
+      "code": 6015,
+      "name": "NothingToClaim",
+      "msg": "nothing to claim"
+    },
+    {
+      "code": 6016,
+      "name": "NotYetLiquid",
+      "msg": "not enough USDC in the vault yet: try after the keeper's next trade"
+    },
+    {
+      "code": 6017,
+      "name": "NotLatestClose",
+      "msg": "needs the latest settled perp day"
+    },
+    {
+      "code": 6018,
+      "name": "EntryUnbooked",
+      "msg": "the vault's filled perp entry must be credited first"
+    },
+    {
+      "code": 6019,
+      "name": "ExitUnclaimed",
+      "msg": "the vault's perp exit must be claimed first (perp_claim)"
+    },
+    {
+      "code": 6020,
+      "name": "ExitClaimedElsewhere",
+      "msg": "a perp exit of the vault was claimed outside the vault: sweep + resolve_exit first"
+    },
+    {
+      "code": 6021,
+      "name": "MissingVaultDay",
+      "msg": "pass the VaultDay of every open day up to the settled day, once, writable"
+    },
+    {
+      "code": 6022,
+      "name": "NothingToClose",
+      "msg": "no open day up to this close"
+    },
+    {
+      "code": 6023,
+      "name": "Insolvent",
+      "msg": "vault NAV is not positive"
+    },
+    {
+      "code": 6024,
+      "name": "EarlierDayOpen",
+      "msg": "an earlier vault day must be closed first"
+    },
+    {
+      "code": 6025,
+      "name": "ExposureTooHigh",
+      "msg": "stock vault would exceed 1x"
+    },
+    {
+      "code": 6026,
+      "name": "PriceOutOfBound",
+      "msg": "trade price outside the bound around the last close"
+    },
+    {
+      "code": 6027,
+      "name": "SpendsOwed",
+      "msg": "the trade would spend USDC owed to members"
+    },
+    {
+      "code": 6028,
+      "name": "NoPrice",
+      "msg": "no settled close yet"
+    },
+    {
+      "code": 6029,
+      "name": "UnknownExit",
+      "msg": "the vault has no such perp exit"
+    },
+    {
+      "code": 6030,
+      "name": "ExitNotClaimed",
+      "msg": "that exit is still in the position: use perp_claim"
+    },
+    {
+      "code": 6031,
+      "name": "NotSettled",
+      "msg": "this settled day did not fill that exit"
+    },
+    {
+      "code": 6032,
+      "name": "NotArrived",
+      "msg": "the exit's tokens are not in the vault's stock account yet: sweep them first"
+    },
+    {
+      "code": 6033,
+      "name": "WrongAccount",
+      "msg": "wrong account"
+    },
+    {
+      "code": 6034,
+      "name": "WrongPool",
+      "msg": "account belongs to another pool"
+    },
+    {
+      "code": 6035,
+      "name": "UnsupportedMint",
+      "msg": "token not supported: it has an active transfer hook"
+    },
+    {
+      "code": 6036,
+      "name": "MathOverflow",
+      "msg": "arithmetic overflow"
+    }
+  ],
+  "types": [
+    {
+      "name": "Batch",
+      "docs": [
+        "One per day, tier and bucket (0 = pays fees, 1 = treasury, fee-free)."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "dep_in",
+            "docs": [
+              "Gross tokens queued to enter."
+            ],
+            "type": "u128"
+          },
+          {
+            "name": "shares_out",
+            "docs": [
+              "Shares minted for them at the close."
+            ],
+            "type": "u128"
+          },
+          {
+            "name": "red_in",
+            "docs": [
+              "Shares that exited at the close."
+            ],
+            "type": "u128"
+          },
+          {
+            "name": "tokens_out",
+            "docs": [
+              "Tokens owed for them, after the fee."
+            ],
+            "type": "u128"
+          },
+          {
+            "name": "gen",
+            "docs": [
+              "The tier's generation when this batch was filled."
+            ],
+            "type": "u32"
+          }
+        ]
+      }
+    },
+    {
+      "name": "Claimed",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "vault",
+            "type": "pubkey"
+          },
+          {
+            "name": "user",
+            "type": "pubkey"
+          },
+          {
+            "name": "usdc",
+            "type": "u64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "Day",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "pool",
+            "type": "pubkey"
+          },
+          {
+            "name": "day",
+            "type": "u64"
+          },
+          {
+            "name": "cutoff",
+            "docs": [
+              "Requests strictly before this time belong to this day."
+            ],
+            "type": "i64"
+          },
+          {
+            "name": "prev_cutoff",
+            "docs": [
+              "Cutoff of the previous day (0 for day 1): a request at `now` belongs to the day with prev_cutoff <= now < cutoff."
+            ],
+            "type": "i64"
+          },
+          {
+            "name": "state",
+            "type": "u8"
+          },
+          {
+            "name": "proposed_at",
+            "type": "i64"
+          },
+          {
+            "name": "value",
+            "docs": [
+              "Token value at the close (close x issuer multiplier, any fixed point; only ratios are used)."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "evidence",
+            "docs": [
+              "Hash of the price evidence the value came from."
+            ],
+            "type": {
+              "array": [
+                "u8",
+                32
+              ]
+            }
+          },
+          {
+            "name": "rolled_to",
+            "docs": [
+              "A skipped day's requests were moved here."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "covers_from",
+            "docs": [
+              "For a settled day: the first day whose requests it filled (itself, or the first of the skipped days before it).",
+              "A request of day d was filled by settled day s iff s.covers_from <= d <= s.day."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "cancel_fee",
+            "docs": [
+              "Entry fees kept from entries taken back before this close."
+            ],
+            "type": "u128"
+          },
+          {
+            "name": "batches",
+            "type": {
+              "array": [
+                {
+                  "array": [
+                    {
+                      "defined": {
+                        "name": "Batch"
+                      }
+                    },
+                    2
+                  ]
+                },
+                5
+              ]
+            }
+          },
+          {
+            "name": "red_queued",
+            "docs": [
+              "Shares queued to exit at this close, per tier and bucket, all of generation `red_gen[tier]`",
+              "(a queue of an older generation is worthless and is replaced)."
+            ],
+            "type": {
+              "array": [
+                {
+                  "array": [
+                    "u128",
+                    2
+                  ]
+                },
+                5
+              ]
+            }
+          },
+          {
+            "name": "red_gen",
+            "type": {
+              "array": [
+                "u32",
+                5
+              ]
+            }
+          },
+          {
+            "name": "bump",
+            "type": "u8"
+          }
+        ]
+      }
+    },
+    {
+      "name": "DayClosed",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "vault",
+            "type": "pubkey"
+          },
+          {
+            "name": "settled_day",
+            "type": "u64"
+          },
+          {
+            "name": "value",
+            "type": "u64"
+          },
+          {
+            "name": "nav",
+            "type": "u128"
+          },
+          {
+            "name": "nav_hi",
+            "type": "u128"
+          },
+          {
+            "name": "total_shares_before",
+            "type": "u128"
+          },
+          {
+            "name": "minted",
+            "type": "u128"
+          },
+          {
+            "name": "burned",
+            "type": "u128"
+          },
+          {
+            "name": "owed_added",
+            "type": "u64"
+          },
+          {
+            "name": "days",
+            "type": "u8"
+          }
+        ]
+      }
+    },
+    {
+      "name": "DayPriced",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "vault",
+            "type": "pubkey"
+          },
+          {
+            "name": "day",
+            "type": "u64"
+          },
+          {
+            "name": "value",
+            "type": "u64"
+          },
+          {
+            "name": "dep_usd",
+            "type": "u128"
+          },
+          {
+            "name": "shares_out",
+            "type": "u128"
+          },
+          {
+            "name": "red_shares",
+            "type": "u128"
+          },
+          {
+            "name": "usdc_out",
+            "type": "u64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "Deposited",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "vault",
+            "type": "pubkey"
+          },
+          {
+            "name": "user",
+            "type": "pubkey"
+          },
+          {
+            "name": "day",
+            "type": "u64"
+          },
+          {
+            "name": "usdc",
+            "type": "u64"
+          },
+          {
+            "name": "stock",
+            "type": "u64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "Entry",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "day",
+            "type": "u64"
+          },
+          {
+            "name": "dep",
+            "type": "u64"
+          },
+          {
+            "name": "exempt",
+            "type": "bool"
+          }
+        ]
+      }
+    },
+    {
+      "name": "Exit",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "day",
+            "type": "u64"
+          },
+          {
+            "name": "red",
+            "type": "u128"
+          },
+          {
+            "name": "red_gen",
+            "type": "u32"
+          },
+          {
+            "name": "exempt",
+            "type": "bool"
+          }
+        ]
+      }
+    },
+    {
+      "name": "ExitResolved",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "vault",
+            "type": "pubkey"
+          },
+          {
+            "name": "day",
+            "type": "u64"
+          },
+          {
+            "name": "tokens",
+            "type": "u64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "InitVaultArgs",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "kind",
+            "docs": [
+              "0 = stable, 1 = stock."
+            ],
+            "type": "u8"
+          },
+          {
+            "name": "tier",
+            "type": "u8"
+          },
+          {
+            "name": "value_scale",
+            "type": "u64"
+          },
+          {
+            "name": "keeper",
+            "type": "pubkey"
+          },
+          {
+            "name": "desk",
+            "type": "pubkey"
+          }
+        ]
+      }
+    },
+    {
+      "name": "Member",
+      "docs": [
+        "One per vault and owner."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "vault",
+            "type": "pubkey"
+          },
+          {
+            "name": "owner",
+            "type": "pubkey"
+          },
+          {
+            "name": "shares",
+            "type": "u128"
+          },
+          {
+            "name": "dep_day",
+            "docs": [
+              "Pending deposit (dep_day == 0: none)."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "dep_usdc",
+            "type": "u64"
+          },
+          {
+            "name": "dep_stock",
+            "type": "u64"
+          },
+          {
+            "name": "red_day",
+            "docs": [
+              "Pending withdrawal (red_day == 0: none)."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "red_shares",
+            "type": "u128"
+          },
+          {
+            "name": "owed_usdc",
+            "type": "u64"
+          },
+          {
+            "name": "bump",
+            "type": "u8"
+          }
+        ]
+      }
+    },
+    {
+      "name": "MemberSynced",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "vault",
+            "type": "pubkey"
+          },
+          {
+            "name": "user",
+            "type": "pubkey"
+          },
+          {
+            "name": "shares",
+            "type": "u128"
+          },
+          {
+            "name": "owed",
+            "type": "u64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "PerpCancelled",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "vault",
+            "type": "pubkey"
+          },
+          {
+            "name": "day",
+            "type": "u64"
+          },
+          {
+            "name": "refund",
+            "type": "u64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "PerpClaimed",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "vault",
+            "type": "pubkey"
+          },
+          {
+            "name": "day",
+            "type": "u64"
+          },
+          {
+            "name": "tokens",
+            "type": "u64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "PerpEntered",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "vault",
+            "type": "pubkey"
+          },
+          {
+            "name": "day",
+            "type": "u64"
+          },
+          {
+            "name": "amount",
+            "type": "u64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "PerpExit",
+      "docs": [
+        "An exit the vault queued in its perp position, mirrored here so that an exit claimed by someone else (into a",
+        "token account of the Authority other than `stock_account`) is noticed and accounted for (see `resolve_exit`)."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "day",
+            "type": "u64"
+          },
+          {
+            "name": "red",
+            "type": "u128"
+          },
+          {
+            "name": "red_gen",
+            "type": "u32"
+          },
+          {
+            "name": "exempt",
+            "type": "bool"
+          }
+        ]
+      }
+    },
+    {
+      "name": "PerpExitRequested",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "vault",
+            "type": "pubkey"
+          },
+          {
+            "name": "day",
+            "type": "u64"
+          },
+          {
+            "name": "shares",
+            "type": "u128"
+          }
+        ]
+      }
+    },
+    {
+      "name": "Pool",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "id",
+            "type": "u64"
+          },
+          {
+            "name": "mint",
+            "type": "pubkey"
+          },
+          {
+            "name": "vault",
+            "type": "pubkey"
+          },
+          {
+            "name": "admin",
+            "type": "pubkey"
+          },
+          {
+            "name": "operator",
+            "type": "pubkey"
+          },
+          {
+            "name": "guardian",
+            "docs": [
+              "May only reject a proposal. Pubkey::default() = none (the admin can always reject)."
+            ],
+            "type": "pubkey"
+          },
+          {
+            "name": "treasury",
+            "docs": [
+              "Pays no fee; collects every fee as hedge-tier shares (`fee_shares` until swept into its position)."
+            ],
+            "type": "pubkey"
+          },
+          {
+            "name": "fee_bps",
+            "type": "u16"
+          },
+          {
+            "name": "funding_bps",
+            "type": "u16"
+          },
+          {
+            "name": "max_move_bps",
+            "docs": [
+              "The operator may not propose a close more than this far from the last one; only the admin can."
+            ],
+            "type": "u16"
+          },
+          {
+            "name": "dispute_window_secs",
+            "type": "i64"
+          },
+          {
+            "name": "paused",
+            "type": "bool"
+          },
+          {
+            "name": "hedge_tier",
+            "type": "u8"
+          },
+          {
+            "name": "n_tiers",
+            "type": "u8"
+          },
+          {
+            "name": "tiers",
+            "type": {
+              "array": [
+                {
+                  "defined": {
+                    "name": "Tier"
+                  }
+                },
+                5
+              ]
+            }
+          },
+          {
+            "name": "last_scheduled",
+            "type": "u64"
+          },
+          {
+            "name": "last_cutoff",
+            "docs": [
+              "Cutoff of the last scheduled day (0 before any)."
+            ],
+            "type": "i64"
+          },
+          {
+            "name": "last_settled",
+            "docs": [
+              "The last day settled or skipped; days are processed strictly in order."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "last_value",
+            "docs": [
+              "Token value at the last settled day; 0 until the first settlement."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "open_epoch",
+            "docs": [
+              "First scheduled day whose cutoff may still be ahead (a hint for clients, advanced lazily)."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "dust",
+            "docs": [
+              "Rounding remainders and crumbs of wiped tiers; they stay in the vault and back nobody."
+            ],
+            "type": "u128"
+          },
+          {
+            "name": "pooled",
+            "docs": [
+              "Tokens accepted by request_deposit and not yet withdrawn (bounded by MAX_POOL)."
+            ],
+            "type": "u128"
+          },
+          {
+            "name": "skip_run",
+            "docs": [
+              "Days skipped in a row since the last settlement."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "fee_shares",
+            "docs": [
+              "Fee shares of the hedge tier not yet swept into the treasury's position, and their generation."
+            ],
+            "type": "u128"
+          },
+          {
+            "name": "fee_gen",
+            "type": "u32"
+          },
+          {
+            "name": "bump",
+            "type": "u8"
+          },
+          {
+            "name": "vault_bump",
+            "type": "u8"
+          },
+          {
+            "name": "user_lead_secs",
+            "docs": [
+              "Ordinary users' requests for a day (entries, cancels, exits) stop this long before its cutoff; the",
+              "`vaults` may still request until the cutoff. 0 = until the cutoff for everyone."
+            ],
+            "type": "i64"
+          },
+          {
+            "name": "vaults",
+            "docs": [
+              "Privileged requesters (the vaults' Authorities); Pubkey::default() = empty slot."
+            ],
+            "type": {
+              "array": [
+                "pubkey",
+                2
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "Position",
+      "docs": [
+        "One per user and tier."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "pool",
+            "type": "pubkey"
+          },
+          {
+            "name": "owner",
+            "type": "pubkey"
+          },
+          {
+            "name": "tier",
+            "type": "u8"
+          },
+          {
+            "name": "shares",
+            "docs": [
+              "Booked shares of generation `gen` (entries filled but not yet booked are in `entries`)."
+            ],
+            "type": "u128"
+          },
+          {
+            "name": "gen",
+            "type": "u32"
+          },
+          {
+            "name": "n_entries",
+            "type": "u8"
+          },
+          {
+            "name": "entries",
+            "type": {
+              "array": [
+                {
+                  "defined": {
+                    "name": "Entry"
+                  }
+                },
+                8
+              ]
+            }
+          },
+          {
+            "name": "n_exits",
+            "type": "u8"
+          },
+          {
+            "name": "exits",
+            "type": {
+              "array": [
+                {
+                  "defined": {
+                    "name": "Exit"
+                  }
+                },
+                8
+              ]
+            }
+          },
+          {
+            "name": "bump",
+            "type": "u8"
+          }
+        ]
+      }
+    },
+    {
+      "name": "Swept",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "vault",
+            "type": "pubkey"
+          },
+          {
+            "name": "mint",
+            "type": "pubkey"
+          },
+          {
+            "name": "from",
+            "type": "pubkey"
+          },
+          {
+            "name": "amount",
+            "type": "u64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "Tier",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "c",
+            "docs": [
+              "In-pool exposure multiple: holding the stock token is already +1x, a tier adds c x its holdings, long or short."
+            ],
+            "type": "u8"
+          },
+          {
+            "name": "is_long",
+            "type": "bool"
+          },
+          {
+            "name": "gen",
+            "docs": [
+              "Bumped when the tier is wiped out; shares of an older generation are worthless."
+            ],
+            "type": "u32"
+          },
+          {
+            "name": "held",
+            "docs": [
+              "Raw token units owned by the tier."
+            ],
+            "type": "u128"
+          },
+          {
+            "name": "shares",
+            "docs": [
+              "All current-generation shares, booked or not, including those queued for exit."
+            ],
+            "type": "u128"
+          }
+        ]
+      }
+    },
+    {
+      "name": "Traded",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "vault",
+            "type": "pubkey"
+          },
+          {
+            "name": "buy_stock",
+            "type": "bool"
+          },
+          {
+            "name": "paid",
+            "type": "u64"
+          },
+          {
+            "name": "received",
+            "type": "u64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "Vault",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "kind",
+            "docs": [
+              "0 = stable (USDC, fills the short side through the hedge tier), 1 = stock (USDC + stock, Long 2x tier)."
+            ],
+            "type": "u8"
+          },
+          {
+            "name": "perp_pool",
+            "type": "pubkey"
+          },
+          {
+            "name": "tier",
+            "type": "u8"
+          },
+          {
+            "name": "admin",
+            "type": "pubkey"
+          },
+          {
+            "name": "keeper",
+            "type": "pubkey"
+          },
+          {
+            "name": "desk",
+            "type": "pubkey"
+          },
+          {
+            "name": "usdc_mint",
+            "type": "pubkey"
+          },
+          {
+            "name": "stock_mint",
+            "docs": [
+              "== the perp pool's mint."
+            ],
+            "type": "pubkey"
+          },
+          {
+            "name": "usdc_account",
+            "type": "pubkey"
+          },
+          {
+            "name": "stock_account",
+            "type": "pubkey"
+          },
+          {
+            "name": "usdc_decimals",
+            "type": "u8"
+          },
+          {
+            "name": "stock_decimals",
+            "type": "u8"
+          },
+          {
+            "name": "auth_bump",
+            "type": "u8"
+          },
+          {
+            "name": "bump",
+            "type": "u8"
+          },
+          {
+            "name": "value_scale",
+            "docs": [
+              "USD per whole stock token = perp Day.value / value_scale (SPY pools: 1e8)."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "trade_bound_bps",
+            "type": "u16"
+          },
+          {
+            "name": "exposure_slack_bps",
+            "type": "u16"
+          },
+          {
+            "name": "paused",
+            "docs": [
+              "Refuses deposits only."
+            ],
+            "type": "bool"
+          },
+          {
+            "name": "cap_usd",
+            "docs": [
+              "USDC raw units; 0 = no cap."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "total_shares",
+            "type": "u128"
+          },
+          {
+            "name": "queued_shares",
+            "docs": [
+              "Shares waiting to be priced for exit (still inside total_shares)."
+            ],
+            "type": "u128"
+          },
+          {
+            "name": "pending_usdc",
+            "docs": [
+              "Deposits not yet priced (all open days)."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "pending_stock",
+            "type": "u64"
+          },
+          {
+            "name": "owed_usdc",
+            "docs": [
+              "Priced withdrawals not yet claimed."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "open_days",
+            "docs": [
+              "Perp day numbers that have a VaultDay with unpriced requests (unordered, first n_open used)."
+            ],
+            "type": {
+              "array": [
+                "u64",
+                4
+              ]
+            }
+          },
+          {
+            "name": "n_open",
+            "type": "u8"
+          },
+          {
+            "name": "last_nav",
+            "type": "u64"
+          },
+          {
+            "name": "last_priced_day",
+            "type": "u64"
+          },
+          {
+            "name": "last_value",
+            "type": "u64"
+          },
+          {
+            "name": "stock_ledger",
+            "docs": [
+              "Stock the vault can explain in `stock_account` (every movement through this program, measured). What the",
+              "account holds above it arrived from outside (a perp claim made directly, a sweep, a donation)."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "n_pexits",
+            "type": "u8"
+          },
+          {
+            "name": "pexits",
+            "type": {
+              "array": [
+                {
+                  "defined": {
+                    "name": "PerpExit"
+                  }
+                },
+                8
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "VaultConfig",
+      "type": {
+        "kind": "enum",
+        "variants": [
+          {
+            "name": "Keeper",
+            "fields": [
+              "pubkey"
+            ]
+          },
+          {
+            "name": "Desk",
+            "fields": [
+              "pubkey"
+            ]
+          },
+          {
+            "name": "Admin",
+            "fields": [
+              "pubkey"
+            ]
+          },
+          {
+            "name": "Paused",
+            "fields": [
+              "bool"
+            ]
+          },
+          {
+            "name": "CapUsd",
+            "fields": [
+              "u64"
+            ]
+          },
+          {
+            "name": "TradeBound",
+            "fields": [
+              "u16"
+            ]
+          },
+          {
+            "name": "ExposureSlack",
+            "fields": [
+              "u16"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "VaultConfigChanged",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "vault",
+            "type": "pubkey"
+          },
+          {
+            "name": "change",
+            "type": {
+              "defined": {
+                "name": "VaultConfig"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "VaultCreated",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "vault",
+            "type": "pubkey"
+          },
+          {
+            "name": "perp_pool",
+            "type": "pubkey"
+          },
+          {
+            "name": "kind",
+            "type": "u8"
+          },
+          {
+            "name": "tier",
+            "type": "u8"
+          },
+          {
+            "name": "authority",
+            "type": "pubkey"
+          }
+        ]
+      }
+    },
+    {
+      "name": "VaultDay",
+      "docs": [
+        "One per vault and perp day that received a request."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "vault",
+            "type": "pubkey"
+          },
+          {
+            "name": "day",
+            "type": "u64"
+          },
+          {
+            "name": "dep_usdc",
+            "type": "u64"
+          },
+          {
+            "name": "dep_stock",
+            "type": "u64"
+          },
+          {
+            "name": "red_shares",
+            "type": "u128"
+          },
+          {
+            "name": "priced",
+            "type": "bool"
+          },
+          {
+            "name": "value",
+            "docs": [
+              "Perp Day.value of the close it was priced at."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "dep_usd",
+            "docs": [
+              "dep_usdc + usd(dep_stock) at that value (rounded down)."
+            ],
+            "type": "u128"
+          },
+          {
+            "name": "shares_out",
+            "type": "u128"
+          },
+          {
+            "name": "usdc_out",
+            "type": "u64"
+          },
+          {
+            "name": "nav",
+            "docs": [
+              "The pre-flow NAV used for exits (rounded down) and for entries (rounded up), and the pre-flow share count."
+            ],
+            "type": "u128"
+          },
+          {
+            "name": "nav_hi",
+            "type": "u128"
+          },
+          {
+            "name": "total_shares",
+            "type": "u128"
+          },
+          {
+            "name": "priced_at_day",
+            "type": "u64"
+          },
+          {
+            "name": "bump",
+            "type": "u8"
+          }
+        ]
+      }
+    },
+    {
+      "name": "WithdrawRequested",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "vault",
+            "type": "pubkey"
+          },
+          {
+            "name": "user",
+            "type": "pubkey"
+          },
+          {
+            "name": "day",
+            "type": "u64"
+          },
+          {
+            "name": "shares",
+            "type": "u128"
+          }
+        ]
+      }
+    }
+  ]
+}
