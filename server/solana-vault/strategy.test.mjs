@@ -131,8 +131,10 @@ test("streaks: once per settled close, skipped days neither count nor break, a m
 });
 
 test("caps: what the vault can afford after the withdrawals due (stable: NAV; stock: its stock and, 1x, its USDC)", () => {
-  // stable: NAV $5,000, 60 % of the shares leave → $2,000 stays → 20 tokens at $100
-  assert.equal(K.stableCap({ navUsd: usd(5000), redShares: 60n, totalShares: 100n, value: V100, m: M }), tok(20));
+  // stable: NAV $5,000, 60 % of the shares leave → $2,000 stays, less its 1 % reserve ($50) → 19.5 tokens at $100
+  assert.equal(K.stableCap({ navUsd: usd(5000), redShares: 60n, totalShares: 100n, value: V100, m: M }), tok(19.5));
+  assert.equal(K.stableCap({ navUsd: usd(5000), redShares: 60n, totalShares: 100n, value: V100, m: M, reserveBps: 0n }), tok(20));
+  assert.equal(K.stableCap({ navUsd: usd(5000), redShares: 100n, totalShares: 100n, value: V100, m: M }), 0n, "everyone leaves");
   assert.equal(K.stableCap({ navUsd: usd(5000), redShares: 0n, totalShares: 0n, value: V100, m: M }), 0n, "no members");
   assert.equal(K.stableCap({ navUsd: -1n, redShares: 0n, totalShares: 10n, value: V100, m: M }), 0n);
   // stock: $1,500 USDC and 15 tokens, nobody leaves → 15 (both limits equal)
@@ -143,6 +145,27 @@ test("caps: what the vault can afford after the withdrawals due (stable: NAV; st
   assert.equal(K.stockCap({ usdcOwn: usd(1500), stockOwn: tok(15), redShares: 1n, totalShares: 3n, value: V100, m: M }), tok(10));
   // USDC owed beyond what it has: that much stock is sold first; no USDC left → no Long 2x
   assert.equal(K.stockCap({ usdcOwn: -usd(100), stockOwn: tok(15), redShares: 0n, totalShares: 3n, value: V100, m: M }), 0n);
+});
+
+test("in: 1 % of NAV, never below the smallest move", () => {
+  assert.equal(K.inMinOf(usd(5000), V100, M), tok(0.5));
+  assert.equal(K.inMinOf(0n, V100, M), K.DEFAULTS.minTokens);
+  assert.equal(K.inMinOf(usd(0.5), V100, M), K.DEFAULTS.minTokens);
+});
+
+test("withdrawals: the leavers' share of the position is freed in shares, rounded up; the stable vault's USDC may cover them", () => {
+  const w = (a) => K.withdrawFloor({ kind: K.STOCK, usdcOwn: usd(1500), navUsd: usd(3000), redShares: 1n, totalShares: 3n, heldShares: 1000n, ...a });
+  assert.equal(w({}), 334n, "a third of 1,000 shares, rounded up");
+  assert.equal(w({ redShares: 0n }), 0n, "nobody leaves");
+  assert.equal(w({ redShares: 3n }), 1000n, "everyone leaves: all of it");
+  assert.equal(w({ heldShares: 0n }), 0n, "nothing in the pool");
+  assert.equal(w({ usdcOwn: usd(100_000) }), 334n, "the stock vault always pays the leavers half/half");
+  // stable: $2,256 of USDC, NAV $5,000, 60 % leave ($3,000 + $50 reserve) → its USDC does not cover them
+  const s = (a) => K.withdrawFloor({ kind: K.STABLE, usdcOwn: usd(2256), navUsd: usd(5000), redShares: 60n, totalShares: 100n, heldShares: 2_744n, ...a });
+  assert.equal(s({}), 1647n);
+  assert.equal(s({ redShares: 10n }), 0n, "$550 is covered by its USDC");
+  assert.equal(s({ redShares: 44n }), 0n, "$2,200 + $50 still covered");
+  assert.equal(s({ redShares: 45n }), 1235n, "$2,250 + $50 is not");
 });
 
 test("decide: table of both vaults (stay-out, wait, enter, hold, top-up, reduce, exit), never both in", () => {
@@ -168,7 +191,13 @@ test("decide: table of both vaults (stay-out, wait, enter, hold, top-up, reduce,
     ["stable: longs ahead only 4 %", { kind: K.STABLE, L: tok(52), S: tok(48), base: tok(5), cap: big }, "exit", 0n],
     ["stable: shorts now ahead", { kind: K.STABLE, L: S, S: L, base: tok(5), cap: big }, "exit", 0n],
     ["stable: between 5 % and 20 %, still in", { kind: K.STABLE, L: tok(55), S: tok(45), base: tok(4.5), cap: big }, "hold", tok(4.5)],
-    ["stable: between 5 % and 20 %, tops up", { kind: K.STABLE, L: tok(55), S: tok(45), base: tok(2), cap: big }, "top-up", K.vStar(tok(55), tok(45), K.STABLE)],
+    ["stable: between 5 % and 20 %, no top-up", { kind: K.STABLE, L: tok(55), S: tok(45), base: tok(2), cap: big }, "hold", tok(2)],
+    ["stable: crowded but the streak is short, no top-up", { kind: K.STABLE, L, S, base: tok(5), cap: big, streak: { long: 1, short: 0 } }, "hold", tok(5)],
+    ["stable: crowded, the stock vault in, no top-up", { kind: K.STABLE, L, S, base: tok(5), cap: big, otherOut: false }, "hold", tok(5)],
+    // fee dust (the treasury's hedge shares) under 1 % of NAV is not "in"
+    ["stable: fee dust only, streak short → waits", { kind: K.STABLE, L, S, base: tok(0.12), inMin: tok(0.5), cap: big, streak: { long: 1, short: 0 } }, "wait", tok(0.12)],
+    ["stable: fee dust only, shorts ahead → stays out (no exit for dust)", { kind: K.STABLE, L: S, S: L, base: tok(0.12), inMin: tok(0.5), cap: big }, "stay-out", tok(0.12)],
+    ["stable: fee dust, enters on top of it", { kind: K.STABLE, L, S, base: tok(0.12), inMin: tok(0.5), cap: big }, "enter", v],
     ["stable: withdrawals take it all", { kind: K.STABLE, L, S, base: tok(5), cap: 0n }, "exit", 0n],
     // mirror: the stock vault
     ["stock, longs ahead", { kind: K.STOCK, L, S, base: 0n, cap: big }, "stay-out", 0n],
@@ -178,6 +207,13 @@ test("decide: table of both vaults (stay-out, wait, enter, hold, top-up, reduce,
     ["stock, the stable vault is in", { kind: K.STOCK, L: S, S: L, base: 0n, cap: big, otherOut: false, streak: { long: 0, short: 3 } }, "wait", 0n],
     ["stock exits when shorts are no longer ahead", { kind: K.STOCK, L, S, base: tok(15), cap: big }, "exit", 0n],
     ["stock reduces when unmatched", { kind: K.STOCK, L: S, S: L, base: tok(70), cap: big }, "reduce", K.vStar(S, L, K.STOCK)],
+    // members leaving at this close: no entry, no top-up, and at least their share freed
+    ["stable does not enter while members leave", { kind: K.STABLE, L, S, base: 0n, cap: big, leaving: true }, "wait", 0n],
+    ["stable does not top up while members leave", { kind: K.STABLE, L, S, base: tok(20), cap: big, leaving: true }, "hold", tok(20)],
+    ["stable frees the leavers' share", { kind: K.STABLE, L, S, base: tok(20), cap: big, leaving: true, free: tok(8) }, "reduce", tok(12)],
+    ["stock frees the leavers' share", { kind: K.STOCK, L: S, S: L, base: tok(15), cap: tok(10), leaving: true, free: tok(5) }, "reduce", tok(10)],
+    ["the cap frees more than their share", { kind: K.STOCK, L: S, S: L, base: tok(15), cap: tok(8), leaving: true, free: tok(5) }, "reduce", tok(8)],
+    ["a tiny share is still freed", { kind: K.STOCK, L: S, S: L, base: tok(15), cap: big, leaving: true, free: 5n }, "reduce", tok(15) - 5n],
   ];
   for (const [name, a, action, target] of rows) {
     const d = K.decide({ streak: { long: 3, short: 0 }, otherOut: true, cfg, ...a });
@@ -206,6 +242,10 @@ test("gap orders: what to send now, idempotent across runs of one gap; cancel, e
   assert.deepEqual(o({ target: tok(20), base: tok(30), reqOutShares: tok(10) * 10n ** 10n, availShares: tok(20) * 10n ** 10n }), { enter: 0n, cancel: 0n, exitShares: 0n });
   assert.deepEqual(o({ target: 0n, base: tok(30) }), { enter: 0n, cancel: 0n, exitShares: tok(30) * 10n ** 10n }, "exit all = every share");
   assert.deepEqual(o({ target: tok(30), base: tok(30) }), { enter: 0n, cancel: 0n, exitShares: 0n });
+  // the leavers' share is sent whatever the dust threshold, and only once
+  assert.deepEqual(o({ target: tok(30), base: tok(30), minOutShares: 7n }), { enter: 0n, cancel: 0n, exitShares: 7n });
+  assert.deepEqual(o({ target: tok(30), base: tok(30), minOutShares: 7n, reqOutShares: 7n }), { enter: 0n, cancel: 0n, exitShares: 0n });
+  assert.deepEqual(o({ target: tok(25), base: tok(30), minOutShares: tok(8) * 10n ** 10n }), { enter: 0n, cancel: 0n, exitShares: tok(8) * 10n ** 10n }, "the larger of the two");
   // an exit rounds its shares up: it frees at least the tokens asked
   const t3 = tier(1, false, 3n, 10n);
   assert.deepEqual(K.gapOrders({ target: 0n + 1n, base: 2n, reqIn: 0n, reqOutShares: 0n, availShares: 10n, tier: t3, minTokens: 1n }), { enter: 0n, cancel: 0n, exitShares: 4n });

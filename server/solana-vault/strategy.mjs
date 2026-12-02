@@ -16,6 +16,15 @@
 //    its stock and, the 1x guard, its USDC after them). While in: top up only if V* > 1.25 × current; reduce to V* if
 //    current > |L − S| (part would be unmatched); exit fully once |r| < 0.05 on its side; always reduce to the cap first
 //    (withdrawals due at this close are freed before anything else).
+//  * "In" means a position of at least VAULT_IN_BPS (1 %) of the vault's NAV: the stable vault is the pool's treasury,
+//    so every fee lands in its hedge as shares; that dust alone does not make it "in". A top-up is a further entry and
+//    needs what an entry needs (its side ≥ 20 % ahead for 3 closes, the other vault out) besides V* > 1.25 × current.
+//  * Withdrawals due at a close are paid right after it, so in its gap a vault frees at least the leavers' share of its
+//    position, in shares (rounded up): a share of a tier is the same fraction of it whatever the close does to the
+//    price, so what comes out covers the leavers' part of the NAV priced at that close (the stock vault always; the
+//    stable vault unless its USDC alone covers them with its reserve to spare), and it never adds to its position at a
+//    close where members leave. The stable vault keeps VAULT_RESERVE_BPS (1 %) of its NAV in USDC for what a close
+//    adds to the NAV but not to its cash (fee shares, funding on what stays invested).
 //  * Never both vaults in after one close: a vault enters only when the other holds nothing after this close.
 //  * After a close: the stable vault sells all its loose stock (it is 0x: USDC or hedged stock only); the stock vault
 //    turns the deposits priced at that close into half USDC / half stock and sells the withdrawing members' share of
@@ -23,7 +32,9 @@
 
 export const STABLE = 0, STOCK = 1;
 export const BPS = 10_000n;
-export const DEFAULTS = Object.freeze({ enterBps: 2000n, exitBps: 500n, streakCloses: 3, topUpBps: 12_500n, minTokens: 10_000n });
+export const DEFAULTS = Object.freeze({ enterBps: 2000n, exitBps: 500n, streakCloses: 3, topUpBps: 12_500n, minTokens: 10_000n, reserveBps: 100n, inBps: 100n });
+/** The fewest tokens in its tier that make a vault "in": inBps of its NAV, and never below minTokens. */
+export const inMinOf = (navUsd, value, m, cfg = DEFAULTS) => maxB(cfg.minTokens, navUsd > 0n ? tokensOfUsd((navUsd * cfg.inBps) / BPS, value, m, false) : 0n);
 
 const big = (x) => (typeof x === "bigint" ? x : BigInt(x));
 export const minB = (a, b) => (a < b ? a : b);
@@ -162,11 +173,20 @@ export function vStar(L, S, kind, c = 1) {
   if (T <= 0n || D <= 0n) return 0n;
   return (isqrt(T * T + T * D) - T) / BigInt(c);
 }
-/** Stable vault: the most hedge tokens it may hold after this close — its NAV kept by the members who stay
- *  ((1 − f) × NAV, f = shares leaving at this close / all shares), in tokens at `value`. */
-export function stableCap({ navUsd, redShares, totalShares, value, m }) {
+/** Stable vault: the most hedge tokens it may hold after this close — the NAV kept by the members who stay
+ *  ((1 − f) × NAV, f = shares leaving at this close / all shares) less its USDC reserve, in tokens at `value`. */
+export function stableCap({ navUsd, redShares, totalShares, value, m, reserveBps = DEFAULTS.reserveBps }) {
   if (totalShares <= 0n || navUsd <= 0n) return 0n;
-  return tokensOfUsd((navUsd * (totalShares - redShares)) / totalShares, value, m, false);
+  const keep = (navUsd * (totalShares - redShares)) / totalShares - (navUsd * reserveBps) / BPS;
+  return keep > 0n ? tokensOfUsd(keep, value, m, false) : 0n;
+}
+/** The fewest shares of its position a vault must exit in the gap before a close that pays `redShares` of its
+ *  `totalShares`: the leavers' share of it, rounded up (0 when nobody leaves; for the stable vault also 0 when its own
+ *  USDC covers them with its reserve to spare). */
+export function withdrawFloor({ kind, usdcOwn, navUsd, redShares, totalShares, heldShares, reserveBps = DEFAULTS.reserveBps }) {
+  if (redShares <= 0n || totalShares <= 0n || heldShares <= 0n) return 0n;
+  if (kind === STABLE && usdcOwn >= (navUsd * redShares) / totalShares + (navUsd * reserveBps) / BPS) return 0n;
+  return minB(heldShares, ceilDiv(heldShares * redShares, totalShares));
 }
 /** Stock vault: the most Long 2x tokens after this close — the stock the staying members keep (after any USDC it still
  *  owes is sold out of it) and, the 1x guard, no more than their USDC is worth. `usdcOwn` = USDC net of pending
@@ -185,19 +205,20 @@ const fmt = (raw, dec = 8) => (Number(raw) / 10 ** dec).toLocaleString("en-US", 
 /**
  * The decision for one vault at this close. kind STABLE / STOCK; L, S = others' exposure after the queue; streak =
  * { long, short }; base = its tokens after this close if it does nothing now; cap = stableCap / stockCap; otherOut = the
- * other vault holds nothing after this close; c = its tier's multiple. Returns { action, target, amount, reason }:
- * action ∈ stay-out | wait | enter | top-up | hold | reduce | exit, target = its tokens after this close, amount =
- * tokens it moves (|target − base|).
+ * other vault holds nothing after this close; c = its tier's multiple; leaving = members withdraw at this close (then
+ * it does not add to its position); free = tokens it must free at least for them (withdrawFloor, in tokens). Returns
+ * { action, target, amount, reason }: action ∈ stay-out | wait | enter | top-up | hold | reduce | exit, target = its
+ * tokens after this close, amount = tokens it moves (|target − base|).
  */
-export function decide({ kind, L, S, streak, base, cap, otherOut, c = 1, cfg = DEFAULTS }) {
+export function decide({ kind, L, S, streak, base, cap, otherOut, c = 1, leaving = false, free = 0n, inMin = 0n, cfg = DEFAULTS }) {
   const stable = kind === STABLE, side = stable ? "longs" : "shorts", other = stable ? "the stock vault" : "the stable vault";
   const fills = stable ? "the short side" : "the long side", n = stable ? streak.long : streak.short;
   const lead = pct(L, S), crowded = ahead(L, S, stable, cfg.enterBps), stay = ahead(L, S, stable, cfg.exitBps);
   const D = stable ? L - S : S - L, v = vStar(L, S, kind, c), capped = maxB(cap, 0n), min = cfg.minTokens;
   const out = (action, reason) => ({ action, target: base, amount: 0n, reason });
   const move = (action, target, reason) => ({ action, target, amount: target > base ? target - base : base - target, reason });
-  const capNote = (t) => (t < v ? `, capped at ${fmt(t)} by what it can afford after the withdrawals due` : "");
-  if (base < min) {
+  const capNote = (t) => (t < v ? `, capped at ${fmt(t)} by ${stable ? "its NAV after the withdrawals due and its USDC reserve" : "its stock and, 1x, its USDC after the withdrawals due"}` : "");
+  if (base < maxB(min, inMin)) {
     if (!crowded) {
       if (L + S === 0n) return out("stay-out", "the pool is empty");
       if (D <= 0n) return out("stay-out", `${stable ? "shorts" : "longs"} ahead ${lead}: the ${stable ? "stable" : "stock"} vault only fills ${fills} when ${side} are ahead`);
@@ -205,6 +226,7 @@ export function decide({ kind, L, S, streak, base, cap, otherOut, c = 1, cfg = D
     }
     if (n < cfg.streakCloses) return out("wait", `${side} ahead ${lead} for ${n} close${n === 1 ? "" : "s"}; enters after ${cfg.streakCloses}`);
     if (!otherOut) return out("wait", `${side} ahead ${lead}, but ${other} is in: the two vaults are never in at once`);
+    if (leaving) return out("wait", `${side} ahead ${lead} for ${n} closes, but members leave at this close: enters at a later one`);
     const t = minB(v, capped);
     if (t < min) return out("stay-out", `${side} ahead ${lead} for ${n} closes, but the vault has nothing to put in${cap < v ? " after the withdrawals due" : ""}`);
     return move("enter", t, `${side} ahead ${lead} for ${n} closes: fills ${fills} with ${fmt(t)} tokens (T(√(1+r)−1) = ${fmt(v)}${capNote(t)})`);
@@ -212,11 +234,13 @@ export function decide({ kind, L, S, streak, base, cap, otherOut, c = 1, cfg = D
   if (!stay) return move("exit", 0n, `${side} ahead only ${D > 0n ? lead : "0%"} (below ${Number(cfg.exitBps) / 100}%): exits fully`);
   let want = base, why = "hold";
   if (BigInt(c) * base > D) { want = v; why = "unmatched"; }
-  else if (v * BPS > cfg.topUpBps * base && otherOut) { want = v; why = "top-up"; }
+  else if (v * BPS > cfg.topUpBps * base && otherOut && crowded && n >= cfg.streakCloses) { want = v; why = "top-up"; }
   if (want > capped) { want = capped; why = want < base ? "cap" : why; }
+  if (leaving && want > base) { want = base; why = "hold"; }                       // no top-up while members leave
+  if (free > 0n && want > base - minB(free, base)) { want = base - minB(free, base); why = "cap"; }
   if (want < min) return move("exit", 0n, why === "cap" ? "the withdrawals due take all it holds: exits fully" : `${side} ahead ${lead}: its target is below the smallest move, exits fully`);
   const d = want > base ? want - base : base - want;
-  if (d < min) return out("hold", `${side} ahead ${lead}: holds ${fmt(base)} (target ${fmt(v)}; tops up above ${Number(cfg.topUpBps) / 100}% of it)`);
+  if (d < min && free === 0n) return out("hold", `${side} ahead ${lead}${crowded ? ` for ${n} close${n === 1 ? "" : "s"}` : ""}: holds ${fmt(base)} (target ${fmt(v)}; tops up when it is over ${Number(cfg.topUpBps) / 100}% of that, ${side} ${Number(cfg.enterBps) / 100}% ahead for ${cfg.streakCloses} closes)`);
   if (want > base) return move("top-up", want, `${side} ahead ${lead}: target ${fmt(v)} is more than ${Number(cfg.topUpBps) / 100}% of its ${fmt(base)}: tops up${capNote(want)}`);
   if (why === "cap") return move("reduce", want, `withdrawals due at this close: frees ${fmt(base - want)} tokens first`);
   return move("reduce", want, `${side} ahead ${lead}: ${fmt(base)} would be partly unmatched (lead ${fmt(D)}): reduces to the target ${fmt(want)}`);
@@ -231,16 +255,17 @@ export const decideOrder = (stableBase, stockBase, min = DEFAULTS.minTokens) => 
  * this day (`reqIn` entry tokens, `reqOutShares` exit shares) — so a second run in the same gap sends nothing more.
  * `availShares` = shares it can still exit. Returns { enter, cancel, exitShares } (0n = nothing).
  */
-export function gapOrders({ target, base, reqIn, reqOutShares, availShares, tier, minTokens = DEFAULTS.minTokens }) {
+export function gapOrders({ target, base, reqIn, reqOutShares, availShares, tier, minOutShares = 0n, minTokens = DEFAULTS.minTokens }) {
   let wantIn = 0n, wantOut = 0n;
   if (target > base) wantIn = target - base;
   else if (target < base) wantOut = target === 0n ? availShares + reqOutShares : minB(availShares + reqOutShares, tokensToShares(base - target, tier, true));
+  if (minOutShares > wantOut) wantOut = minB(availShares + reqOutShares, minOutShares);   // the leavers' share, in shares
   const r = { enter: 0n, cancel: 0n, exitShares: 0n };
   if (wantIn >= reqIn + minTokens) r.enter = wantIn - reqIn;
   else if (reqIn >= wantIn + minTokens) r.cancel = reqIn - wantIn;
   if (wantOut > reqOutShares) {
     const sh = minB(wantOut - reqOutShares, availShares);
-    if (target === 0n || sharesToTokens(sh, tier) >= minTokens) r.exitShares = sh;
+    if (target === 0n || minOutShares > reqOutShares || sharesToTokens(sh, tier) >= minTokens) r.exitShares = sh;
   }
   return r;
 }
