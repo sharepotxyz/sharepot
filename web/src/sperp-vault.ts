@@ -7,7 +7,7 @@ import { TESTNET, api, errText, esc, fmtDate, fmtTime, noSend, pct, pickedPool, 
 import { mountShell, onHealth, onSession, refreshWallet } from "./sperp-shell";
 import type { Session } from "./sperp-wallet";
 import type { RDay } from "./sperp-chain";
-import { KINDS, STABLE, STOCK, claimIx, closeOf, depositIx, fetchPlan, loadHistory, loadMember, loadOpenDays, loadVaults, perUnit, requestDay, sharesNum, syncIx, usdNum, usdOf, withdrawIx,
+import { KINDS, STABLE, STOCK, claimIx, closeOf, depositIx, fetchPlan, loadHistory, loadMember, loadOpenDays, loadVaults, payout, perUnit, requestDay, sharesFor, sharesNum, syncIx, usdNum, usdOf, withdrawIx,
   type Kind, type MemberView, type Plan, type RVaultDay, type VaultView, type Vaults } from "./sperp-vault-chain";
 import { deadlineText, join } from "./sperp-ext";
 
@@ -35,8 +35,9 @@ const usd4 = (x: number) => "$" + x.toLocaleString("en-US", { minimumFractionDig
 const sh = (w: VaultView, raw: bigint) => sharesNum(w.v, raw).toLocaleString("en-US", { maximumFractionDigits: 2 });
 const xOf = (x: number) => `${Number(Math.max(0, x).toFixed(2))}x`;
 const pxOf = () => (vs ? Number(vs.pool.lastValue) / 1e8 : 0);
-/** What `shares` of the vault are worth now, in USDC raw units (0 while the vault's value is not above zero). */
-const worth = (w: VaultView, shares: bigint) => (w.nav != null && w.v.totalShares > 0n ? (shares * w.nav) / w.v.totalShares : 0n);
+/** What `shares` of the vault are worth now, in USDC raw units: what a close at this value would pay them (0 while the
+ *  vault's value is not above zero). */
+const worth = (w: VaultView, shares: bigint) => payout(w.nav, w.v.totalShares, shares);
 /** "10 USDC + 2.5 SPYx" (the parts that are not zero). */
 const parts = (w: VaultView, usdc: bigint, stock: bigint) => [usdc > 0n ? `${usd(usdNum(w.v, usdc))} USDC` : "", stock > 0n ? `${tok(stock)} ${TOK}` : ""].filter(Boolean).join(" + ");
 /** A decimal string with at most `dec` places → raw units; null when not a positive amount written that way. */
@@ -125,7 +126,7 @@ function youCard(w: VaultView) {
     rows.push(`<div class="pvrow"><div><b>${esc(pt("va.you.out", { n: sh(w, m.red.shares), usd: usd(usdNum(w.v, worth(w, m.red.shares))) }))}</b><span class="note">${esc(join(pt("va.you.outAt", { time: d ? fmtTime(d.cutoff) : "?" }), waitLine(m.red.day)))}</span></div></div>`);
   }
   if (m.owed > 0n) {
-    const liquid = w.usdcBal >= w.v.pendingUsdc + m.owed;
+    const liquid = w.usdcHeld >= w.v.pendingUsdc + m.owed;
     rows.push(`<div class="pvrow ok"><div><b>${esc(pt("va.you.claim", { usd: usd(usdNum(w.v, m.owed)) }))}</b>${liquid ? "" : `<span class="note">${esc(pt("va.err.notLiquid"))}</span>`}</div><button class="primary" id="pvclaim" ${busy || noSend() || !liquid ? "disabled" : ""}>${esc(pt("va.claim"))}</button></div>`);
   }
   if (m.unbooked && m.owed === 0n) rows.push(`<div class="pvrow"><div><b>${esc(pt("va.you.syncH"))}</b><span class="note">${esc(pt("va.you.sync"))}</span></div><button id="pvsync" ${busy || noSend() ? "disabled" : ""}>${esc(pt("va.sync"))}</button></div>`);
@@ -226,7 +227,7 @@ function historyCard(w: VaultView) {
 
 function trustCard(w: VaultView) {
   const v = w.v, n = KN[kind];
-  const items = [pt("va.trust.1", { tok: esc(TOK), tier: esc(pt(n === "stable" ? "tier.S1" : "tier.L1")) }), pt("va.trust.2", { tok: esc(TOK), b: pct(v.tradeBoundBps / 1e4, 0) }),
+  const items = [pt("va.trust.1", { tok: esc(TOK), tier: esc(pt(n === "stable" ? "tier.S1" : "tier.L1")) }), pt("va.trust.2", { tok: esc(TOK), b: pct(v.tradeBoundBps / 1e4, 0), t: pct(v.turnoverBps / 1e4, 0) }),
     pt("va.trust.3", { s: pct(v.exposureSlackBps / 1e4, 0) }), pt("va.trust.4"), ...(TESTNET ? [pt("va.trust.5")] : [])];
   return `<section class="card pvtrust"><h2>${esc(pt("va.trust.title"))}</h2><ul>${items.map((i) => `<li>${i}</li>`).join("")}</ul></section>`;
 }
@@ -261,6 +262,7 @@ function actionCard(w: VaultView) {
     const pendOther = m?.dep && d && m.dep.day !== d.day ? closeDayOf(m.dep.day) : null;
     problem = !session ? pt("ord.connect") : v.paused ? pt("va.err.paused") : badNum(usdcStr, v.usdcDecimals) || (kind === STOCK && badNum(stockStr, 8)) ? pt("ord.badAmt")
       : !d ? pt("va.err.noDay") : pendOther ? pt("va.err.pendDep", { time: fmtTime(pendOther.cutoff) })
+      : s > 0n && P.lastValue === 0n ? pt("perr.NoPrice")
       : m && (u > m.usdcBal || s > m.stockBal) ? pt("ord.tooBig") : val > 0n && val < 10n ** BigInt(v.usdcDecimals) ? pt("va.err.min")
       : room != null && val > room ? pt("va.err.cap", { usd: usd(usdNum(v, room > 0n ? room : 0n)) }) : w.nav == null ? pt("va.err.insolvent") : "";
     can = !problem && val > 0n && !!m && !busy && !noSend();
@@ -355,9 +357,9 @@ function bind() {
       usdcStr = stockStr = "";
       return esc(pt("va.sentDep", { time: fmtTime(f.cd.cutoff) })) + txLink(sig);
     }
-    const mine = f.mv.shares, value = f.w.nav != null && f.w.v.totalShares > 0n ? (mine * f.w.nav) / f.w.v.totalShares : 0n;
+    const mine = f.mv.shares, value = payout(f.w.nav, f.w.v.totalShares, mine);
     const want = wBy === "usd" ? parseUnits(wUsdStr, f.w.v.usdcDecimals) : null;
-    const shares = wBy === "pct" ? (wPct >= 100 ? mine : (mine * BigInt(wPct)) / 100n) : want == null || value === 0n ? 0n : want >= value ? mine : (want * mine) / value;
+    const shares = wBy === "pct" ? (wPct >= 100 ? mine : (mine * BigInt(wPct)) / 100n) : want == null || value === 0n ? 0n : want >= value ? mine : sharesFor(f.w.nav, f.w.v.totalShares, want);
     if (shares <= 0n) throw new Error(pt("va.err.noShares"));
     const sig = await s.send(await withdrawIx(f.w, f.mv, s.publicKey, f.d.day, shares));
     wPct = 0; wUsdStr = "";

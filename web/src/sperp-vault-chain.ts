@@ -1,7 +1,9 @@
 // SharePot vaults on Solana: the reads and the member instructions of the sharepot-vault program
 // (programs/sharepot-vault/SPEC.md) for the vault page (/vault) and the vault rows of the pool page, plus the keeper's
 // plan (/api/vault-plan, server/solana-vault/INTERFACE.md). Everything a member is shown is computed here from the
-// accounts themselves, the same arithmetic as the program's close_day, at the pool's latest settled close.
+// accounts themselves, the same arithmetic as the program's close_day, at the pool's latest settled close: the vault's
+// books (min(ledger, balance): tokens sent straight to its accounts are not counted) and the virtual holder of its
+// share price (SPEC.md, Deviations 9).
 import { AnchorProvider, BN, Program, type Idl } from "@coral-xyz/anchor";
 import { PublicKey, SystemProgram, type TransactionInstruction } from "@solana/web3.js";
 import { createAssociatedTokenAccountIdempotentInstruction, getAssociatedTokenAddressSync } from "@solana/spl-token";
@@ -19,6 +21,8 @@ export const KINDS: Kind[] = [STABLE, STOCK];
 /** Shares per USDC raw unit at a vault's first close (state.rs INITIAL_SHARES): a share is shown as 10^(6+usdc decimals)
  *  raw shares, worth $1.00 at the start, so its price is the vault's growth since then. */
 const INITIAL_SHARES = 1_000_000n;
+/** The program's virtual holder (state.rs VIRTUAL_SHARES / VIRTUAL_USD): in every price, VS more shares and VA more USDC. */
+const VS = 1_000_000n, VA = 1n;
 
 const pda = (seeds: (Buffer | Uint8Array)[]) => PublicKey.findProgramAddressSync(seeds, VAULT_PROGRAM_ID)[0];
 const le8 = (n: number) => new BN(n).toArrayLike(Buffer, "le", 8);
@@ -33,6 +37,10 @@ export type RVault = {
   kind: number; perpPool: string; tier: number; admin: string; keeper: string; desk: string; usdcMint: string; stockMint: string; usdcAccount: string; stockAccount: string;
   usdcDecimals: number; stockDecimals: number; valueScale: bigint; tradeBoundBps: number; exposureSlackBps: number; paused: boolean; capUsd: bigint;
   totalShares: bigint; queuedShares: bigint; pendingUsdc: bigint; pendingStock: bigint; owedUsdc: bigint; openDays: number[]; lastNav: bigint; lastPricedDay: number; lastValue: bigint;
+  /** The books: stock / USDC in its accounts it can explain (gifts are not in them). */
+  stockLedger: bigint; usdcLedger: bigint;
+  /** The desk-trade turnover cap (SPEC.md trade): bps of last NAV per perp day, and what was used since `turnoverDay`. */
+  turnoverBps: number; turnoverDay: number; turnoverUsed: bigint; lastFlowUsd: bigint;
 };
 export type RMember = { shares: bigint; depDay: number; depUsdc: bigint; depStock: bigint; redDay: number; redShares: bigint; owedUsdc: bigint };
 export type RVaultDay = { day: number; depUsdc: bigint; depStock: bigint; redShares: bigint; priced: boolean; value: bigint; depUsd: bigint; sharesOut: bigint; usdcOut: bigint; nav: bigint; totalShares: bigint; pricedAtDay: number };
@@ -41,7 +49,8 @@ const decodeVault = (b: Buffer): RVault => {
   return { kind: a.kind, perpPool: a.perpPool.toBase58(), tier: a.tier, admin: a.admin.toBase58(), keeper: a.keeper.toBase58(), desk: a.desk.toBase58(), usdcMint: a.usdcMint.toBase58(), stockMint: a.stockMint.toBase58(),
     usdcAccount: a.usdcAccount.toBase58(), stockAccount: a.stockAccount.toBase58(), usdcDecimals: a.usdcDecimals, stockDecimals: a.stockDecimals, valueScale: big(a.valueScale), tradeBoundBps: a.tradeBoundBps,
     exposureSlackBps: a.exposureSlackBps, paused: a.paused, capUsd: big(a.capUsd), totalShares: big(a.totalShares), queuedShares: big(a.queuedShares), pendingUsdc: big(a.pendingUsdc), pendingStock: big(a.pendingStock),
-    owedUsdc: big(a.owedUsdc), openDays: a.openDays.slice(0, a.nOpen).map(num), lastNav: big(a.lastNav), lastPricedDay: num(a.lastPricedDay), lastValue: big(a.lastValue) };
+    owedUsdc: big(a.owedUsdc), openDays: a.openDays.slice(0, a.nOpen).map(num), lastNav: big(a.lastNav), lastPricedDay: num(a.lastPricedDay), lastValue: big(a.lastValue),
+    stockLedger: big(a.stockLedger), usdcLedger: big(a.usdcLedger ?? 0), turnoverBps: Number(a.turnoverBps ?? 0), turnoverDay: num(a.turnoverDay ?? 0), turnoverUsed: big(a.turnoverUsed ?? 0), lastFlowUsd: big(a.lastFlowUsd ?? 0) };
 };
 const decodeMember = (b: Buffer): RMember => {
   const a = coder.decode("member", b);
@@ -60,8 +69,13 @@ const amountOf = (b: Buffer | null) => (b && b.length >= 72 ? b.readBigUInt64LE(
 export const usdOf = (v: RVault, x: bigint, value: bigint) => (v.valueScale > 0n ? (x * value * 10n ** BigInt(v.usdcDecimals)) / (v.valueScale * 10n ** BigInt(v.stockDecimals)) : 0n);
 /** Raw shares in one shown share ($1.00 at the vault's first close). */
 export const unitOf = (v: RVault) => INITIAL_SHARES * 10n ** BigInt(v.usdcDecimals);
-/** USD per shown share for a NAV over `total` raw shares; $1.00 before the first close. */
-export const perUnit = (v: RVault, nav: bigint, total: bigint) => (total > 0n ? (Number(nav) / 10 ** v.usdcDecimals) / (Number(total) / Number(unitOf(v))) : 1);
+/** USD per shown share for a NAV over `total` raw shares (what a share is paid at a close: (NAV + VA) / (total + VS));
+ *  $1.00 before the first close. */
+export const perUnit = (v: RVault, nav: bigint, total: bigint) => (total > 0n ? Number((unitOf(v) * (nav + VA) * 1_000_000n) / (total + VS)) / 1_000_000 / 10 ** v.usdcDecimals : 1);
+/** USDC raw units `shares` would be paid at a close with this NAV (engine.rs close_day usdc_out, rounded down). */
+export const payout = (nav: bigint | null, total: bigint, shares: bigint) => (nav != null && nav >= 0n && total > 0n ? (shares * (nav + VA)) / (total + VS) : 0n);
+/** The shares that pay `usdc` at a close with this NAV (the inverse of payout, rounded down). */
+export const sharesFor = (nav: bigint | null, total: bigint, usdc: bigint) => (nav != null && nav >= 0n && total > 0n ? (usdc * (total + VS)) / (nav + VA) : 0n);
 export const usdNum = (v: RVault, raw: bigint) => Number(raw) / 10 ** v.usdcDecimals;
 export const sharesNum = (v: RVault, raw: bigint) => Number(raw) / Number(unitOf(v));
 
@@ -69,6 +83,8 @@ export const sharesNum = (v: RVault, raw: bigint) => Number(raw) / Number(unitOf
 export type VaultView = {
   kind: Kind; address: string; authority: string; v: RVault;
   usdcBal: bigint; stockBal: bigint;
+  /** What its books count of those balances (min(ledger, balance)); a claim is paid when usdcHeld ≥ pending + owed. */
+  usdcHeld: bigint; stockHeld: bigint;
   /** Stock tokens in the pool: its tier position (booked + filled entries), entries still waiting for a close, exits
    *  (filled ones at what they pay, waiting ones at today's share value), and, for a treasury vault, the fee shares. */
   inPool: bigint; entering: bigint; exiting: bigint; feeTok: bigint;
@@ -122,16 +138,17 @@ export async function loadVaults(pool: SPool, cache = new Map<number, RDay | nul
     const feeTok = t && v.tier === p.hedgeTier && p.treasury === auth && p.feeGen === t.gen ? toTok(p.feeShares) : 0n;
     const inPool = toTok(shares);
     const usdcBal = amountOf(ub), stockBal = amountOf(sb), V = p.lastValue;
-    const assets = usdcBal + usdOf(v, stockBal + inPool + entering + exiting + feeTok, V) - v.owedUsdc;
+    const usdcHeld = v.usdcLedger < usdcBal ? v.usdcLedger : usdcBal, stockHeld = v.stockLedger < stockBal ? v.stockLedger : stockBal;
+    const assets = usdcHeld + usdOf(v, stockHeld + inPool + entering + exiting + feeTok, V) - v.owedUsdc;
     const navRaw = assets - (v.pendingUsdc + usdOf(v, v.pendingStock, V));
     const nav = navRaw >= 0n ? navRaw : null;
     const f = t ? sideFill(p, t.isLong) : 0;
     const lev = t ? (t.isLong ? 1 + t.c * f : 1 - t.c * f) : 1;
     // stock it holds outright (members' unpriced stock deposits are theirs, not the vault's), plus its pool position
-    const own = stockBal > v.pendingStock ? stockBal - v.pendingStock : 0n;
+    const own = stockHeld > v.pendingStock ? stockHeld - v.pendingStock : 0n;
     const expUsd = usdNum(v, usdOf(v, own + entering + exiting, V)) + usdNum(v, usdOf(v, inPool + feeTok, V)) * lev;
     const navUsd = nav != null ? usdNum(v, nav) : 0;
-    views.push({ kind: i as Kind, address: keys[i].toBase58(), authority: auth, v, usdcBal, stockBal, inPool, entering, exiting, feeTok, nav,
+    views.push({ kind: i as Kind, address: keys[i].toBase58(), authority: auth, v, usdcBal, stockBal, usdcHeld, stockHeld, inPool, entering, exiting, feeTok, nav,
       navPerUnit: nav != null && (v.totalShares === 0n || nav > 0n) ? perUnit(v, nav, v.totalShares) : null, exposure: navUsd > 0 ? expUsd / navUsd : 0, matched: f });
   }
   return { pool: p, now, days: cache, stable: views[STABLE], stock: views[STOCK] };
