@@ -24,6 +24,15 @@
 //!   `resolve_exit` (permissionless) account for it. `perp_claim` is the vault's own claim path.
 //! * Claims never use pending deposits' USDC; a NAV below zero is Insolvent even with no shares outstanding.
 //! * Only the perp pool's admin can create a pool's vaults.
+//!
+//! Pre-launch audit fixes (2026-12-03, SPEC.md "Deviations" 9-17):
+//! * NAV, claims and trades read the vault's own books (`usdc_ledger`, `stock_ledger`), never raw balances: a gift
+//!   into its token accounts is ignored dust. Pricing has a virtual holder (VIRTUAL_SHARES / VIRTUAL_USD) and a day
+//!   whose deposits would get less than one share per USDC is refused (`ZeroShares`).
+//! * Trades and perp entries use only the vault's own assets (never owed USDC or members' pending deposits); desk
+//!   trades are capped per perp day (`turnover_bps`); the stable vault buys stock only straight into its hedge
+//!   (`hedge_buy`); `perp_cancel` is the admin's (emergencies), not the keeper's; `perp_claim` drops an exit record
+//!   only when the exit's tokens arrived; a skipped perp day does not block the keeper's next perp actions.
 
 use anchor_lang::prelude::*;
 use anchor_spl::token_2022::spl_token_2022::{
@@ -86,6 +95,7 @@ pub mod sharepot_vault {
             VaultConfig::CapUsd(c) => Setting::CapUsd(c),
             VaultConfig::TradeBound(b) => Setting::TradeBound(b),
             VaultConfig::ExposureSlack(b) => Setting::ExposureSlack(b),
+            VaultConfig::Turnover(b) => Setting::Turnover(b),
         };
         engine::configure(&mut ctx.accounts.vault, &ctx.accounts.signer.key(), s)?;
         emit!(VaultConfigChanged { vault: ctx.accounts.vault.key(), change });
@@ -156,13 +166,29 @@ pub mod sharepot_vault {
         Ok(())
     }
 
-    /// Books the member's priced requests (anyone; for clients).
+    /// Books the member's priced requests (anyone; for clients). With nothing to book it changes nothing and emits
+    /// nothing.
     pub fn sync_member(ctx: Context<SyncMember>) -> Result<()> {
         let vault_key = ctx.accounts.vault.key();
         let days = load_vdays(ctx.remaining_accounts, &vault_key)?;
         let refs: Vec<&VaultDay> = days.iter().collect();
-        let (shares, owed) = engine::book_member(&ctx.accounts.vault, &mut ctx.accounts.member, &refs)?;
-        emit!(MemberSynced { vault: vault_key, user: ctx.accounts.member.owner, shares, owed });
+        if let Some((shares, owed)) = engine::sync_member(&ctx.accounts.vault, &mut ctx.accounts.member, &refs)? {
+            emit!(MemberSynced { vault: vault_key, user: ctx.accounts.member.owner, shares, owed });
+        }
+        Ok(())
+    }
+
+    /// Admin: tops the vault's USDC up from the admin's account (booked as the vault's own; the way out of
+    /// `Insolvent`). USDC sent to the vault's account any other way is never counted.
+    pub fn top_up(mut ctx: Context<TopUp>, amount: u64) -> Result<()> {
+        let a = &mut ctx.accounts;
+        engine::require_admin(&a.vault, &a.admin.key())?;
+        let before = a.usdc_account.amount;
+        xfer(&a.admin_usdc, &a.usdc_mint, &a.usdc_account, &a.admin.to_account_info(), &a.usdc_token_program, amount, None)?;
+        a.usdc_account.reload()?;
+        let got = a.usdc_account.amount.checked_sub(before).ok_or_else(|| error!(VaultError::MathOverflow))?;
+        engine::top_up(&mut a.vault, &a.admin.key(), got)?;
+        emit!(ToppedUp { vault: a.vault.key(), usdc: got });
         Ok(())
     }
 
@@ -223,8 +249,8 @@ pub mod sharepot_vault {
     pub fn perp_enter<'info>(mut ctx: Context<'info, PerpEnter<'info>>, amount: u64) -> Result<()> {
         let a = &mut ctx.accounts;
         engine::require_keeper(&a.vault, &a.keeper.key())?;
-        engine::check_perp_action(&a.vault, &a.day, &a.position, &a.authority.key())?;
-        engine::enter_guard(&a.vault, &a.perp_pool, &a.position, a.usdc_account.amount, amount)?;
+        engine::check_perp_action(&a.vault, &a.perp_pool, &a.day, &a.position, &a.authority.key())?;
+        engine::enter_guard(&a.vault, &a.perp_pool, &a.position, a.usdc_account.amount, a.stock_account.amount, amount)?;
         let vault_key = a.vault.key();
         let tier = a.vault.tier;
         let seeds: &[&[u8]] = &[b"auth", vault_key.as_ref(), &[a.vault.auth_bump]];
@@ -251,7 +277,7 @@ pub mod sharepot_vault {
         )?;
         a.stock_account.reload()?;
         let sent = before.saturating_sub(a.stock_account.amount);
-        engine::ledger_out(&mut a.vault, sent);
+        engine::ledger_out(&mut a.vault, sent)?;
         a.position.reload()?;
         engine::mirror_exits(&mut a.vault, &a.position);
         emit!(PerpEntered { vault: vault_key, day: a.day.day, amount: sent });
@@ -262,7 +288,7 @@ pub mod sharepot_vault {
     pub fn perp_exit<'info>(mut ctx: Context<'info, PerpExitCtx<'info>>, shares: u128) -> Result<()> {
         let a = &mut ctx.accounts;
         engine::require_keeper(&a.vault, &a.keeper.key())?;
-        engine::check_perp_action(&a.vault, &a.day, &a.position, &a.authority.key())?;
+        engine::check_perp_action(&a.vault, &a.perp_pool, &a.day, &a.position, &a.authority.key())?;
         let vault_key = a.vault.key();
         let tier = a.vault.tier;
         let seeds: &[&[u8]] = &[b"auth", vault_key.as_ref(), &[a.vault.auth_bump]];
@@ -287,12 +313,13 @@ pub mod sharepot_vault {
         Ok(())
     }
 
-    /// Keeper: takes back `amount` (0 = all) of the vault's entry waiting for the current perp day's close; the
-    /// refund (minus the perp's kept fee, if any) lands in the vault's stock account.
+    /// Admin only (emergencies; the keeper never needs it — each cancel keeps the perp's entry fee, so a keeper
+    /// looping enter + cancel could bleed the vault): takes back `amount` (0 = all) of the vault's entry waiting for
+    /// the current perp day's close; the refund (minus the perp's kept fee, if any) lands in the vault's stock account.
     pub fn perp_cancel(mut ctx: Context<PerpCancel>, amount: u64) -> Result<()> {
         let a = &mut ctx.accounts;
-        engine::require_keeper(&a.vault, &a.keeper.key())?;
-        engine::check_perp_action(&a.vault, &a.day, &a.position, &a.authority.key())?;
+        engine::require_admin(&a.vault, &a.admin.key())?;
+        engine::check_perp_action(&a.vault, &a.perp_pool, &a.day, &a.position, &a.authority.key())?;
         let vault_key = a.vault.key();
         let tier = a.vault.tier;
         let seeds: &[&[u8]] = &[b"auth", vault_key.as_ref(), &[a.vault.auth_bump]];
@@ -325,10 +352,12 @@ pub mod sharepot_vault {
     }
 
     /// Anyone: withdraws the vault's perp exit queued for `day_no` (filled at `settled_day`) into the vault's stock
-    /// account. remaining_accounts: passed to the perp (settled days that book filled entries).
+    /// account. The exit must still be in the position (else sweep + resolve_exit) and exactly its tokens must
+    /// arrive. remaining_accounts: passed to the perp (settled days that book filled entries).
     pub fn perp_claim<'info>(mut ctx: Context<'info, PerpClaim<'info>>, day_no: u64) -> Result<()> {
         let a = &mut ctx.accounts;
         let vault_key = a.vault.key();
+        engine::check_claim(&a.vault, &a.position, day_no)?;
         let before = a.stock_account.amount;
         sharepot_perp::cpi::claim(
             CpiContext::new(
@@ -349,7 +378,7 @@ pub mod sharepot_vault {
         a.stock_account.reload()?;
         let got = a.stock_account.amount.saturating_sub(before);
         a.position.reload()?;
-        engine::exit_claimed(&mut a.vault, &a.position, day_no, got)?;
+        engine::exit_claimed(&mut a.vault, &a.position, &a.settled_day, day_no, got)?;
         emit!(PerpClaimed { vault: vault_key, day: day_no, tokens: got });
         Ok(())
     }
@@ -387,9 +416,10 @@ pub mod sharepot_vault {
         Ok(())
     }
 
-    /// Keeper and desk: swaps the vault's USDC for the desk's stock (`buy_stock`) or back, at a price within
-    /// trade_bound_bps of the pool's last close, measured on what actually arrived. A buy may not spend USDC owed to
-    /// members.
+    /// Keeper and desk: swaps the vault's USDC for the desk's stock (`buy_stock`, stock vault only) or back, at a
+    /// price within trade_bound_bps of the pool's last close, measured on what actually arrived. A buy spends only
+    /// the vault's own USDC (not owed, not pending deposits); a sell only stock its books explain; every trade
+    /// counts against the perp day's turnover cap.
     pub fn trade(mut ctx: Context<Trade>, buy_stock: bool, amount_in: u64, amount_out: u64) -> Result<()> {
         let a = &mut ctx.accounts;
         engine::require_keeper(&a.vault, &a.keeper.key())?;
@@ -399,26 +429,84 @@ pub mod sharepot_vault {
         let seeds: &[&[u8]] = &[b"auth", vault_key.as_ref(), &[a.vault.auth_bump]];
         let auth = a.authority.to_account_info();
         let desk = a.desk.to_account_info();
+        let (u0, s0) = (a.usdc_account.amount, a.stock_account.amount);
+        let of = || error!(VaultError::MathOverflow);
         if buy_stock {
-            engine::check_buy(&a.vault, a.usdc_account.amount, amount_in)?;
-            let before = a.stock_account.amount;
+            engine::check_trade_buy(&a.vault, u0, amount_in)?;
             xfer(&a.usdc_account, &a.usdc_mint, &a.desk_usdc, &auth, &a.usdc_token_program, amount_in, Some(seeds))?;
             xfer(&a.desk_stock, &a.stock_mint, &a.stock_account, &desk, &a.stock_token_program, amount_out, None)?;
+            a.usdc_account.reload()?;
             a.stock_account.reload()?;
-            let got = a.stock_account.amount.checked_sub(before).ok_or_else(|| error!(VaultError::MathOverflow))?;
-            engine::check_buy_price(&a.vault, &a.perp_pool, amount_in, got)?;
-            engine::ledger_in(&mut a.vault, got)?;
-            emit!(Traded { vault: vault_key, buy_stock, paid: amount_in, received: got });
+            let paid = u0.checked_sub(a.usdc_account.amount).ok_or_else(of)?;
+            let got = a.stock_account.amount.checked_sub(s0).ok_or_else(of)?;
+            engine::bought(&mut a.vault, &a.perp_pool, paid, got)?;
+            emit!(Traded { vault: vault_key, buy_stock, paid, received: got });
         } else {
-            let before = a.usdc_account.amount;
+            engine::check_sell(&a.vault, s0, amount_in)?;
             xfer(&a.stock_account, &a.stock_mint, &a.desk_stock, &auth, &a.stock_token_program, amount_in, Some(seeds))?;
             xfer(&a.desk_usdc, &a.usdc_mint, &a.usdc_account, &desk, &a.usdc_token_program, amount_out, None)?;
             a.usdc_account.reload()?;
-            let got = a.usdc_account.amount.checked_sub(before).ok_or_else(|| error!(VaultError::MathOverflow))?;
-            engine::check_sell_price(&a.vault, &a.perp_pool, amount_in, got)?;
-            engine::ledger_out(&mut a.vault, amount_in);
-            emit!(Traded { vault: vault_key, buy_stock, paid: amount_in, received: got });
+            a.stock_account.reload()?;
+            let sent = s0.checked_sub(a.stock_account.amount).ok_or_else(of)?;
+            let got = a.usdc_account.amount.checked_sub(u0).ok_or_else(of)?;
+            engine::sold(&mut a.vault, &a.perp_pool, u0, sent, got)?;
+            emit!(Traded { vault: vault_key, buy_stock, paid: sent, received: got });
         }
+        Ok(())
+    }
+
+    /// Keeper and desk, stable vault only: buys `stock_out` stock from the desk for `usdc_in` of the vault's own
+    /// USDC (same price bound and turnover cap as `trade`) and, in the same instruction, enters exactly the stock
+    /// that arrived into the hedge tier for the current perp day (same preconditions as `perp_enter`). The stable
+    /// vault never holds bought stock outside its hedge. Emits `Traded` and `PerpEntered`.
+    /// remaining_accounts: passed to the perp (settled days that book the position's filled entries).
+    pub fn hedge_buy<'info>(mut ctx: Context<'info, HedgeBuy<'info>>, usdc_in: u64, stock_out: u64) -> Result<()> {
+        let a = &mut ctx.accounts;
+        engine::require_keeper(&a.vault, &a.keeper.key())?;
+        require!(a.perp_pool.last_value != 0, VaultError::NoPrice);
+        require!(usdc_in != 0 && stock_out != 0, VaultError::Zero);
+        engine::check_perp_action(&a.vault, &a.perp_pool, &a.day, &a.position, &a.authority.key())?;
+        let (u0, s0) = (a.usdc_account.amount, a.stock_account.amount);
+        engine::check_hedge_buy(&a.vault, u0, usdc_in)?;
+        let vault_key = a.vault.key();
+        let tier = a.vault.tier;
+        let seeds: &[&[u8]] = &[b"auth", vault_key.as_ref(), &[a.vault.auth_bump]];
+        let of = || error!(VaultError::MathOverflow);
+        xfer(&a.usdc_account, &a.usdc_mint, &a.desk_usdc, &a.authority.to_account_info(), &a.usdc_token_program, usdc_in, Some(seeds))?;
+        xfer(&a.desk_stock, &a.stock_mint, &a.stock_account, &a.desk.to_account_info(), &a.stock_token_program, stock_out, None)?;
+        a.usdc_account.reload()?;
+        a.stock_account.reload()?;
+        let paid = u0.checked_sub(a.usdc_account.amount).ok_or_else(of)?;
+        let got = a.stock_account.amount.checked_sub(s0).ok_or_else(of)?;
+        engine::bought(&mut a.vault, &a.perp_pool, paid, got)?;
+        let before = a.stock_account.amount;
+        sharepot_perp::cpi::request_deposit(
+            CpiContext::new(
+                a.perp_program.key(),
+                sharepot_perp::cpi::accounts::RequestDeposit {
+                    pool: a.perp_pool.to_account_info(),
+                    day: a.day.to_account_info(),
+                    position: a.position.to_account_info(),
+                    vault: a.perp_vault.to_account_info(),
+                    mint: a.stock_mint.to_account_info(),
+                    user_token: a.stock_account.to_account_info(),
+                    user: a.authority.to_account_info(),
+                    token_program: a.stock_token_program.to_account_info(),
+                    system_program: a.system_program.to_account_info(),
+                },
+            )
+            .with_signer(&[seeds])
+            .with_remaining_accounts(ctx.remaining_accounts.to_vec()),
+            tier,
+            got,
+        )?;
+        a.stock_account.reload()?;
+        let sent = before.checked_sub(a.stock_account.amount).ok_or_else(of)?;
+        engine::ledger_out(&mut a.vault, sent)?;
+        a.position.reload()?;
+        engine::mirror_exits(&mut a.vault, &a.position);
+        emit!(Traded { vault: vault_key, buy_stock: true, paid, received: got });
+        emit!(PerpEntered { vault: vault_key, day: a.day.day, amount: sent });
         Ok(())
     }
 }
@@ -512,6 +600,8 @@ pub enum VaultConfig {
     CapUsd(u64),
     TradeBound(u16),
     ExposureSlack(u16),
+    /// Desk-trade turnover cap per perp day, bps of last_nav (0..=MAX_TURNOVER_BPS = 20_000).
+    Turnover(u16),
 }
 
 // ----------------------------------------------------------------------------------------------------- accounts
@@ -633,6 +723,21 @@ pub struct SyncMember<'info> {
 }
 
 #[derive(Accounts)]
+pub struct TopUp<'info> {
+    #[account(mut, seeds = [b"vault", vault.perp_pool.as_ref(), &[vault.kind]], bump = vault.bump,
+        has_one = usdc_mint @ VaultError::WrongAccount, has_one = usdc_account @ VaultError::WrongAccount)]
+    pub vault: Box<Account<'info, Vault>>,
+    pub admin: Signer<'info>,
+    #[account(mint::token_program = usdc_token_program)]
+    pub usdc_mint: Box<InterfaceAccount<'info, Mint>>,
+    #[account(mut)]
+    pub usdc_account: Box<InterfaceAccount<'info, TokenAccount>>,
+    #[account(mut, token::mint = usdc_mint, token::authority = admin, token::token_program = usdc_token_program)]
+    pub admin_usdc: Box<InterfaceAccount<'info, TokenAccount>>,
+    pub usdc_token_program: Interface<'info, TokenInterface>,
+}
+
+#[derive(Accounts)]
 pub struct CloseDay<'info> {
     #[account(mut, seeds = [b"vault", vault.perp_pool.as_ref(), &[vault.kind]], bump = vault.bump,
         has_one = perp_pool @ VaultError::WrongPool, has_one = usdc_account @ VaultError::WrongAccount,
@@ -706,7 +811,8 @@ pub struct PerpCancel<'info> {
         has_one = perp_pool @ VaultError::WrongPool, has_one = stock_mint @ VaultError::WrongAccount,
         has_one = stock_account @ VaultError::WrongAccount)]
     pub vault: Box<Account<'info, Vault>>,
-    pub keeper: Signer<'info>,
+    /// The vault's admin (not the keeper).
+    pub admin: Signer<'info>,
     /// CHECK: the vault's Authority PDA; signs the perp request.
     #[account(seeds = [b"auth", vault.key().as_ref()], bump = vault.auth_bump)]
     pub authority: UncheckedAccount<'info>,
@@ -813,6 +919,47 @@ pub struct Trade<'info> {
     pub stock_token_program: Interface<'info, TokenInterface>,
 }
 
+#[derive(Accounts)]
+pub struct HedgeBuy<'info> {
+    #[account(mut, seeds = [b"vault", vault.perp_pool.as_ref(), &[vault.kind]], bump = vault.bump,
+        has_one = perp_pool @ VaultError::WrongPool, has_one = desk @ VaultError::NotDesk,
+        has_one = usdc_mint @ VaultError::WrongAccount, has_one = stock_mint @ VaultError::WrongAccount,
+        has_one = usdc_account @ VaultError::WrongAccount, has_one = stock_account @ VaultError::WrongAccount)]
+    pub vault: Box<Account<'info, Vault>>,
+    pub keeper: Signer<'info>,
+    pub desk: Signer<'info>,
+    /// CHECK: the vault's Authority PDA; signs the vault's side of the trade and the perp request (writable because
+    /// the perp marks its user so).
+    #[account(mut, seeds = [b"auth", vault.key().as_ref()], bump = vault.auth_bump)]
+    pub authority: UncheckedAccount<'info>,
+    #[account(mut)]
+    pub perp_pool: Box<Account<'info, Pool>>,
+    /// The current perp day (the entry goes into its close).
+    #[account(mut)]
+    pub day: Box<Account<'info, Day>>,
+    #[account(mut, seeds = [b"pos", perp_pool.key().as_ref(), authority.key().as_ref(), &[vault.tier]], bump = position.bump,
+        seeds::program = sharepot_perp::ID)]
+    pub position: Box<Account<'info, Position>>,
+    #[account(mut, address = perp_pool.vault @ VaultError::WrongAccount)]
+    pub perp_vault: Box<InterfaceAccount<'info, TokenAccount>>,
+    #[account(mint::token_program = usdc_token_program)]
+    pub usdc_mint: Box<InterfaceAccount<'info, Mint>>,
+    #[account(mint::token_program = stock_token_program)]
+    pub stock_mint: Box<InterfaceAccount<'info, Mint>>,
+    #[account(mut)]
+    pub usdc_account: Box<InterfaceAccount<'info, TokenAccount>>,
+    #[account(mut)]
+    pub stock_account: Box<InterfaceAccount<'info, TokenAccount>>,
+    #[account(mut, token::mint = usdc_mint, token::authority = desk, token::token_program = usdc_token_program)]
+    pub desk_usdc: Box<InterfaceAccount<'info, TokenAccount>>,
+    #[account(mut, token::mint = stock_mint, token::authority = desk, token::token_program = stock_token_program)]
+    pub desk_stock: Box<InterfaceAccount<'info, TokenAccount>>,
+    pub usdc_token_program: Interface<'info, TokenInterface>,
+    pub stock_token_program: Interface<'info, TokenInterface>,
+    pub system_program: Program<'info, System>,
+    pub perp_program: Program<'info, SharepotPerp>,
+}
+
 // ------------------------------------------------------------------------------------------------------- events
 
 #[event]
@@ -864,6 +1011,8 @@ pub struct ExitResolved { pub vault: Pubkey, pub day: u64, pub tokens: u64 }
 pub struct Swept { pub vault: Pubkey, pub mint: Pubkey, pub from: Pubkey, pub amount: u64 }
 #[event]
 pub struct Traded { pub vault: Pubkey, pub buy_stock: bool, pub paid: u64, pub received: u64 }
+#[event]
+pub struct ToppedUp { pub vault: Pubkey, pub usdc: u64 }
 
 #[error_code]
 pub enum VaultError {
@@ -894,7 +1043,7 @@ pub enum VaultError {
     #[msg("an earlier vault day must be closed first")] EarlierDayOpen,
     #[msg("stock vault would exceed 1x")] ExposureTooHigh,
     #[msg("trade price outside the bound around the last close")] PriceOutOfBound,
-    #[msg("the trade would spend USDC owed to members")] SpendsOwed,
+    #[msg("the trade would spend USDC owed to members or their pending deposits")] SpendsOwed,
     #[msg("no settled close yet")] NoPrice,
     #[msg("the vault has no such perp exit")] UnknownExit,
     #[msg("that exit is still in the position: use perp_claim")] ExitNotClaimed,
@@ -904,4 +1053,10 @@ pub enum VaultError {
     #[msg("account belongs to another pool")] WrongPool,
     #[msg("token not supported: it has an active transfer hook")] UnsupportedMint,
     #[msg("arithmetic overflow")] MathOverflow,
+    // ---- appended 2026-12-03 (pre-launch audit)
+    #[msg("a day's deposits would get (almost) no shares: refused")] ZeroShares,
+    #[msg("only the vault's own stock (not pending deposits, not unexplained tokens)")] NotOwnStock,
+    #[msg("the perp claim did not pay the exit's tokens into the vault")] ClaimMismatch,
+    #[msg("not for this kind of vault (the stable vault buys stock only through hedge_buy)")] WrongKind,
+    #[msg("desk trades of this perp day would exceed the turnover cap")] TurnoverCap,
 }

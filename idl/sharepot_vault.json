@@ -361,6 +361,147 @@
       ]
     },
     {
+      "name": "hedge_buy",
+      "docs": [
+        "Keeper and desk, stable vault only: buys `stock_out` stock from the desk for `usdc_in` of the vault's own",
+        "USDC (same price bound and turnover cap as `trade`) and, in the same instruction, enters exactly the stock",
+        "that arrived into the hedge tier for the current perp day (same preconditions as `perp_enter`). The stable",
+        "vault never holds bought stock outside its hedge. Emits `Traded` and `PerpEntered`.",
+        "remaining_accounts: passed to the perp (settled days that book the position's filled entries)."
+      ],
+      "discriminator": [
+        124,
+        255,
+        247,
+        155,
+        8,
+        141,
+        42,
+        220
+      ],
+      "accounts": [
+        {
+          "name": "vault",
+          "writable": true
+        },
+        {
+          "name": "keeper",
+          "signer": true
+        },
+        {
+          "name": "desk",
+          "signer": true,
+          "relations": [
+            "vault"
+          ]
+        },
+        {
+          "name": "authority",
+          "docs": [
+            "the perp marks its user so)."
+          ],
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  97,
+                  117,
+                  116,
+                  104
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "vault"
+              }
+            ]
+          }
+        },
+        {
+          "name": "perp_pool",
+          "writable": true,
+          "relations": [
+            "vault"
+          ]
+        },
+        {
+          "name": "day",
+          "docs": [
+            "The current perp day (the entry goes into its close)."
+          ],
+          "writable": true
+        },
+        {
+          "name": "position",
+          "writable": true
+        },
+        {
+          "name": "perp_vault",
+          "writable": true
+        },
+        {
+          "name": "usdc_mint",
+          "relations": [
+            "vault"
+          ]
+        },
+        {
+          "name": "stock_mint",
+          "relations": [
+            "vault"
+          ]
+        },
+        {
+          "name": "usdc_account",
+          "writable": true,
+          "relations": [
+            "vault"
+          ]
+        },
+        {
+          "name": "stock_account",
+          "writable": true,
+          "relations": [
+            "vault"
+          ]
+        },
+        {
+          "name": "desk_usdc",
+          "writable": true
+        },
+        {
+          "name": "desk_stock",
+          "writable": true
+        },
+        {
+          "name": "usdc_token_program"
+        },
+        {
+          "name": "stock_token_program"
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        },
+        {
+          "name": "perp_program",
+          "address": "HyjRRsY22B6WBYqUH44ztH2J77E7kMNQ4A24rYcVzQ7X"
+        }
+      ],
+      "args": [
+        {
+          "name": "usdc_in",
+          "type": "u64"
+        },
+        {
+          "name": "stock_out",
+          "type": "u64"
+        }
+      ]
+    },
+    {
       "name": "init_vault",
       "docs": [
         "Perp pool admin: creates the pool's vault of `kind` with its two token accounts (owned by the Authority PDA)."
@@ -482,8 +623,9 @@
     {
       "name": "perp_cancel",
       "docs": [
-        "Keeper: takes back `amount` (0 = all) of the vault's entry waiting for the current perp day's close; the",
-        "refund (minus the perp's kept fee, if any) lands in the vault's stock account."
+        "Admin only (emergencies; the keeper never needs it — each cancel keeps the perp's entry fee, so a keeper",
+        "looping enter + cancel could bleed the vault): takes back `amount` (0 = all) of the vault's entry waiting for",
+        "the current perp day's close; the refund (minus the perp's kept fee, if any) lands in the vault's stock account."
       ],
       "discriminator": [
         159,
@@ -501,7 +643,10 @@
           "writable": true
         },
         {
-          "name": "keeper",
+          "name": "admin",
+          "docs": [
+            "The vault's admin (not the keeper)."
+          ],
           "signer": true
         },
         {
@@ -575,7 +720,8 @@
       "name": "perp_claim",
       "docs": [
         "Anyone: withdraws the vault's perp exit queued for `day_no` (filled at `settled_day`) into the vault's stock",
-        "account. remaining_accounts: passed to the perp (settled days that book filled entries)."
+        "account. The exit must still be in the position (else sweep + resolve_exit) and exactly its tokens must",
+        "arrive. remaining_accounts: passed to the perp (settled days that book filled entries)."
       ],
       "discriminator": [
         136,
@@ -965,7 +1111,8 @@
     {
       "name": "sync_member",
       "docs": [
-        "Books the member's priced requests (anyone; for clients)."
+        "Books the member's priced requests (anyone; for clients). With nothing to book it changes nothing and emits",
+        "nothing."
       ],
       "discriminator": [
         63,
@@ -1013,11 +1160,65 @@
       "args": []
     },
     {
+      "name": "top_up",
+      "docs": [
+        "Admin: tops the vault's USDC up from the admin's account (booked as the vault's own; the way out of",
+        "`Insolvent`). USDC sent to the vault's account any other way is never counted."
+      ],
+      "discriminator": [
+        236,
+        225,
+        96,
+        9,
+        60,
+        106,
+        77,
+        208
+      ],
+      "accounts": [
+        {
+          "name": "vault",
+          "writable": true
+        },
+        {
+          "name": "admin",
+          "signer": true
+        },
+        {
+          "name": "usdc_mint",
+          "relations": [
+            "vault"
+          ]
+        },
+        {
+          "name": "usdc_account",
+          "writable": true,
+          "relations": [
+            "vault"
+          ]
+        },
+        {
+          "name": "admin_usdc",
+          "writable": true
+        },
+        {
+          "name": "usdc_token_program"
+        }
+      ],
+      "args": [
+        {
+          "name": "amount",
+          "type": "u64"
+        }
+      ]
+    },
+    {
       "name": "trade",
       "docs": [
-        "Keeper and desk: swaps the vault's USDC for the desk's stock (`buy_stock`) or back, at a price within",
-        "trade_bound_bps of the pool's last close, measured on what actually arrived. A buy may not spend USDC owed to",
-        "members."
+        "Keeper and desk: swaps the vault's USDC for the desk's stock (`buy_stock`, stock vault only) or back, at a",
+        "price within trade_bound_bps of the pool's last close, measured on what actually arrived. A buy spends only",
+        "the vault's own USDC (not owed, not pending deposits); a sell only stock its books explain; every trade",
+        "counts against the perp day's turnover cap."
       ],
       "discriminator": [
         178,
@@ -1413,6 +1614,19 @@
       ]
     },
     {
+      "name": "ToppedUp",
+      "discriminator": [
+        97,
+        81,
+        238,
+        182,
+        97,
+        234,
+        177,
+        152
+      ]
+    },
+    {
       "name": "Traded",
       "discriminator": [
         225,
@@ -1604,7 +1818,7 @@
     {
       "code": 6027,
       "name": "SpendsOwed",
-      "msg": "the trade would spend USDC owed to members"
+      "msg": "the trade would spend USDC owed to members or their pending deposits"
     },
     {
       "code": 6028,
@@ -1650,6 +1864,31 @@
       "code": 6036,
       "name": "MathOverflow",
       "msg": "arithmetic overflow"
+    },
+    {
+      "code": 6037,
+      "name": "ZeroShares",
+      "msg": "a day's deposits would get (almost) no shares: refused"
+    },
+    {
+      "code": 6038,
+      "name": "NotOwnStock",
+      "msg": "only the vault's own stock (not pending deposits, not unexplained tokens)"
+    },
+    {
+      "code": 6039,
+      "name": "ClaimMismatch",
+      "msg": "the perp claim did not pay the exit's tokens into the vault"
+    },
+    {
+      "code": 6040,
+      "name": "WrongKind",
+      "msg": "not for this kind of vault (the stable vault buys stock only through hedge_buy)"
+    },
+    {
+      "code": 6041,
+      "name": "TurnoverCap",
+      "msg": "desk trades of this perp day would exceed the turnover cap"
     }
   ],
   "types": [
@@ -2558,6 +2797,22 @@
       }
     },
     {
+      "name": "ToppedUp",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "vault",
+            "type": "pubkey"
+          },
+          {
+            "name": "usdc",
+            "type": "u64"
+          }
+        ]
+      }
+    },
+    {
       "name": "Traded",
       "type": {
         "kind": "struct",
@@ -2758,6 +3013,42 @@
                 8
               ]
             }
+          },
+          {
+            "name": "usdc_ledger",
+            "docs": [
+              "USDC in `usdc_account` the vault can explain (every movement through this program, measured). NAV, claims",
+              "and trades read min(usdc_ledger, balance): USDC sent straight to the account is ignored (dust)."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "turnover_bps",
+            "docs": [
+              "Turnover cap on desk trades (≤ MAX_TURNOVER_BPS, default DEFAULT_TURNOVER_BPS)."
+            ],
+            "type": "u16"
+          },
+          {
+            "name": "turnover_day",
+            "docs": [
+              "The perp day (`pool.last_settled` when counting started) that `turnover_used` belongs to."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "turnover_used",
+            "docs": [
+              "USDC notional of the desk trades (trade, hedge_buy) since `turnover_day` became the pool's last settled day."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "last_flow_usd",
+            "docs": [
+              "USD value of the member flows priced by the last close_day (Σ dep_usd + Σ usdc_out), at `last_priced_day`."
+            ],
+            "type": "u64"
           }
         ]
       }
@@ -2805,6 +3096,12 @@
           },
           {
             "name": "ExposureSlack",
+            "fields": [
+              "u16"
+            ]
+          },
+          {
+            "name": "Turnover",
             "fields": [
               "u16"
             ]

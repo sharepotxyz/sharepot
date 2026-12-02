@@ -313,15 +313,28 @@ impl World {
         })
     }
 
-    fn sync(&mut self, u: U) -> Result<(u128, u64)> {
+    /// sync_member: None = nothing booked (no event, member unchanged).
+    fn sync(&mut self, u: U) -> Result<Option<(u128, u64)>> {
         self.atomic(|w| {
             let book = w.book_for(u);
             let refs: Vec<&VaultDay> = book.iter().collect();
             let mut m = w.members.get(&u).cloned().ok_or_else(|| error!(VaultError::WrongAccount))?;
-            let r = engine::book_member(&w.v, &mut m, &refs)?;
+            let r = engine::sync_member(&w.v, &mut m, &refs)?;
             w.members.insert(u, m);
             Ok(r)
         })
+    }
+
+    /// The admin's top_up (from its own USDC account): the only way USDC gets into the books besides members.
+    fn top_up(&mut self, signer: U, amount: u64) -> Result<()> {
+        self.atomic(|w| {
+            w.usdc += amount; // (lib.rs refuses a non-admin before the transfer too)
+            engine::top_up(&mut w.v, &key(signer), amount)
+        })
+    }
+    /// A plain SPL transfer into the vault's USDC account (not through the program).
+    fn gift_usdc(&mut self, amount: u64) {
+        self.usdc += amount;
     }
 
     /// Booked + priced-but-unbooked shares of `u`.
@@ -365,11 +378,13 @@ impl World {
                 // pro-rata against the independent NAV
                 let p = px(s.value);
                 if ts != 0 {
-                    let fair_out = vd.red_shares as f64 * nav_true / ts as f64;
+                    // pro-rata with the virtual holder (VIRTUAL_SHARES shares, VIRTUAL_USD raw USDC) in the vault
+                    let (vts, vnav) = ((ts + VIRTUAL_SHARES) as f64, nav_true + VIRTUAL_USD as f64);
+                    let fair_out = vd.red_shares as f64 * vnav / vts;
                     assert!(vd.usdc_out as f64 <= fair_out * (1.0 + 1e-12) + 1.0, "usdc_out {} > fair {fair_out}", vd.usdc_out);
                     assert!(vd.usdc_out as f64 >= fair_out * (1.0 - 1e-9) - 3.0, "usdc_out {} << fair {fair_out}", vd.usdc_out);
                     let dep_true = vd.dep_usdc as f64 + vd.dep_stock as f64 * p;
-                    let fair_sh = dep_true * ts as f64 / nav_true;
+                    let fair_sh = dep_true * vts / vnav;
                     assert!(vd.shares_out as f64 <= fair_sh * (1.0 + 1e-9) + 1.0, "shares_out {} > fair {fair_sh}", vd.shares_out);
                     w.claims_bound += fair_out;
                 }
@@ -379,8 +394,8 @@ impl World {
         })
     }
 
-    /// The vault's NAV computed from scratch in f64: balances + its perp tokens (+ waiting fee shares if it is
-    /// the treasury) at the value, minus owed and pending deposits.
+    /// The vault's NAV computed from scratch in f64: balances (what its books explain of them) + its perp tokens
+    /// (+ waiting fee shares if it is the treasury) at the value, minus owed and pending deposits.
     fn nav_true(&self, value: u64) -> f64 {
         let p = px(value);
         let t = self.pool.tiers[self.tier() as usize];
@@ -394,7 +409,9 @@ impl World {
             sh += self.pool.fee_shares as f64;
         }
         let tok = if t.shares == 0 { 0.0 } else { sh * t.held as f64 / t.shares as f64 };
-        self.usdc as f64 + (self.stock as f64 + tok) * p - self.v.owed_usdc as f64 - self.v.pending_usdc as f64 - self.v.pending_stock as f64 * p
+        let usdc = self.usdc.min(self.v.usdc_ledger) as f64;
+        let stock = self.stock.min(self.v.stock_ledger) as f64;
+        usdc + (stock + tok) * p - self.v.owed_usdc as f64 - self.v.pending_usdc as f64 - self.v.pending_stock as f64 * p
     }
 
     // ---------------------------------------------------------------------------------------------- perp
@@ -527,8 +544,8 @@ impl World {
             let mut pos = w.ppos.get(&(a, t)).cloned().ok_or_else(|| error!(VaultError::WrongAccount))?;
             let dn = w.perp_day();
             let mut day = w.days.remove(&dn).unwrap();
-            engine::check_perp_action(&w.v, &day, &pos, &a)?;
-            engine::enter_guard(&w.v, &w.pool, &pos, w.usdc, amount)?;
+            engine::check_perp_action(&w.v, &w.pool, &day, &pos, &a)?;
+            engine::enter_guard(&w.v, &w.pool, &pos, w.usdc, w.stock, amount)?;
             let book = w.perp_book_days(a, t);
             let refs: Vec<&Day> = book.iter().collect();
             w.stock = w.stock.checked_sub(amount).ok_or_else(|| error!(VaultError::MathOverflow))?; // token program refuses
@@ -536,7 +553,7 @@ impl World {
             let r = perp::request_deposit(&mut w.pool, &mut day, &mut pos, &refs, amount, w.now);
             w.days.insert(dn, day);
             let d = r?;
-            engine::ledger_out(&mut w.v, amount);
+            engine::ledger_out(&mut w.v, amount)?;
             engine::mirror_exits(&mut w.v, &pos);
             w.ppos.insert((a, t), pos);
             Ok(d)
@@ -550,7 +567,7 @@ impl World {
             let mut pos = w.ppos.get(&(a, t)).cloned().ok_or_else(|| error!(VaultError::WrongAccount))?;
             let dn = w.perp_day();
             let mut day = w.days.remove(&dn).unwrap();
-            engine::check_perp_action(&w.v, &day, &pos, &a)?;
+            engine::check_perp_action(&w.v, &w.pool, &day, &pos, &a)?;
             let book = w.perp_book_days(a, t);
             let refs: Vec<&Day> = book.iter().collect();
             let r = perp::request_redeem(&mut w.pool, &mut day, &mut pos, &refs, shares, w.now);
@@ -562,14 +579,15 @@ impl World {
         })
     }
 
+    /// perp_cancel: the admin's (emergencies), not the keeper's.
     fn cancel(&mut self, signer: U, amount: u64) -> Result<u64> {
         self.atomic(|w| {
-            engine::require_keeper(&w.v, &key(signer))?;
+            engine::require_admin(&w.v, &key(signer))?;
             let (a, t) = (w.auth(), w.tier());
             let mut pos = w.ppos.get(&(a, t)).cloned().ok_or_else(|| error!(VaultError::WrongAccount))?;
             let dn = w.perp_day();
             let mut day = w.days.remove(&dn).unwrap();
-            engine::check_perp_action(&w.v, &day, &pos, &a)?;
+            engine::check_perp_action(&w.v, &w.pool, &day, &pos, &a)?;
             let r = perp::cancel_deposit(&mut w.pool, &mut day, &mut pos, amount, w.now);
             w.days.insert(dn, day);
             let refund = r?;
@@ -587,13 +605,14 @@ impl World {
         self.atomic(|w| {
             let (a, t) = (w.auth(), w.tier());
             let mut pos = w.ppos.get(&(a, t)).cloned().ok_or_else(|| error!(VaultError::WrongAccount))?;
+            engine::check_claim(&w.v, &pos, d)?;
             let book = w.perp_book_days(a, t);
             let refs: Vec<&Day> = book.iter().collect();
             let s = w.settled_for(d).unwrap_or_default();
             let (_, tok) = perp::claim(&mut w.pool, &mut pos, &s, &refs, d)?;
             w.perp_vault -= tok as u128;
             w.stock += tok;
-            engine::exit_claimed(&mut w.v, &pos, d, tok)?;
+            engine::exit_claimed(&mut w.v, &pos, &s, d, tok)?;
             w.ppos.insert((a, t), pos);
             Ok(tok)
         })
@@ -632,18 +651,18 @@ impl World {
         })
     }
 
+    /// trade(buy): the stock vault only.
     fn buy(&mut self, signer: U, amount_in: u64, amount_out: u64) -> Result<()> {
         self.atomic(|w| {
             engine::require_keeper(&w.v, &key(signer))?;
             require!(w.pool.last_value != 0, VaultError::NoPrice);
             require!(amount_in != 0 && amount_out != 0, VaultError::Zero);
-            engine::check_buy(&w.v, w.usdc, amount_in)?;
+            engine::check_trade_buy(&w.v, w.usdc, amount_in)?;
             w.usdc -= amount_in;
             *w.uu.get_mut(&DESK).unwrap() += amount_in;
             *w.us.get_mut(&DESK).unwrap() -= amount_out;
             w.stock += amount_out;
-            engine::check_buy_price(&w.v, &w.pool, amount_in, amount_out)?;
-            engine::ledger_in(&mut w.v, amount_out)
+            engine::bought(&mut w.v, &w.pool, amount_in, amount_out)
         })
     }
 
@@ -652,13 +671,48 @@ impl World {
             engine::require_keeper(&w.v, &key(signer))?;
             require!(w.pool.last_value != 0, VaultError::NoPrice);
             require!(amount_in != 0 && amount_out != 0, VaultError::Zero);
+            engine::check_sell(&w.v, w.stock, amount_in)?;
+            let u0 = w.usdc;
             w.stock = w.stock.checked_sub(amount_in).ok_or_else(|| error!(VaultError::MathOverflow))?;
             *w.us.get_mut(&DESK).unwrap() += amount_in;
             *w.uu.get_mut(&DESK).unwrap() -= amount_out;
             w.usdc += amount_out;
-            engine::check_sell_price(&w.v, &w.pool, amount_in, amount_out)?;
-            engine::ledger_out(&mut w.v, amount_in);
-            Ok(())
+            engine::sold(&mut w.v, &w.pool, u0, amount_in, amount_out)
+        })
+    }
+
+    /// hedge_buy (stable vault): the desk trade and the entry of exactly the stock received into the hedge tier
+    /// for the current perp day, as one instruction.
+    fn hedge_buy(&mut self, signer: U, usdc_in: u64, stock_out: u64) -> Result<u64> {
+        self.atomic(|w| {
+            engine::require_keeper(&w.v, &key(signer))?;
+            require!(w.pool.last_value != 0, VaultError::NoPrice);
+            require!(usdc_in != 0 && stock_out != 0, VaultError::Zero);
+            let (a, t) = (w.auth(), w.tier());
+            let mut pos = w.ppos.get(&(a, t)).cloned().ok_or_else(|| error!(VaultError::WrongAccount))?;
+            let dn = w.perp_day();
+            let mut day = w.days.remove(&dn).unwrap();
+            let r = (|| -> Result<u64> {
+                engine::check_perp_action(&w.v, &w.pool, &day, &pos, &a)?;
+                engine::check_hedge_buy(&w.v, w.usdc, usdc_in)?;
+                w.usdc -= usdc_in;
+                *w.uu.get_mut(&DESK).unwrap() += usdc_in;
+                *w.us.get_mut(&DESK).unwrap() -= stock_out;
+                w.stock += stock_out;
+                engine::bought(&mut w.v, &w.pool, usdc_in, stock_out)?;
+                let book = w.perp_book_days(a, t);
+                let refs: Vec<&Day> = book.iter().collect();
+                w.stock -= stock_out;
+                w.perp_vault += stock_out as u128;
+                let d = perp::request_deposit(&mut w.pool, &mut day, &mut pos, &refs, stock_out, w.now)?;
+                engine::ledger_out(&mut w.v, stock_out)?;
+                engine::mirror_exits(&mut w.v, &pos);
+                Ok(d)
+            })();
+            w.days.insert(dn, day);
+            let d = r?;
+            w.ppos.insert((a, t), pos);
+            Ok(d)
         })
     }
 
@@ -707,6 +761,7 @@ impl World {
             self.vdays.values().filter(|d| !d.priced).fold((0, 0), |a, d| (a.0 + d.dep_usdc as u128, a.1 + d.dep_stock as u128));
         assert_eq!((du, ds), (v.pending_usdc as u128, v.pending_stock as u128));
         assert!(v.stock_ledger <= self.stock, "ledger {} > balance {}", v.stock_ledger, self.stock);
+        assert!(v.usdc_ledger <= self.usdc, "usdc ledger {} > balance {}", v.usdc_ledger, self.usdc);
         // the perp pool stays backed
         let held: u128 = self.pool.tiers.iter().map(|t| t.held).sum();
         assert!(self.perp_vault >= held + self.pool.dust);
@@ -780,6 +835,12 @@ fn configure_admin_only_and_bounded() {
     let a = key(ADMIN);
     assert_err!(engine::configure(&mut w.v, &a, Setting::TradeBound(1_001)), BadConfig);
     assert_err!(engine::configure(&mut w.v, &a, Setting::ExposureSlack(2_001)), BadConfig);
+    assert_err!(engine::configure(&mut w.v, &a, Setting::Turnover(MAX_TURNOVER_BPS + 1)), BadConfig);
+    assert_err!(engine::configure(&mut w.v, &key(KEEPER), Setting::Turnover(0)), NotAdmin);
+    assert_eq!(w.v.turnover_bps, DEFAULT_TURNOVER_BPS);
+    engine::configure(&mut w.v, &a, Setting::Turnover(MAX_TURNOVER_BPS)).unwrap();
+    engine::configure(&mut w.v, &a, Setting::Turnover(0)).unwrap();
+    assert_eq!(w.v.turnover_bps, 0);
     assert_err!(engine::configure(&mut w.v, &a, Setting::Keeper(Pubkey::default())), BadConfig);
     assert_err!(engine::configure(&mut w.v, &a, Setting::Desk(Pubkey::default())), BadConfig);
     assert_err!(engine::configure(&mut w.v, &a, Setting::Admin(Pubkey::default())), BadConfig);
@@ -960,12 +1021,12 @@ fn close_prices_every_open_day_up_to_the_latest_close_at_once() {
     assert_eq!((d3.nav, d3.total_shares), (d4.nav, d4.total_shares));
     assert_eq!(w.owed_of(ALICE), 250 * USD);
     assert_eq!(w.shares_of(BOB) * 3, w.shares_of(CAROL) * 2);
-    // sync_member books for clients (anyone); a second sync books nothing
-    let (sh, owed) = w.sync(ALICE).unwrap();
+    // sync_member books for clients (anyone); a second sync books nothing (and emits nothing)
+    let (sh, owed) = w.sync(ALICE).unwrap().unwrap();
     assert_eq!((sh, owed), (0, 250 * USD));
     assert_eq!(w.members[&ALICE].owed_usdc, 250 * USD);
-    assert_eq!(w.sync(ALICE).unwrap(), (0, 0));
-    assert_eq!(w.sync(BOB).unwrap().0, w.members[&BOB].shares);
+    assert_eq!(w.sync(ALICE).unwrap(), None);
+    assert_eq!(w.sync(BOB).unwrap().unwrap().0, w.members[&BOB].shares);
     w.check();
 }
 
@@ -1004,10 +1065,10 @@ fn stable_vault_full_cycle_is_price_neutral() {
     // the gap: users are out; the keeper buys 150 tokens at the last close and hedges them all
     w.at_gap(3);
     assert_perr!(w.pdep(P2, LONG2, TOK), UserWindowClosed);
-    assert_err!(w.buy(MALLORY, 15_000 * USD, 150 * TOK), NotKeeper);
-    w.buy(KEEPER, 15_000 * USD, 150 * TOK).unwrap();
     w.vcredit(); // the perp's permissionless credit opens the vault's position (the keeper pays the rent)
-    w.enter(KEEPER, 150 * TOK).unwrap();
+    assert_err!(w.hedge_buy(MALLORY, 15_000 * USD, 150 * TOK), NotKeeper);
+    assert_err!(w.buy(KEEPER, 15_000 * USD, 150 * TOK), WrongKind); // never loose stock: only into the hedge
+    w.hedge_buy(KEEPER, 15_000 * USD, 150 * TOK).unwrap();
     w.settle(3, val(100));
     w.vcredit();
     assert!((w.nav_true(val(100)) - 15_000e6).abs() < 2.0);
@@ -1080,9 +1141,8 @@ fn stock_vault_perp_enter_is_capped_at_1x() {
     s.settle(2, val(100));
     s.close().unwrap();
     s.at_gap(3);
-    s.buy(KEEPER, 1_000 * USD, 10 * TOK).unwrap();
     s.vcredit();
-    s.enter(KEEPER, 10 * TOK).unwrap();
+    s.hedge_buy(KEEPER, 1_000 * USD, 10 * TOK).unwrap();
     w.check();
     s.check();
 }
@@ -1109,6 +1169,7 @@ fn enter_guard_values_the_position_and_owed() {
     w.close().unwrap();
     assert_eq!(w.v.owed_usdc, 1_000 * USD);
     w.at_gap(5);
+    w.buy(KEEPER, 100 * USD, TOK).unwrap(); // some loose stock of its own to enter
     assert_err!(w.enter(KEEPER, 1), ExposureTooHigh); // already at 3x the remaining cash
     w.check();
 }
@@ -1117,7 +1178,7 @@ fn enter_guard_values_the_position_and_owed() {
 
 #[test]
 fn trade_price_bound_owed_and_desk() {
-    let mut w = opened(KIND_STABLE, 0, 0);
+    let mut w = opened(KIND_STOCK, 0, 0);
     w.at_member(2);
     w.dep(ALICE, 10_000 * USD, 0).unwrap();
     w.dep(BOB, 10_000 * USD, 0).unwrap();
@@ -1131,7 +1192,7 @@ fn trade_price_bound_owed_and_desk() {
     // sell: at least last close − 3 %
     assert_err!(w.sell(KEEPER, 10 * TOK, 970 * USD - 1), PriceOutOfBound);
     w.sell(KEEPER, 5 * TOK, 485 * USD).unwrap();
-    assert_err!(w.sell(KEEPER, 6 * TOK, 600 * USD), MathOverflow); // more than it holds: the token program refuses
+    assert_err!(w.sell(KEEPER, 6 * TOK, 600 * USD), NotOwnStock); // more than it holds
     assert_err!(w.sell(DESK, TOK, 100 * USD), NotKeeper);
     w.settle(3, val(100));
     // a buy may not dig into owed USDC
@@ -1166,7 +1227,7 @@ fn trade_needs_a_close() {
 
 #[test]
 fn claims_never_use_pending_deposits_usdc() {
-    let mut w = opened(KIND_STABLE, 0, 0);
+    let mut w = opened(KIND_STOCK, 0, 0);
     w.at_member(2);
     w.dep(ALICE, 1_000 * USD, 0).unwrap();
     w.settle(2, val(100));
@@ -1226,9 +1287,8 @@ fn with_filled_exit(into_vault: bool) -> (World, u64, u64) {
     w.settle(2, val(100));
     w.close().unwrap();
     w.at_gap(3);
-    w.buy(KEEPER, 1_000 * USD, 10 * TOK).unwrap();
     w.vcredit();
-    w.enter(KEEPER, 10 * TOK).unwrap();
+    w.hedge_buy(KEEPER, 1_000 * USD, 10 * TOK).unwrap();
     w.settle(3, val(100));
     w.vcredit();
     w.at_member(4);
@@ -1252,6 +1312,7 @@ fn exit_claimed_elsewhere_blocks_close_until_swept_and_resolved() {
     assert_eq!(tok, 10 * TOK);
     assert_eq!(w.vpos().unwrap().n_exits, 0);
     assert_err!(w.close(), ExitClaimedElsewhere);
+    assert_err!(w.vclaim(d), ExitClaimedElsewhere); // the vault's own claim path cannot drop the record either
     // the keeper's perp actions are blocked too
     w.at_gap(5);
     assert_err!(w.enter(KEEPER, 1), ExitClaimedElsewhere);
@@ -1337,9 +1398,8 @@ fn vault_claim_path_and_record() {
     w.settle(2, val(100));
     w.close().unwrap();
     w.at_gap(3);
-    w.buy(KEEPER, 1_000 * USD, 10 * TOK).unwrap();
     w.vcredit();
-    w.enter(KEEPER, 10 * TOK).unwrap();
+    w.hedge_buy(KEEPER, 1_000 * USD, 10 * TOK).unwrap();
     w.settle(3, val(100));
     w.vcredit();
     w.at_gap(4);
@@ -1349,7 +1409,7 @@ fn vault_claim_path_and_record() {
     assert_eq!((w.v.n_pexits, w.v.pexits[0].day, w.v.pexits[0].red), (1, 4, 3 * one));
     assert_perr!(w.vclaim(4), NotSettled);
     w.settle(4, val(100));
-    assert_perr!(w.vclaim(5), NothingToClaim);
+    assert_err!(w.vclaim(5), UnknownExit); // no such exit: refused before the perp is called
     let pos = w.vpos().unwrap();
     let s4 = w.days[&4].clone();
     assert_err!(engine::resolve_exit(&mut w.v.clone(), &pos, &s4, 4, w.stock), ExitNotClaimed); // still claimable
@@ -1402,27 +1462,27 @@ fn too_many_open_days() {
 
 #[test]
 fn keeper_perp_actions_need_every_earlier_day_closed() {
-    let mut w = opened(KIND_STABLE, 0, 0);
+    let mut w = opened(KIND_STOCK, 0, 0);
     w.at_member(2);
-    w.dep(ALICE, 1_000 * USD, 0).unwrap();
+    w.dep(ALICE, 1_000 * USD, 10 * TOK).unwrap();
     w.at_gap(2);
     w.dep(BOB, 1_000 * USD, 0).unwrap(); // day 3
     w.vcredit();
     w.settle(2, val(100));
-    // day 3's perp window: vault day 2 is still open (not closed) → no perp action into day 3
+    // day 3's perp window: vault day 2 is settled (priceable) but still open → no perp action into day 3
     w.at_gap(3);
-    w.buy(KEEPER, 1_000 * USD, 10 * TOK).unwrap(); // trades are fine
     assert_err!(w.enter(KEEPER, TOK), EarlierDayOpen);
     assert_err!(w.exit(KEEPER, 1), EarlierDayOpen);
-    assert_err!(w.cancel(KEEPER, 0), EarlierDayOpen);
+    assert_err!(w.cancel(ADMIN, 0), EarlierDayOpen);
     w.close().unwrap(); // prices day 2 (day 3 stays open: ≤ cur is fine)
     w.enter(KEEPER, TOK).unwrap();
     assert_err!(w.enter(MALLORY, TOK), NotKeeper);
     assert_err!(w.exit(MALLORY, 1), NotKeeper);
-    assert_err!(w.cancel(MALLORY, 0), NotKeeper);
-    // cancel takes the entry back into the vault's stock account
+    assert_err!(w.cancel(MALLORY, 0), NotAdmin);
+    assert_err!(w.cancel(KEEPER, 0), NotAdmin); // the keeper never takes an entry back (each cancel keeps a fee)
+    // the admin's emergency cancel takes the entry back into the vault's stock account
     let s0 = w.stock;
-    assert_eq!(w.cancel(KEEPER, 0).unwrap(), TOK);
+    assert_eq!(w.cancel(ADMIN, 0).unwrap(), TOK);
     assert_eq!(w.stock, s0 + TOK);
     // an entry that is filled but not credited blocks the close; credit is permissionless
     w.enter(KEEPER, 2 * TOK).unwrap();
@@ -1448,9 +1508,8 @@ fn treasury_stable_vault_enters_fee_free_and_counts_fee_shares() {
     w.at_member(3);
     w.pdep(P1, LONG2, 100 * TOK).unwrap(); // pays 0.1 % = 0.1 token
     w.at_gap(3);
-    w.buy(KEEPER, 1_000 * USD, 10 * TOK).unwrap();
     w.vcredit();
-    w.enter(KEEPER, 10 * TOK).unwrap();
+    w.hedge_buy(KEEPER, 1_000 * USD, 10 * TOK).unwrap();
     w.settle(3, val(100));
     // the vault's 10 tokens went in fee-free (the treasury's bucket), P1's 100 paid the fee
     let b = w.days[&3].batches[HEDGE as usize];
@@ -1517,8 +1576,12 @@ fn insolvent_vault_refuses_to_price_even_with_no_shares() {
     w.settle(4, val(98)); // the stock fell before the keeper sold: $980 for $1,000 owed
     assert_err!(w.close(), Insolvent);
     assert_err!(w.claim(ALICE), NotYetLiquid); // bob's USDC is not used for alice
-    // the admin tops the vault up by $20: pricing goes on, bob gets $1,000 of shares
-    w.usdc += 20 * USD;
+    // USDC sent straight to the vault's account is not on its books: still insolvent
+    w.gift_usdc(20 * USD);
+    assert_err!(w.close(), Insolvent);
+    // the admin's top_up (only the admin): pricing goes on, bob gets $1,000 of shares
+    assert_err!(w.top_up(KEEPER, 20 * USD), NotAdmin);
+    w.top_up(ADMIN, 20 * USD).unwrap();
     w.close().unwrap();
     assert_eq!(w.shares_of(BOB), 1_000 * USD as u128 * INITIAL_SHARES);
     w.check();
@@ -1563,7 +1626,7 @@ fn extremes_never_panic() {
         w.settle(3, 1);
         let _ = w.close();
         let _ = w.claim(BOB);
-        let _ = engine::enter_guard(&w.v, &w.pool, &w.new_pos(auth_key(kind), w.tier()), u64::MAX, u64::MAX);
+        let _ = engine::enter_guard(&w.v, &w.pool, &w.new_pos(auth_key(kind), w.tier()), u64::MAX, u64::MAX, u64::MAX);
         let _ = engine::check_buy_price(&w.v, &w.pool, u64::MAX, u64::MAX);
         let _ = engine::check_sell_price(&w.v, &w.pool, u64::MAX, u64::MAX);
         w.check();
@@ -1677,15 +1740,27 @@ fn fuzz_members_keeper_and_closes() {
             if rng.next() % 2 == 0 {
                 let _ = w.close(); // may have something to price, may not
             }
+            if w.vpos().is_none() {
+                w.vcredit();
+            }
             let k = rng.next();
             let bound = w.v.trade_bound_bps as u64;
             let res: Result<()> = match k % 5 {
                 0 | 1 => {
-                    // buy with some free USDC at a random price inside the bound
-                    let free = w.usdc.saturating_sub(w.v.owed_usdc);
+                    // buy with some of its own USDC at a random price inside the bound (the stable vault: into its
+                    // hedge, in the same instruction)
+                    let free = (w.usdc.min(w.v.usdc_ledger) as u128).saturating_sub(w.v.owed_usdc as u128 + w.v.pending_usdc as u128) as u64;
                     let spend = rng.below(free / 2 + 1);
                     let out = w.tok_for(spend) * (10_000 - rng.below(bound + 1)) / 10_000 + 1;
-                    if spend == 0 { Ok(()) } else { w.buy(KEEPER, spend, out) }
+                    if spend == 0 {
+                        Ok(())
+                    } else if kind == KIND_STABLE {
+                        let r = w.hedge_buy(KEEPER, spend, out).map(|_| ());
+                        tick("hedge buy", r.is_ok());
+                        r
+                    } else {
+                        w.buy(KEEPER, spend, out)
+                    }
                 }
                 2 => {
                     let amt = rng.below(w.stock / 2 + 1);
@@ -1696,23 +1771,26 @@ fn fuzz_members_keeper_and_closes() {
             };
             tick("trade", res.is_ok() && k % 5 < 3);
             tick("trade refused (price)", is_verr(&res, VaultError::PriceOutOfBound));
-            assert!(allowed(&res, &[VaultError::SpendsOwed, VaultError::PriceOutOfBound, VaultError::NoPrice], &[]), "seed {seed} day {day} trade: {res:?}");
-            if w.vpos().is_none() {
-                w.vcredit();
-            }
+            tick("trade refused (turnover)", is_verr(&res, VaultError::TurnoverCap));
+            assert!(
+                allowed(&res, &[VaultError::SpendsOwed, VaultError::PriceOutOfBound, VaultError::NoPrice, VaultError::TurnoverCap, VaultError::EarlierDayOpen], &[PerpError::TooManyPending]),
+                "seed {seed} day {day} trade: {res:?}"
+            );
             let p = rng.next();
-            let res: Result<()> = match p % 4 {
+            let res: Result<()> = match p % 5 {
                 0 | 1 => {
-                    let amt = 1 + rng.below(w.stock + 1);
-                    let r = w.enter(KEEPER, amt.min(w.stock.max(1))).map(|_| ());
+                    let own = w.stock.min(w.v.stock_ledger).saturating_sub(w.v.pending_stock);
+                    let amt = 1 + rng.below(own + 1);
+                    let r = w.enter(KEEPER, amt.min(own.max(1))).map(|_| ());
                     if r.is_ok() && kind == KIND_STOCK {
-                        // invariant 5, recomputed: Long 2x tokens (booked + unbooked) ≤ (USDC − owed) × (1 + slack)
+                        // invariant 5, recomputed: Long 2x tokens (booked + unbooked) ≤ own USDC × (1 + slack), own
+                        // USDC = what the books hold − owed − members' pending deposits
                         let pos = w.vpos().unwrap();
                         let t = w.pool.tiers[w.tier() as usize];
                         let booked = if pos.gen == t.gen && t.shares != 0 { pos.shares as f64 * t.held as f64 / t.shares as f64 } else { 0.0 };
                         let unb: f64 = pos.entries[..pos.n_entries as usize].iter().map(|e| e.dep as f64).sum();
                         let exposure = (booked + unb) * px(w.pool.last_value);
-                        let cash = (w.usdc as f64 - w.v.owed_usdc as f64).max(0.0);
+                        let cash = (w.usdc.min(w.v.usdc_ledger) as f64 - w.v.owed_usdc as f64 - w.v.pending_usdc as f64).max(0.0);
                         assert!(exposure <= cash * 1.05 + 1.0, "seed {seed} day {day}: 1x broken {exposure} vs {cash}");
                     }
                     r
@@ -1721,12 +1799,18 @@ fn fuzz_members_keeper_and_closes() {
                     let have = w.vpos().map(|p| p.shares).unwrap_or(0);
                     if have == 0 { Ok(()) } else { w.exit(KEEPER, 1 + rng.next() as u128 % have).map(|_| ()) }
                 }
-                _ => w.cancel(KEEPER, rng.below(TOK)).map(|_| ()),
+                3 => {
+                    // the keeper may not take an entry back (F-D); the admin may, in an emergency
+                    assert!(is_verr(&w.cancel(KEEPER, 0), VaultError::NotAdmin));
+                    w.cancel(ADMIN, rng.below(TOK)).map(|_| ())
+                }
+                _ => Ok(()),
             };
-            tick(["perp enter", "perp enter", "perp exit", "perp cancel"][(p % 4) as usize], res.is_ok());
+            tick(["perp enter", "perp enter", "perp exit", "perp cancel", "-"][(p % 5) as usize], res.is_ok() && p % 5 < 4);
             tick("perp enter refused (1x)", is_verr(&res, VaultError::ExposureTooHigh));
+            tick("perp enter refused (not own stock)", is_verr(&res, VaultError::NotOwnStock));
             assert!(
-                allowed(&res, &[VaultError::EarlierDayOpen, VaultError::ExposureTooHigh, VaultError::MathOverflow], &[PerpError::NothingToCancel, PerpError::TooManyPending, PerpError::InsufficientShares, PerpError::Zero]),
+                allowed(&res, &[VaultError::EarlierDayOpen, VaultError::ExposureTooHigh, VaultError::NotOwnStock], &[PerpError::NothingToCancel, PerpError::TooManyPending, PerpError::InsufficientShares, PerpError::Zero]),
                 "seed {seed} day {day} perp action: {res:?}"
             );
             w.check();
@@ -1787,7 +1871,7 @@ fn fuzz_members_keeper_and_closes() {
                 tick("insolvent → top-up", true);
                 // an admin top-up (only possible when every share was redeemed into owed USDC before a fall)
                 let top = (-w.nav_true(value)).max(0.0) as u64 + 10 * USD;
-                w.usdc += top;
+                w.top_up(ADMIN, top).unwrap();
                 donated += top as u128;
                 w.close().unwrap();
             } else {
@@ -1809,7 +1893,7 @@ fn fuzz_members_keeper_and_closes() {
             w.at_gap(d);
             let _ = w.close();
             if let Some(p) = w.vpos() {
-                let _ = w.cancel(KEEPER, 0);
+                let _ = w.cancel(ADMIN, 0);
                 if p.shares != 0 {
                     let _ = w.exit(KEEPER, p.shares);
                 }
@@ -1823,7 +1907,7 @@ fn fuzz_members_keeper_and_closes() {
             let r = w.close();
             if is_verr(&r, VaultError::Insolvent) {
                 let top = (-w.nav_true(value)).max(0.0) as u64 + 10 * USD;
-                w.usdc += top;
+                w.top_up(ADMIN, top).unwrap();
                 donated += top as u128;
                 w.close().unwrap();
             }
@@ -1858,8 +1942,11 @@ fn fuzz_members_keeper_and_closes() {
     }
     println!("fuzz activity: {n:?}");
     for (k, min) in [("deposit", 2_000), ("withdraw", 500), ("claim", 100), ("close", 1_000), ("trade", 500), ("perp enter", 300),
-        ("perp exit", 100), ("exit claimed elsewhere", 10), ("perp enter refused (1x)", 10), ("seed fully unwound", 120)]
+        ("perp exit", 100), ("exit claimed elsewhere", 10), ("perp enter refused (1x)", 10), ("seed fully unwound", 120),
+        ("hedge buy", 100), ("perp cancel", 50)]
     {
         assert!(n.get(k).copied().unwrap_or(0) >= min, "fuzz did too little {k}: {:?}", n.get(k));
     }
 }
+
+mod audit;

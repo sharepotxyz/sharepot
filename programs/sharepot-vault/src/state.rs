@@ -21,6 +21,17 @@ pub const MAX_USD: u128 = 1_000_000_000_000_000_000; // 1e18
 /// A close where the share price has fallen below 1/MAX_SHARES_PER_UNIT USDC raw units per share (a 1e12-fold fall
 /// from INITIAL_SHARES) is refused as `Insolvent`, so share counts cannot inflate without bound.
 pub const MAX_SHARES_PER_UNIT: u128 = 1_000_000_000_000_000_000; // 1e18
+/// Virtual holder in every pricing (as ERC-4626's virtual shares/assets): entries get dep × (ts + VS) / (nav + VA)
+/// shares, exits get red × (nav + VA) / (ts + VS) USDC. VS / VA = INITIAL_SHARES, so an empty vault prices as before.
+/// It makes "the next depositor gets ~0 shares" cost about VS / VA = 1e6 times the deposit in value given to the
+/// vault (donations into the token accounts do not count at all: NAV reads the ledgers), and it keeps at most
+/// (share price / initial price − 1) raw USDC units of the members' NAV (dust that stays in the vault).
+pub const VIRTUAL_SHARES: u128 = INITIAL_SHARES;
+pub const VIRTUAL_USD: u128 = 1;
+/// Desk trades of one perp day (between two settled/skipped perp days) may move at most
+/// last_nav × turnover_bps / 10_000 + the USD value of the member flows priced at that day's close (USDC side).
+pub const DEFAULT_TURNOVER_BPS: u16 = 10_000;
+pub const MAX_TURNOVER_BPS: u16 = 20_000;
 
 /// An exit the vault queued in its perp position, mirrored here so that an exit claimed by someone else (into a
 /// token account of the Authority other than `stock_account`) is noticed and accounted for (see `resolve_exit`).
@@ -78,6 +89,18 @@ pub struct Vault {
     pub stock_ledger: u64,
     pub n_pexits: u8,
     pub pexits: [PerpExit; MAX_PEXITS],
+    // ---- added 2026-12-03 (pre-launch audit) ----
+    /// USDC in `usdc_account` the vault can explain (every movement through this program, measured). NAV, claims
+    /// and trades read min(usdc_ledger, balance): USDC sent straight to the account is ignored (dust).
+    pub usdc_ledger: u64,
+    /// Turnover cap on desk trades (≤ MAX_TURNOVER_BPS, default DEFAULT_TURNOVER_BPS).
+    pub turnover_bps: u16,
+    /// The perp day (`pool.last_settled` when counting started) that `turnover_used` belongs to.
+    pub turnover_day: u64,
+    /// USDC notional of the desk trades (trade, hedge_buy) since `turnover_day` became the pool's last settled day.
+    pub turnover_used: u64,
+    /// USD value of the member flows priced by the last close_day (Σ dep_usd + Σ usdc_out), at `last_priced_day`.
+    pub last_flow_usd: u64,
 }
 
 /// One per vault and perp day that received a request.

@@ -12,7 +12,7 @@ import {
   createInitializeMintInstruction, createInitializeMetadataPointerInstruction, createInitializePermanentDelegateInstruction,
   createInitializeDefaultAccountStateInstruction, createInitializeScaledUiAmountConfigInstruction,
   createInitializePausableConfigInstruction, createInitializeTransferHookInstruction, getAssociatedTokenAddressSync,
-  createAssociatedTokenAccountIdempotentInstruction, createMintToInstruction, createMint,
+  createAssociatedTokenAccountIdempotentInstruction, createMintToInstruction, createMint, createTransferInstruction,
 } from "@solana/spl-token";
 import { assert } from "chai";
 import { SharepotPerp } from "../target/types/sharepot_perp";
@@ -221,12 +221,13 @@ describe("sharepot-vault: stable and stock vaults on the perp pool", () => {
       vault: vaultPda(kind), keeper: signer.publicKey, authority: authPda(kind), perpPool: pool, day: dayPda(day),
       position: posPda(authPda(kind), tierOf(kind)), perpProgram: perp.programId,
     }).remainingAccounts(await bookDays(authPda(kind), tierOf(kind))).signers([signer]).rpc();
-  const perpCancel = (kind: number, amount: number, day: number, signer = keeper) =>
+  /** perp_cancel: the vault admin's (emergencies), never the keeper's. */
+  const perpCancel = (kind: number, amount: number, day: number, signer: Keypair = admin) =>
     vp.methods.perpCancel(new BN(amount)).accountsPartial({
-      vault: vaultPda(kind), keeper: signer.publicKey, authority: authPda(kind), perpPool: pool, day: dayPda(day),
+      vault: vaultPda(kind), admin: signer.publicKey, authority: authPda(kind), perpPool: pool, day: dayPda(day),
       position: posPda(authPda(kind), tierOf(kind)), perpVault, stockMint: stock, stockAccount: stockAcc(kind),
       stockTokenProgram: T22, perpProgram: perp.programId,
-    }).signers([signer]).rpc();
+    }).signers(signer === admin ? [] : [signer]).rpc();
   const perpClaim = async (kind: number, dayNo: number, settledDay: number) =>
     asMallory(vp.methods.perpClaim(new BN(dayNo)).accountsPartial({
       vault: vaultPda(kind), authority: authPda(kind), perpPool: pool, position: posPda(authPda(kind), tierOf(kind)),
@@ -238,6 +239,35 @@ describe("sharepot-vault: stable and stock vaults on the perp pool", () => {
       usdcMint: usdc, stockMint: stock, usdcAccount: usdcAcc(kind), stockAccount: stockAcc(kind),
       deskUsdc: uAta[nameOf(d)], deskStock: sAta[nameOf(d)], usdcTokenProgram: TCL, stockTokenProgram: T22,
     }).signers(k.publicKey.equals(d.publicKey) ? [k] : [k, d]).rpc();
+  /** Stable vault: buys from the desk and enters exactly what arrived into the hedge for `day`, in one instruction. */
+  const hedgeBuy = async (kind: number, usdcIn: number, stockOut: number, day: number, k = keeper, d = desk) =>
+    vp.methods.hedgeBuy(new BN(usdcIn), new BN(stockOut)).accountsPartial({
+      vault: vaultPda(kind), keeper: k.publicKey, desk: d.publicKey, authority: authPda(kind), perpPool: pool, day: dayPda(day),
+      position: posPda(authPda(kind), tierOf(kind)), perpVault, usdcMint: usdc, stockMint: stock, usdcAccount: usdcAcc(kind),
+      stockAccount: stockAcc(kind), deskUsdc: uAta[nameOf(d)], deskStock: sAta[nameOf(d)], usdcTokenProgram: TCL,
+      stockTokenProgram: T22, systemProgram: SystemProgram.programId, perpProgram: perp.programId,
+    }).remainingAccounts(await bookDays(authPda(kind), tierOf(kind))).signers(k.publicKey.equals(d.publicKey) ? [k] : [k, d]).rpc();
+  const topUp = (kind: number, amount: number, signer: Keypair = admin) =>
+    vp.methods.topUp(new BN(amount)).accountsPartial({
+      vault: vaultPda(kind), admin: signer.publicKey, usdcMint: usdc, usdcAccount: usdcAcc(kind), adminUsdc: uAta[nameOf(signer)], usdcTokenProgram: TCL,
+    }).signers(signer === admin ? [] : [signer]).rpc();
+  /** The vault's own USDC (its books, net of owed and of pending deposits). */
+  const ownUsdc = async (kind: number) => {
+    const v = await fetchVault(kind);
+    return Math.min(v.usdcLedger.toNumber(), await usdcBal(usdcAcc(kind))) - v.owedUsdc.toNumber() - v.pendingUsdc.toNumber();
+  };
+  /** The confirmed transaction's vault events (names) and compute units. */
+  const txOf = async (sig: string) => {
+    for (let i = 0; i < 60; i++) {
+      const tx = await conn.getTransaction(sig, { commitment: "confirmed", maxSupportedTransactionVersion: 0 });
+      if (tx) {
+        const names = [...new anchor.EventParser(vp.programId, vp.coder).parseLogs(tx.meta!.logMessages ?? [])].map((e) => e.name);
+        return { names, cu: tx.meta!.computeUnitsConsumed ?? 0 };
+      }
+      await wallSleep(250);
+    }
+    throw new Error(`transaction ${sig} not confirmed`);
+  };
   const vconfigure = (kind: number, change: any, signer = admin) =>
     vp.methods.configure(change).accountsPartial({ vault: vaultPda(kind), signer: signer.publicKey }).signers(signer === admin ? [] : [signer]).rpc();
   const shares = async (kind: number, o: PublicKey) => (await fetchMember(kind, o)).shares as BN;
@@ -272,12 +302,14 @@ describe("sharepot-vault: stable and stock vaults on the perp pool", () => {
     const v = await fetchVault(STABLE);
     assert.ok(v.perpPool.equals(pool) && v.stockMint.equals(stock) && v.usdcMint.equals(usdc));
     assert.ok(v.usdcAccount.equals(usdcAcc(STABLE)) && v.stockAccount.equals(stockAcc(STABLE)));
-    assert.deepEqual([v.kind, v.tier, v.usdcDecimals, v.stockDecimals, v.tradeBoundBps, v.exposureSlackBps], [0, HEDGE, 6, 8, 300, 500]);
+    assert.deepEqual([v.kind, v.tier, v.usdcDecimals, v.stockDecimals, v.tradeBoundBps, v.exposureSlackBps, v.turnoverBps], [0, HEDGE, 6, 8, 300, 500, 10_000]);
     // both token accounts belong to the Authority PDA
     assert.ok((await getAccount(conn, usdcAcc(STABLE), "processed", TCL)).owner.equals(authPda(STABLE)));
     assert.ok((await getAccount(conn, stockAcc(STOCK), "processed", T22)).owner.equals(authPda(STOCK)));
     await expectErr(vconfigure(STABLE, { tradeBound: { 0: 1001 } }), "BadConfig");
     await expectErr(vconfigure(STABLE, { exposureSlack: { 0: 2001 } }), "BadConfig");
+    await expectErr(vconfigure(STABLE, { turnover: { 0: 20_001 } }), "BadConfig");
+    await expectErr(vconfigure(STABLE, { turnover: { 0: 5_000 } }, keeper), "NotAdmin");
     await expectErr(vconfigure(STABLE, { paused: { 0: true } }, mallory), "NotAdmin");
     // the perp admin gives the users a lead and lets the two vault Authorities request until the cutoff
     await expectErr(perp.methods.configure({ userLead: { 0: new BN(LEAD) } } as any).accountsPartial({ pool, signer: operator.publicKey }).signers([operator]).rpc(), "NotAdmin");
@@ -298,6 +330,7 @@ describe("sharepot-vault: stable and stock vaults on the perp pool", () => {
     }).signers([alice]).rpc(), "AccountNotInitialized"); // no perp day 1 yet
     d1 = await nextDay(12);
     await expectErr(deposit(STABLE, alice, 10 * USD, T, d1), "StockIntoStable");
+    await expectErr(deposit(STOCK, bob, 10 * USD, T, d1), "NoPrice"); // no close yet: stock has no price
     await expectErr(deposit(STABLE, alice, USD - 1, 0, d1), "TooSmall");
     const a0 = await usdcBal(uAta.alice);
     await deposit(STABLE, alice, 10_000 * USD, 0, d1);
@@ -315,19 +348,14 @@ describe("sharepot-vault: stable and stock vaults on the perp pool", () => {
     assert.equal(v.nOpen, 0);
   });
 
-  it("day 2: users are refused in the lead window, members go to the next day; the keeper buys and hedges in the gap", async () => {
+  it("day 2: users are refused in the lead window, members go to the next day; the keeper buys into the hedge in the gap", async () => {
     d2 = await nextDay(25);
     d3 = await schedule((await fetchDay(d2)).cutoff.toNumber() + 45);
     await perpDeposit(p1, LONG2, 200 * T, d2); // a long 2x user: will match the vault's hedge
-    // trades (any time): keeper and the vault's desk both sign, at most 3 % from the last close
-    await expectErr(trade(STABLE, true, 10_000 * USD, 100 * T, mallory, desk), "NotKeeper");
-    await expectErr(trade(STABLE, true, 10_000 * USD, 100 * T, keeper, mallory), "NotDesk");
-    await expectErr(trade(STABLE, true, 10_000 * USD, 97 * T), "PriceOutOfBound"); // $103.09 a token
-    await trade(STABLE, true, 10_000 * USD, 100 * T);
-    assert.equal(await balOf(stockAcc(STABLE)), 100 * T);
-    assert.equal((await fetchVault(STABLE)).stockLedger.toNumber(), 100 * T);
+    // the stable vault never holds loose stock it bought: no trade(buy), only hedge_buy
+    await expectErr(trade(STABLE, true, 10_000 * USD, 100 * T), "WrongKind");
     // the perp's permissionless credit opens the vault's position (the keeper pays the rent, not the Authority)
-    await expectErr(perpEnter(STABLE, 100 * T, d2), "AccountNotInitialized");
+    await expectErr(hedgeBuy(STABLE, 10_000 * USD, 100 * T, d2), "AccountNotInitialized");
     await vcredit(STABLE);
     await gap(d2);
     // the perp: ordinary users are out until the close
@@ -336,10 +364,22 @@ describe("sharepot-vault: stable and stock vaults on the perp pool", () => {
     await expectErr(deposit(STABLE, carol, 5 * USD, 0, d2), "WrongDay");
     await deposit(STABLE, carol, 5 * USD, 0, d3);
     assert.equal((await fetchVday(STABLE, d3)).depUsdc.toNumber(), 5 * USD);
-    await expectErr(perpEnter(STABLE, 100 * T, d2, mallory), "NotKeeper");
-    await perpEnter(STABLE, 100 * T, d2); // a registered vault: taken in the gap
-    assert.equal(await balOf(stockAcc(STABLE)), 0);
-    assert.equal((await fetchVault(STABLE)).stockLedger.toNumber(), 0);
+    // keeper and the vault's desk both sign, at most 3 % from the last close, only the vault's own USDC (carol's $5
+    // is pending: not the vault's), into the hedge for day 2's close — a registered vault is taken in the gap
+    await expectErr(hedgeBuy(STABLE, 10_000 * USD, 100 * T, d2, mallory, desk), "NotKeeper");
+    await expectErr(hedgeBuy(STABLE, 10_000 * USD, 100 * T, d2, keeper, mallory), "NotDesk");
+    await expectErr(hedgeBuy(STABLE, 10_000 * USD, 97 * T, d2), "PriceOutOfBound"); // $103.09 a token
+    await expectErr(hedgeBuy(STABLE, 10_000 * USD + 1, 101 * T, d2), "SpendsOwed");
+    const sig = await hedgeBuy(STABLE, 10_000 * USD, 100 * T, d2);
+    const { names, cu } = await txOf(sig);
+    assert.deepEqual(names.filter((n) => n === "traded" || n === "perpEntered"), ["traded", "perpEntered"]);
+    console.log(`      hedge_buy used ${cu} compute units`);
+    assert.equal(await balOf(stockAcc(STABLE)), 0); // straight into the hedge: no loose stock
+    const v = await fetchVault(STABLE);
+    assert.deepEqual([v.stockLedger.toNumber(), v.usdcLedger.toNumber(), v.turnoverUsed.toNumber()], [0, 5 * USD, 10_000 * USD]);
+    const pos = (await fetchVpos(STABLE))!;
+    assert.deepEqual([pos.nEntries, pos.entries[0].day.toNumber(), pos.entries[0].dep.toNumber()], [1, d2, 100 * T]);
+    await expectErr(perpEnter(STABLE, T, d2, mallory), "NotKeeper");
     await settle(d2, V(100));
     // the vault's filled entry must be credited before any close
     await expectErr(closeDay(STABLE, { days: [] }), "EntryUnbooked");
@@ -394,8 +434,8 @@ describe("sharepot-vault: stable and stock vaults on the perp pool", () => {
     assert.isBelow(owed, 10_050 * USD);
     // not liquid yet: the vault holds stock (and carol's few priced dollars)
     await expectErr(claim(STABLE, alice.publicKey, uAta.alice), "NotYetLiquid");
-    // a buy may not spend what alice is owed
-    await expectErr(trade(STABLE, true, 2 * USD, Math.floor(2 * T / 95)), "SpendsOwed");
+    // no buys into the stable vault but through its hedge; a hedge buy may not spend what alice is owed
+    await expectErr(trade(STABLE, true, 2 * USD, Math.floor(2 * T / 95)), "WrongKind");
     // sell at most 3 % below the last close ($95)
     const worth = Math.floor(got * 95 / 100);
     await expectErr(trade(STABLE, false, got, Math.floor(worth * 0.96)), "PriceOutOfBound");
@@ -434,9 +474,12 @@ describe("sharepot-vault: stable and stock vaults on the perp pool", () => {
     await expectErr(perpEnter(STOCK, 10_30 * T / 100, d), "ExposureTooHigh");
     await perpEnter(STOCK, 10 * T, d);
     await expectErr(perpEnter(STOCK, T / 2, d), "ExposureTooHigh"); // the unbooked entry counts
-    // the keeper may take part of it back before the cutoff; the refund lands in the vault
+    await expectErr(perpEnter(STOCK, 6 * T, d), "NotOwnStock"); // it has 5 tokens of its own left
+    // only the admin may take part of it back before the cutoff (each cancel keeps the perp's fee: a keeper
+    // looping enter + cancel could bleed the vault); the refund lands in the vault
     const s0 = await balOf(stockAcc(STOCK));
-    await expectErr(perpCancel(STOCK, T, d, mallory), "NotKeeper");
+    await expectErr(perpCancel(STOCK, T, d, mallory), "NotAdmin");
+    await expectErr(perpCancel(STOCK, T, d, keeper), "NotAdmin");
     await perpCancel(STOCK, T, d);
     assert.equal((await balOf(stockAcc(STOCK))) - s0, T);
     await settle(d, V(102));
@@ -455,6 +498,63 @@ describe("sharepot-vault: stable and stock vaults on the perp pool", () => {
     assert.approximately((await usdcBal(uAta.bob)) - b0, 505 * USD, USD / 20); // a quarter of $2,020 (± funding)
   });
 
+  it("stock vault: pending deposits are not the vault's to trade or enter; a gift is not NAV; the turnover cap; top_up", async () => {
+    const d = await nextDay(16);
+    await deposit(STOCK, bob, 0, 2 * T, d);
+    await deposit(STOCK, carol, 500 * USD, 0, d);
+    const v0 = await fetchVault(STOCK);
+    const ownStock = Math.min(v0.stockLedger.toNumber(), await balOf(stockAcc(STOCK))) - v0.pendingStock.toNumber();
+    await expectErr(perpEnter(STOCK, ownStock + 1, d), "NotOwnStock"); // bob's pending tokens are his
+    const own = await ownUsdc(STOCK);
+    await expectErr(trade(STOCK, true, own + 1, Math.floor((own + 1) * 100 / 102)), "SpendsOwed"); // carol's are hers
+    // mallory sends $1,000 straight to the vault's USDC account: not on its books, not spendable, not NAV
+    await provider.sendAndConfirm(new Transaction().add(
+      createTransferInstruction(uAta.mallory, usdcAcc(STOCK), mallory.publicKey, 1_000 * USD, [], TCL)), [mallory]);
+    assert.equal((await fetchVault(STOCK)).usdcLedger.toNumber(), v0.usdcLedger.toNumber());
+    assert.equal(await ownUsdc(STOCK), own);
+    await settle(d, V(102));
+    await vcredit(STOCK);
+    const v = await fetchVault(STOCK);
+    const held = v.usdcLedger.toNumber() + Math.min(v.stockLedger.toNumber(), await balOf(stockAcc(STOCK))) * 102 / 100;
+    const expectNav = held + (await vaultPerpTokens(STOCK)) * 102 / 100 - v.owedUsdc.toNumber() - v.pendingUsdc.toNumber() - v.pendingStock.toNumber() * 102 / 100;
+    await closeDay(STOCK);
+    const vd = await fetchVday(STOCK, d);
+    assert.approximately(vd.nav.toNumber(), expectNav, 3); // the gift is not in it
+    // turnover: with turnover_bps 0 only the flows priced at this close may be traded ($500 + 2 × $102)
+    const after = await fetchVault(STOCK);
+    assert.equal(after.lastFlowUsd.toNumber(), 704 * USD);
+    await vconfigure(STOCK, { turnover: { 0: 0 } });
+    const all = await ownUsdc(STOCK);
+    assert.isAbove(all, 704 * USD);
+    await expectErr(trade(STOCK, true, all, Math.floor(all * 100 / 102)), "TurnoverCap");
+    await trade(STOCK, true, 700 * USD, Math.floor(700 * USD * 100 / 102));
+    await expectErr(trade(STOCK, true, 5 * USD, Math.floor(5 * USD * 100 / 102)), "TurnoverCap");
+    await vconfigure(STOCK, { turnover: { 0: 10_000 } });
+    // top_up: the admin's only (it is how an insolvent vault is refilled); booked as the vault's own
+    await expectErr(topUp(STOCK, 10 * USD, mallory), "NotAdmin");
+    await topUp(STOCK, 10 * USD);
+    assert.equal((await fetchVault(STOCK)).usdcLedger.toNumber(), after.usdcLedger.toNumber() - 700 * USD + 10 * USD);
+  });
+
+  it("a skipped perp day: its requests are priced with the next settled close; the keeper still acts in that day's gap", async () => {
+    const s = await nextDay(10);
+    const n = await schedule((await fetchDay(s)).cutoff.toNumber() + 30);
+    await deposit(STOCK, carol, 50 * USD, 0, s);
+    await sleepUntil((await fetchDay(s)).cutoff.toNumber());
+    await perp.methods.skip().accountsPartial({ pool, day: dayPda(s), next: dayPda(n), signer: operator.publicKey }).signers([operator]).rpc();
+    assert.equal((await fetchDay(s)).state, 4);
+    await gap(n);
+    // before the fix this was EarlierDayOpen for the whole day (vault day s waits for n's close)
+    const sh = (await fetchVpos(STOCK))!.shares.divn(10);
+    await perpExit(STOCK, sh, n);
+    await settle(n, V(102));
+    await vcredit(STOCK);
+    await perpClaim(STOCK, n, n);
+    await closeDay(STOCK);
+    assert.equal((await fetchVday(STOCK, s)).pricedAtDay.toNumber(), n);
+    assert.ok((await fetchVday(STOCK, s)).priced);
+  });
+
   // ----------------------------------------------------------------------------------------------- refusals
 
   it("refusals: deposit while paused (withdraw still works), a non-latest close, a missing VaultDay", async () => {
@@ -464,12 +564,13 @@ describe("sharepot-vault: stable and stock vaults on the perp pool", () => {
     await withdraw(STABLE, carol, (await shares(STABLE, carol.publicKey)).divn(2), d); // allowed while paused
     await vconfigure(STABLE, { paused: { 0: false } });
     await deposit(STABLE, dave, 100 * USD, 0, d);
-    // the keeper hedges the vault's free USDC (dave's pending deposit included) at the last close ($102)
-    const free = (await usdcBal(usdcAcc(STABLE))) - (await fetchVault(STABLE)).owedUsdc.toNumber();
+    // the keeper hedges the vault's own USDC (not dave's pending deposit) at the last close ($102)
+    const free = await ownUsdc(STABLE);
+    assert.isAbove(free, USD);
     const tok = Math.floor(free * 100 / 102);
-    await trade(STABLE, true, free, tok);
     await gap(d);
-    await perpEnter(STABLE, tok, d);
+    await expectErr(hedgeBuy(STABLE, free + 100 * USD, Math.floor((free + 100 * USD) * 100 / 102), d), "SpendsOwed");
+    await hedgeBuy(STABLE, free, tok, d);
     await settle(d, V(100));
     await vcredit(STABLE);
     await expectErr(closeDay(STABLE, { s: d - 1 }), "NotLatestClose");
@@ -481,7 +582,7 @@ describe("sharepot-vault: stable and stock vaults on the perp pool", () => {
   // --------------------------------------------------------------------------------- an exit claimed outside
 
   it("an exit of the vault claimed outside it blocks the close until it is swept in and resolved", async () => {
-    // the stable vault still has 1 % of its hedge; dave asks to leave, the keeper exits it
+    // the stable vault still has a small hedge (carol's dollars); dave asks to leave, the keeper exits it
     const d = await nextDay(12);
     await syncMember(STABLE, dave.publicKey); // books his priced deposit (a client reads shares after booking)
     await withdraw(STABLE, dave, await shares(STABLE, dave.publicKey), d);
@@ -501,6 +602,7 @@ describe("sharepot-vault: stable and stock vaults on the perp pool", () => {
     const stray = await balOf(side);
     assert.isAbove(stray, 0);
     await expectErr(closeDay(STABLE), "ExitClaimedElsewhere");
+    await expectErr(perpClaim(STABLE, d, d), "ExitClaimedElsewhere"); // the vault's claim never drops it either
     const resolve = () => asMallory(vp.methods.resolveExit(new BN(d)).accountsPartial({
       vault: vaultPda(STABLE), authority: authPda(STABLE), position: posPda(authPda(STABLE), HEDGE), settledDay: dayPda(d), stockAccount: stockAcc(STABLE),
     }));
@@ -540,11 +642,10 @@ describe("sharepot-vault: stable and stock vaults on the perp pool", () => {
     await closeDay(STABLE);
     const e = await nextDay(14);
     await perpDeposit(p2, LONG2, 100 * T, e); // pays 0.1 % = 0.1 token at this close
-    const usd = (await usdcBal(usdcAcc(STABLE))) - (await fetchVault(STABLE)).owedUsdc.toNumber();
-    await trade(STABLE, true, usd, usd); // at $100 a raw stock unit costs a raw USDC unit
+    const usd = await ownUsdc(STABLE);
     await vcredit(STABLE);
     await gap(e);
-    await perpEnter(STABLE, usd, e);
+    await hedgeBuy(STABLE, usd, usd, e); // at $100 a raw stock unit costs a raw USDC unit
     await settle(e, V(100));
     const day = await fetchDay(e);
     // the vault's entry went into the treasury's fee-free bucket, whole
@@ -573,6 +674,17 @@ describe("sharepot-vault: stable and stock vaults on the perp pool", () => {
     await perpConfigure({ treasury: { 0: treasury.publicKey } } as any);
   });
 
+  it("sync_member books once; with nothing to book it changes nothing and emits nothing", async () => {
+    const s1 = await syncMember(STABLE, bob.publicKey); // bob's $10 of the last close: priced, not booked yet
+    assert.include((await txOf(s1)).names, "memberSynced");
+    const m1 = JSON.stringify(await fetchMember(STABLE, bob.publicKey));
+    for (let i = 0; i < 2; i++) {
+      const s2 = await syncMember(STABLE, bob.publicKey);
+      assert.notInclude((await txOf(s2)).names, "memberSynced");
+    }
+    assert.equal(JSON.stringify(await fetchMember(STABLE, bob.publicKey)), m1);
+  });
+
   it("the vault's books add up: pending, owed and shares match the members", async () => {
     for (const kind of [STABLE, STOCK]) {
       const v = await fetchVault(kind);
@@ -588,6 +700,7 @@ describe("sharepot-vault: stable and stock vaults on the perp pool", () => {
       assert.ok(sum.lte(v.totalShares), `shares ${sum} > total ${v.totalShares}`);
       assert.ok(owed.lte(v.owedUsdc), `owed ${owed} > vault owed ${v.owedUsdc}`);
       assert.isAtMost(v.stockLedger.toNumber(), await balOf(stockAcc(kind)));
+      assert.isAtMost(v.usdcLedger.toNumber(), await usdcBal(usdcAcc(kind)));
     }
   });
 });

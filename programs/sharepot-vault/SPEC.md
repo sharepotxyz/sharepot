@@ -1,7 +1,8 @@
 # SharePot Vaults on Solana — program spec (sharepot-vault)
 
 Status: implemented 2026-12-03 (`programs/sharepot-vault`); this text is updated to what was built — every change
-from the first version is listed, with its reason, under "Deviations" at the end. Program id `6ijx8wEhvUx9DymkaWMe77DH9o4UjDpeQD2RWymL9MGd`
+from the first version is listed, with its reason, under "Deviations" at the end (9–17: the pre-launch audit of
+2026-12-02, `/root/ops/audit/sharepot-solana/20261202-2137`). Program id `6ijx8wEhvUx9DymkaWMe77DH9o4UjDpeQD2RWymL9MGd`
 (keypair `/root/stocklana/secrets/sharepot-vault-program.json`, never print it).
 
 ## Why
@@ -46,6 +47,13 @@ tier, and the desk at a bounded price. It can never send anything anywhere else.
     measured); what the account holds above it arrived from outside (a perp claim made directly, a sweep, a gift)
   - `pexits: [PerpExit; 8]`, `n_pexits: u8` — a mirror of the exits in the vault's perp position
     (`{day, red, red_gen, exempt}`), copied after every perp request; see `perp_claim` / `resolve_exit`
+  - `usdc_ledger: u64` — USDC in `usdc_account` the vault can explain (deposits, claims, trades, top-ups, measured).
+    The vault's **books**: `usdc_held = min(usdc_ledger, usdc_balance)`, `stock_held = min(stock_ledger,
+    stock_balance)`; NAV, claims, trades and entries read only these, so tokens sent straight to the vault's
+    accounts are ignored dust. **Own** assets: `own_usdc = usdc_held − owed_usdc − pending_usdc`, `own_stock =
+    stock_held − pending_stock` (floored at 0): members' unpriced deposits are theirs until the close prices them.
+  - `turnover_bps: u16` (≤ 20 000, default 10 000), `turnover_day: u64`, `turnover_used: u64`, `last_flow_usd: u64` —
+    the desk-trade turnover cap (see `trade`); `last_flow_usd` = Σ dep_usd + Σ usdc_out priced by the last close
 - Authority — `[b"auth", vault]`, **no data**, system-owned. Owns both token accounts and is the `user`/owner of the
   vault's perp position (`[b"pos", pool, authority, &[tier]]` in the perp program). Signs perp CPIs with its seeds.
 - `usdc_account` — `[b"usdc", vault]`, token account of `usdc_mint` (classic SPL Token on devnet), authority = Authority.
@@ -80,10 +88,14 @@ Users (anyone):
 - `withdraw(shares: u128)` — allowed while paused. Books priced pending items first; moves `shares` from
   `member.shares` into the day's `red_shares`, `vault.queued_shares`, and the member's pending withdrawal (same
   one-pending-day rule).
+- `deposit` also refuses stock (`NoPrice`) while `pool.last_value == 0` (no close yet: stock has no value for the $1
+  minimum and the cap). USDC that arrived is added to `usdc_ledger`, stock to `stock_ledger`.
 - `claim()` — anyone may trigger it; books priced pending items; pays all of `member.owed_usdc`, only to a USDC
-  account owned by the member, if the vault's USDC balance covers it **net of pending deposits**
-  (`usdc_balance >= pending_usdc + owed`, else `NotYetLiquid`, nothing paid); `vault.owed_usdc -= paid`.
-- `sync_member()` — anyone; books priced pending items only (for clients).
+  account owned by the member, if the vault's books cover it **net of pending deposits**
+  (`usdc_held >= pending_usdc + owed`, else `NotYetLiquid`, nothing paid); `vault.owed_usdc -= paid`,
+  `usdc_ledger -= paid`.
+- `sync_member()` — anyone; books priced pending items only (for clients). With nothing to book it changes nothing
+  and emits no event.
 
 Booking a priced day for a member: deposit → `shares += member_dep_usd × vday.shares_out / vday.dep_usd`, where
 `member_dep_usd = dep_usdc + usd(dep_stock, vday.value)`; withdrawal → `owed_usdc += red × vday.usdc_out /
@@ -106,41 +118,65 @@ Anyone:
     `tier.shares > 0`, else 0; plus, if the vault's tier is the hedge tier (stable vault), Authority is
     `pool.treasury` and `pool.fee_gen == tier.gen`, the waiting `pool.fee_shares` (counted as shares of the same
     tier; they are the vault's once swept)
-  - `assets = usdc_balance + usd(stock_balance + pos_tokens) − owed_usdc`
+  - `assets = usdc_held + usd(stock_held + pos_tokens) − owed_usdc` (the books, never raw balances)
   - `nav = assets − (pending_usdc + usd(pending_stock))` — value of the current `total_shares`; computed twice from
     the same balances: `nav` with assets rounded down and pending rounded up, `nav_hi` the other way round
   - `Insolvent` (nothing changes) if `nav < 0`, **also when `total_shares == 0`**, or if `total_shares > 0` and
     (`nav == 0` or `total_shares / nav > MAX_SHARES_PER_UNIT = 1e18`, a share price 1e12 below the start). The
     admin's way out is a USDC top-up into `usdc_account`.
   - per closed day: `dep_usd_d = dep_usdc + usd(dep_stock)` (down);
-    `shares_out_d = total_shares == 0 ? dep_usd_d × INITIAL_SHARES : dep_usd_d × total_shares / nav_hi`;
-    `usdc_out_d = red_shares_d × nav / total_shares` (0 if none) — all from the same pre-flow NAV/`total_shares`
+    `shares_out_d = total_shares == 0 ? dep_usd_d × INITIAL_SHARES : dep_usd_d × (total_shares + VS) / (nav_hi + VA)`;
+    `usdc_out_d = red_shares_d × (nav + VA) / (total_shares + VS)` (0 if none) — all from the same pre-flow
+    NAV/`total_shares`, with the **virtual holder** VS = 1e6 shares, VA = 1 raw USDC (VS/VA = INITIAL_SHARES)
+  - `ZeroShares` (nothing changes) if a day with `dep_usd_d > 0` would get fewer than `max(1, dep_usd_d / 1 USDC)`
+    shares (never take money for (almost) nothing; with the virtual holder that needs ~$1M given to a vault of
+    almost no shares, and gifts into the token accounts do not count at all)
   - then `total_shares += Σ shares_out − Σ red`, `queued_shares −= Σ red`, `owed_usdc += Σ usdc_out`,
-    `pending_* −= Σ dep_*`, store the results in each `VaultDay`, drop them from `open_days`, set `last_*`.
+    `pending_* −= Σ dep_*`, store the results in each `VaultDay`, drop them from `open_days`, set `last_*`
+    (`last_flow_usd = Σ dep_usd + Σ usdc_out`).
   - `INITIAL_SHARES = 1_000_000` shares per USDC raw unit.
 
 Keeper (signer == `vault.keeper` or `vault.admin`):
 
-Common precondition for the three perp actions: the vault's exit mirror equals the position's exits
-(`ExitClaimedElsewhere` otherwise), and with `cur` = the perp `Day` the CPI goes into, there is no open vault
-day `< cur.day` (every earlier day has been priced by `close_day` before the vault changes its position; otherwise an
-entry for `cur` would still be unbooked when the earlier day is closed, and that close would be blocked). The vault's
+Common precondition for the perp actions (`perp_enter`, `perp_exit`, `hedge_buy`, the admin's `perp_cancel`): the
+vault's exit mirror equals the position's exits (`ExitClaimedElsewhere` otherwise), and with `cur` = the perp `Day`
+the CPI goes into, there is no open vault day `d < cur.day` that a SETTLED perp day has filled
+(`d ≤ pool.last_settled − pool.skip_run`): every earlier day close_day could price now has been priced before the
+vault changes its position (otherwise an entry for `cur` would still be unbooked when that day is closed, and its
+pricing would slip to `cur`'s close). Days rolled by a skip (and days whose perp day is not settled yet) do not
+block: they are priced together with the next settled day anyway. The vault's
 perp position is created beforehand with the perp's permissionless `credit` (payer = keeper), so Authority never pays.
 After each CPI the exit mirror is copied from the position. The pool's admin registers both vault Authorities in
 the perp's `vaults` so that these requests are taken in the gap before the cutoff.
 
 - `perp_enter(amount: u64)` — CPI perp `request_deposit(vault.tier, amount)` from `stock_account`, Authority signs.
+  `amount ≤ own_stock` (`NotOwnStock`: never members' pending stock, never unexplained tokens).
   **Stock vault 1x guard**: with `V = pool.last_value`, after the entry
-  `usd(booked_pos_tokens + Σ unbooked entry deps in the position + amount) ≤ (usdc_balance − owed_usdc) × (1 + slack)`.
+  `usd(booked_pos_tokens + Σ unbooked entry deps in the position + amount) ≤ own_usdc × (1 + slack)`.
   (Long 2x adds 1x per token on top of holding it; holding X in Long 2x and X in USDC is exactly 1x.) Stable vault:
   no exposure guard (entering the hedge only lowers its exposure).
 - `perp_exit(shares: u128)` — CPI perp `request_redeem(vault.tier, shares)`.
-- `perp_cancel(amount: u64)` — CPI perp `cancel_deposit(vault.tier, amount)`; refund lands in `stock_account`.
+- `hedge_buy(usdc_in: u64, stock_out: u64)` — keeper **and** desk sign, **stable vault only** (`WrongKind`): the
+  desk trade of `trade(buy)` (own USDC only, same price bound, same turnover cap) and, in the same instruction, a CPI
+  perp `request_deposit` of exactly the stock that arrived into the hedge tier for the current perp day (same
+  preconditions as `perp_enter`). Emits `Traded` and `PerpEntered`. The stable vault never holds bought stock
+  outside its hedge.
+
+Admin (emergencies only; the keeper never needs it):
+
+- `perp_cancel(amount: u64)` — signer must be `vault.admin` (`NotAdmin`); CPI perp `cancel_deposit(vault.tier,
+  amount)`; refund lands in `stock_account`. (Every cancel keeps the perp's entry fee for the treasury: a keeper
+  looping enter + cancel could move the stock vault's stock to the treasury.)
+- `top_up(amount: u64)` — `vault.admin` sends USDC from its own account into `usdc_account`; what arrived is booked
+  into `usdc_ledger` (the way out of `Insolvent`). USDC sent to the vault any other way is never counted.
 
 Anyone:
 
-- `perp_claim(day_no)` — CPI perp `claim(day_no)` for the vault's position with `owner_token = stock_account`;
-  the tokens that arrived go into `stock_ledger` and the exit leaves the mirror. (The keeper's way to claim.)
+- `perp_claim(day_no)` — before the CPI the exit of `day_no` must be in the mirror AND still in the position, the
+  same (`UnknownExit` / `ExitClaimedElsewhere`: an exit claimed outside goes through `sweep` + `resolve_exit`); CPI
+  perp `claim(day_no)` for the vault's position with `owner_token = stock_account`; exactly the exit's tokens (the
+  perp's own formula at `settled_day`) must arrive (`ClaimMismatch`); they go into `stock_ledger` and the exit
+  leaves the mirror. (The keeper's way to claim.)
 - `resolve_exit(day_no)` — for an exit in the mirror that is no longer in the position (someone called the perp's
   permissionless `claim` directly, into `stock_account` or into another token account of the Authority): with the
   settled day `s` that filled it, `tokens` = the perp's own formula; requires
@@ -148,11 +184,18 @@ Anyone:
   vault can explain, else `NotArrived`); then `stock_ledger += tokens` and the exit leaves the mirror.
 - `sweep()` — moves the whole balance of another token account owned by the Authority (USDC or stock mint) into
   the vault's own account of that mint. Never anywhere else.
-- `trade(buy_stock: bool, amount_in: u64, amount_out: u64)` — signers keeper **and** `vault.desk`. Buy: vault pays
-  `amount_in` USDC to the desk's USDC account, desk pays `amount_out` stock into `stock_account`; require
-  `usdc_balance − amount_in ≥ owed_usdc` and price paid `≤ last_value × (1 + bound)`
-  (`amount_in ≤ floor(usd_down(got) × (1 + bound))`). Sell: vault pays `amount_in` stock, receives `amount_out` USDC;
-  require `got ≥ ceil(usd_up(amount_in) × (1 − bound))`. Use what actually arrived. `pool.last_value != 0`.
+- `trade(buy_stock: bool, amount_in: u64, amount_out: u64)` — signers keeper **and** `vault.desk`. Buy (**stock
+  vault only**, `WrongKind` on the stable vault: it buys only through `hedge_buy`): vault pays `amount_in` USDC to the
+  desk's USDC account, desk pays `amount_out` stock into `stock_account`; require `amount_in ≤ own_usdc`
+  (`SpendsOwed`: never owed USDC, never pending deposits) and price paid `≤ last_value × (1 + bound)`
+  (`amount_in ≤ floor(usd_down(got) × (1 + bound))`). Sell: `amount_in ≤ stock_held` (`NotOwnStock`); vault pays
+  `amount_in` stock, receives `amount_out` USDC; require `got ≥ ceil(usd_up(amount_in) × (1 − bound))`. Use what
+  actually moved. `pool.last_value != 0`. Ledgers follow.
+  **Turnover cap** (trade and hedge_buy, `TurnoverCap`): the USDC side of all desk trades of one perp day —
+  from one settled-or-skipped day to the next, keyed by `pool.last_settled` — is at most
+  `last_nav × turnover_bps / 10 000 + (last_priced_day == pool.last_settled ? last_flow_usd : 0)`. The part of a
+  sale that only raises USDC the vault is short of (`owed_usdc + pending_usdc − usdc_held`) does not count: members
+  must always be payable, and that part cannot be traded back (a buy needs own USDC, which is 0 while short).
 
 Admin:
 
@@ -160,8 +203,8 @@ Admin:
   `tier == pool.hedge_tier`; stock → `tiers[tier].is_long && tiers[tier].c == 1`; stock mint == `pool.mint`; USDC
   mint ≠ stock mint, no active transfer hook; decimals ≤ 18; `value_scale × 10^stock_dec ≥ 10^usdc_dec`; keeper and
   desk set; creates Vault + both token accounts.
-- `configure(change)` — keeper, desk, admin, paused, cap_usd, trade_bound_bps (≤ 1000), exposure_slack_bps (≤ 2000).
-  Emits an event.
+- `configure(change)` — keeper, desk, admin, paused, cap_usd, trade_bound_bps (≤ 1000), exposure_slack_bps (≤ 2000),
+  turnover_bps (≤ 20 000). Emits an event.
 
 Deposits also stop at a hard ceiling `MAX_USD = 1e18` USDC raw units on `last_nav + pending + this`, cap or not.
 
@@ -172,11 +215,14 @@ of one day must all be fee-paying or all the treasury's") is automatic since the
 ## Invariants the tests must hold
 
 1. Nothing leaves the vault except: member claims (to the member, ≤ owed), perp deposits (into the perp vault, for
-   the vault's own position), desk trades at a bounded price. Every other path refuses.
+   the vault's own position), desk trades at a bounded price and within the turnover cap. Every other path refuses.
+   Only the vault's own assets back a trade or an entry (never owed USDC, never members' pending deposits); tokens
+   sent to its accounts from outside never count (books, not balances).
 2. `owed_usdc` is never spent by a trade; `Σ member owed + Σ unbooked priced red ≤ vault.owed_usdc`.
 3. Shares: `Σ member.shares + Σ unbooked minted + queued_shares ≤ total_shares` (rounding dust only stays in).
 4. Pricing only at a settled close later than the request's vault window (never at a value known when requesting).
-5. Stock vault never exceeds 1x + slack through `perp_enter`.
+5. Stock vault never exceeds 1x + slack through `perp_enter` (own USDC only: pending deposits do not back it).
+   Stable vault: holds no bought stock outside its hedge (`hedge_buy`).
 6. Fuzz: random deposits/withdrawals/value moves/closes over many days; total paid out ≤ total in + P&L, no member can
    claim more than their pro-rata NAV, no panic/overflow up to MAX values.
 
@@ -249,3 +295,35 @@ comes after the Solana build ships.
 6. **Fee shares count only for a hedge-tier vault** (they are hedge-tier shares; the stock vault's tier is Long 2x).
 7. **`lead_secs` dropped** in favour of the pool's `user_lead_secs` (one source of truth, product request).
 8. `claim` may be triggered by anyone (it only ever pays the member's own USDC account, like the perp's claim).
+9. **NAV reads the vault's books, not raw balances; a virtual holder; no deposit for (almost) no shares** (audit F-A,
+   high): with NAV = token balances, no virtual shares and no "0 shares" check, the only holder could withdraw down to
+   one share, then send USDC straight to `usdc_account` in the same transaction as the permissionless close_day: the
+   next depositor's $10,000 minted 0 shares (audit_01; $6,000 sent stole $2,000, audit_01b). Now a `usdc_ledger`
+   joins `stock_ledger`; NAV, claims and trades read `min(ledger, balance)`; gifts are dust (the keeper cannot launder
+   them in either: only explained stock may leave, `ledger_out` refuses more). Pricing has a virtual holder
+   (ERC-4626 style, VS = 1e6 shares / VA = 1 raw USDC, used both ways: members never gain at each other's expense,
+   the holder keeps ≤ (share price / initial − 1) raw units). A day whose deposits would get < 1 share per USDC is
+   refused (`ZeroShares`); with the virtual holder that needs ≈ $1M of real value given to a vault of almost no
+   shares (perp fees or funding are the only routes left), so nobody can use it to block close_day. Chosen over dead
+   shares (which need a seed deposit at init). The admin's way out of `Insolvent` is now `top_up` (a raw transfer no
+   longer counts). An empty vault (`total_shares == 0`) still prices at INITIAL_SHARES as before.
+10. **perp_claim checks the exit is there and its tokens arrived** (audit F-E): the perp's `claim` returns Ok with 0
+    tokens when the exit is gone but it booked a filled entry; the vault then dropped the record and close_day priced
+    at a NAV missing the exit (claimed by an outsider into another Authority account). Now the exit must be in the
+    position before the CPI and exactly its tokens must arrive.
+11. **`sync_member` is silent when there is nothing to book** (audit I12/F020: free event spam on anyone's activity).
+12. **Own assets only back trades and entries** (audit F-B, high): the 1x guard and the buy check counted members'
+    unpriced deposits as the vault's (keeper alone: 6x on a 5 % fall, audit_06). Now `own_usdc` / `own_stock`.
+    Consequence for the keeper: a deposit is traded/entered only after the close that prices it (the stable vault
+    hedges new deposits one close later than before; the stock vault's close-time rebalancing is unchanged).
+13. **`perp_cancel` is the admin's** (audit F-D): each cancel keeps the perp's entry fee for the treasury, so the
+    keeper alone looping enter + cancel moved 86.5 % of the stock vault's stock to the treasury in 2 000 cycles.
+14. **Turnover cap on desk trades** (audit ②, high): keeper + desk (one VPS) could round-trip at ±3 % without limit
+    (60 trips drained 97 %). Now at most ≈ trade_bound × (last NAV × turnover_bps + priced flows) per perp day.
+    Sales that only raise USDC owed to members are exempt (found by the fuzz: when every member has left,
+    last NAV ≈ 0 and the stock that pays them must still be sellable).
+15. **The stable vault buys only into its hedge** (`hedge_buy`; `trade(buy)` refused): it is 0x by construction.
+16. **A skipped perp day does not freeze the keeper's next gap** (audit ④ and the reliability report's item 3): only open days a
+    settled perp day has filled block the perp actions. A day whose settlement is late is not "priceable" either: if
+    the keeper acts in the next gap, that day is priced together with the next close (as a skipped day is).
+17. **No stock deposits before the pool's first close** (audit ⑥): stock had no value for the $1 minimum and cap.

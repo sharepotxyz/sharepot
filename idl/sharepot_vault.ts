@@ -367,6 +367,147 @@ export type SharepotVault = {
       ]
     },
     {
+      "name": "hedgeBuy",
+      "docs": [
+        "Keeper and desk, stable vault only: buys `stock_out` stock from the desk for `usdc_in` of the vault's own",
+        "USDC (same price bound and turnover cap as `trade`) and, in the same instruction, enters exactly the stock",
+        "that arrived into the hedge tier for the current perp day (same preconditions as `perp_enter`). The stable",
+        "vault never holds bought stock outside its hedge. Emits `Traded` and `PerpEntered`.",
+        "remaining_accounts: passed to the perp (settled days that book the position's filled entries)."
+      ],
+      "discriminator": [
+        124,
+        255,
+        247,
+        155,
+        8,
+        141,
+        42,
+        220
+      ],
+      "accounts": [
+        {
+          "name": "vault",
+          "writable": true
+        },
+        {
+          "name": "keeper",
+          "signer": true
+        },
+        {
+          "name": "desk",
+          "signer": true,
+          "relations": [
+            "vault"
+          ]
+        },
+        {
+          "name": "authority",
+          "docs": [
+            "the perp marks its user so)."
+          ],
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  97,
+                  117,
+                  116,
+                  104
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "vault"
+              }
+            ]
+          }
+        },
+        {
+          "name": "perpPool",
+          "writable": true,
+          "relations": [
+            "vault"
+          ]
+        },
+        {
+          "name": "day",
+          "docs": [
+            "The current perp day (the entry goes into its close)."
+          ],
+          "writable": true
+        },
+        {
+          "name": "position",
+          "writable": true
+        },
+        {
+          "name": "perpVault",
+          "writable": true
+        },
+        {
+          "name": "usdcMint",
+          "relations": [
+            "vault"
+          ]
+        },
+        {
+          "name": "stockMint",
+          "relations": [
+            "vault"
+          ]
+        },
+        {
+          "name": "usdcAccount",
+          "writable": true,
+          "relations": [
+            "vault"
+          ]
+        },
+        {
+          "name": "stockAccount",
+          "writable": true,
+          "relations": [
+            "vault"
+          ]
+        },
+        {
+          "name": "deskUsdc",
+          "writable": true
+        },
+        {
+          "name": "deskStock",
+          "writable": true
+        },
+        {
+          "name": "usdcTokenProgram"
+        },
+        {
+          "name": "stockTokenProgram"
+        },
+        {
+          "name": "systemProgram",
+          "address": "11111111111111111111111111111111"
+        },
+        {
+          "name": "perpProgram",
+          "address": "HyjRRsY22B6WBYqUH44ztH2J77E7kMNQ4A24rYcVzQ7X"
+        }
+      ],
+      "args": [
+        {
+          "name": "usdcIn",
+          "type": "u64"
+        },
+        {
+          "name": "stockOut",
+          "type": "u64"
+        }
+      ]
+    },
+    {
       "name": "initVault",
       "docs": [
         "Perp pool admin: creates the pool's vault of `kind` with its two token accounts (owned by the Authority PDA)."
@@ -488,8 +629,9 @@ export type SharepotVault = {
     {
       "name": "perpCancel",
       "docs": [
-        "Keeper: takes back `amount` (0 = all) of the vault's entry waiting for the current perp day's close; the",
-        "refund (minus the perp's kept fee, if any) lands in the vault's stock account."
+        "Admin only (emergencies; the keeper never needs it — each cancel keeps the perp's entry fee, so a keeper",
+        "looping enter + cancel could bleed the vault): takes back `amount` (0 = all) of the vault's entry waiting for",
+        "the current perp day's close; the refund (minus the perp's kept fee, if any) lands in the vault's stock account."
       ],
       "discriminator": [
         159,
@@ -507,7 +649,10 @@ export type SharepotVault = {
           "writable": true
         },
         {
-          "name": "keeper",
+          "name": "admin",
+          "docs": [
+            "The vault's admin (not the keeper)."
+          ],
           "signer": true
         },
         {
@@ -581,7 +726,8 @@ export type SharepotVault = {
       "name": "perpClaim",
       "docs": [
         "Anyone: withdraws the vault's perp exit queued for `day_no` (filled at `settled_day`) into the vault's stock",
-        "account. remaining_accounts: passed to the perp (settled days that book filled entries)."
+        "account. The exit must still be in the position (else sweep + resolve_exit) and exactly its tokens must",
+        "arrive. remaining_accounts: passed to the perp (settled days that book filled entries)."
       ],
       "discriminator": [
         136,
@@ -971,7 +1117,8 @@ export type SharepotVault = {
     {
       "name": "syncMember",
       "docs": [
-        "Books the member's priced requests (anyone; for clients)."
+        "Books the member's priced requests (anyone; for clients). With nothing to book it changes nothing and emits",
+        "nothing."
       ],
       "discriminator": [
         63,
@@ -1019,11 +1166,65 @@ export type SharepotVault = {
       "args": []
     },
     {
+      "name": "topUp",
+      "docs": [
+        "Admin: tops the vault's USDC up from the admin's account (booked as the vault's own; the way out of",
+        "`Insolvent`). USDC sent to the vault's account any other way is never counted."
+      ],
+      "discriminator": [
+        236,
+        225,
+        96,
+        9,
+        60,
+        106,
+        77,
+        208
+      ],
+      "accounts": [
+        {
+          "name": "vault",
+          "writable": true
+        },
+        {
+          "name": "admin",
+          "signer": true
+        },
+        {
+          "name": "usdcMint",
+          "relations": [
+            "vault"
+          ]
+        },
+        {
+          "name": "usdcAccount",
+          "writable": true,
+          "relations": [
+            "vault"
+          ]
+        },
+        {
+          "name": "adminUsdc",
+          "writable": true
+        },
+        {
+          "name": "usdcTokenProgram"
+        }
+      ],
+      "args": [
+        {
+          "name": "amount",
+          "type": "u64"
+        }
+      ]
+    },
+    {
       "name": "trade",
       "docs": [
-        "Keeper and desk: swaps the vault's USDC for the desk's stock (`buy_stock`) or back, at a price within",
-        "trade_bound_bps of the pool's last close, measured on what actually arrived. A buy may not spend USDC owed to",
-        "members."
+        "Keeper and desk: swaps the vault's USDC for the desk's stock (`buy_stock`, stock vault only) or back, at a",
+        "price within trade_bound_bps of the pool's last close, measured on what actually arrived. A buy spends only",
+        "the vault's own USDC (not owed, not pending deposits); a sell only stock its books explain; every trade",
+        "counts against the perp day's turnover cap."
       ],
       "discriminator": [
         178,
@@ -1419,6 +1620,19 @@ export type SharepotVault = {
       ]
     },
     {
+      "name": "toppedUp",
+      "discriminator": [
+        97,
+        81,
+        238,
+        182,
+        97,
+        234,
+        177,
+        152
+      ]
+    },
+    {
       "name": "traded",
       "discriminator": [
         225,
@@ -1610,7 +1824,7 @@ export type SharepotVault = {
     {
       "code": 6027,
       "name": "spendsOwed",
-      "msg": "the trade would spend USDC owed to members"
+      "msg": "the trade would spend USDC owed to members or their pending deposits"
     },
     {
       "code": 6028,
@@ -1656,6 +1870,31 @@ export type SharepotVault = {
       "code": 6036,
       "name": "mathOverflow",
       "msg": "arithmetic overflow"
+    },
+    {
+      "code": 6037,
+      "name": "zeroShares",
+      "msg": "a day's deposits would get (almost) no shares: refused"
+    },
+    {
+      "code": 6038,
+      "name": "notOwnStock",
+      "msg": "only the vault's own stock (not pending deposits, not unexplained tokens)"
+    },
+    {
+      "code": 6039,
+      "name": "claimMismatch",
+      "msg": "the perp claim did not pay the exit's tokens into the vault"
+    },
+    {
+      "code": 6040,
+      "name": "wrongKind",
+      "msg": "not for this kind of vault (the stable vault buys stock only through hedge_buy)"
+    },
+    {
+      "code": 6041,
+      "name": "turnoverCap",
+      "msg": "desk trades of this perp day would exceed the turnover cap"
     }
   ],
   "types": [
@@ -2564,6 +2803,22 @@ export type SharepotVault = {
       }
     },
     {
+      "name": "toppedUp",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "vault",
+            "type": "pubkey"
+          },
+          {
+            "name": "usdc",
+            "type": "u64"
+          }
+        ]
+      }
+    },
+    {
       "name": "traded",
       "type": {
         "kind": "struct",
@@ -2764,6 +3019,42 @@ export type SharepotVault = {
                 8
               ]
             }
+          },
+          {
+            "name": "usdcLedger",
+            "docs": [
+              "USDC in `usdc_account` the vault can explain (every movement through this program, measured). NAV, claims",
+              "and trades read min(usdc_ledger, balance): USDC sent straight to the account is ignored (dust)."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "turnoverBps",
+            "docs": [
+              "Turnover cap on desk trades (≤ MAX_TURNOVER_BPS, default DEFAULT_TURNOVER_BPS)."
+            ],
+            "type": "u16"
+          },
+          {
+            "name": "turnoverDay",
+            "docs": [
+              "The perp day (`pool.last_settled` when counting started) that `turnover_used` belongs to."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "turnoverUsed",
+            "docs": [
+              "USDC notional of the desk trades (trade, hedge_buy) since `turnover_day` became the pool's last settled day."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "lastFlowUsd",
+            "docs": [
+              "USD value of the member flows priced by the last close_day (Σ dep_usd + Σ usdc_out), at `last_priced_day`."
+            ],
+            "type": "u64"
           }
         ]
       }
@@ -2811,6 +3102,12 @@ export type SharepotVault = {
           },
           {
             "name": "exposureSlack",
+            "fields": [
+              "u16"
+            ]
+          },
+          {
+            "name": "turnover",
             "fields": [
               "u16"
             ]

@@ -97,6 +97,7 @@ pub fn init_vault(v: &mut Vault, pool: &Pool, pool_key: Pubkey, signer: &Pubkey,
     v.value_scale = p.value_scale;
     v.trade_bound_bps = DEFAULT_TRADE_BOUND_BPS;
     v.exposure_slack_bps = DEFAULT_EXPOSURE_SLACK_BPS;
+    v.turnover_bps = DEFAULT_TURNOVER_BPS;
     Ok(())
 }
 
@@ -108,6 +109,7 @@ pub enum Setting {
     CapUsd(u64),
     TradeBound(u16),
     ExposureSlack(u16),
+    Turnover(u16),
 }
 
 pub fn configure(v: &mut Vault, signer: &Pubkey, s: Setting) -> Result<()> {
@@ -135,8 +137,49 @@ pub fn configure(v: &mut Vault, signer: &Pubkey, s: Setting) -> Result<()> {
             require!(b <= MAX_EXPOSURE_SLACK_BPS, VaultError::BadConfig);
             v.exposure_slack_bps = b;
         }
+        Setting::Turnover(b) => {
+            require!(b <= MAX_TURNOVER_BPS, VaultError::BadConfig);
+            v.turnover_bps = b;
+        }
     }
     Ok(())
+}
+
+/// Admin: books `got` USDC (what arrived from the admin's account) as the vault's own — the way out of `Insolvent`.
+/// USDC sent to the vault's account any other way is not counted anywhere (NAV reads the ledger).
+pub fn top_up(v: &mut Vault, signer: &Pubkey, got: u64) -> Result<()> {
+    require_admin(v, signer)?;
+    require!(got != 0, VaultError::Zero);
+    v.usdc_ledger = add64(v.usdc_ledger, got)?;
+    Ok(())
+}
+
+pub fn require_admin(v: &Vault, signer: &Pubkey) -> Result<()> {
+    require!(*signer == v.admin, VaultError::NotAdmin);
+    Ok(())
+}
+
+// --------------------------------------------------------------------------------------------- own assets
+
+/// USDC in the vault's account that its books explain: min(ledger, balance). Gifts are not in it.
+pub fn usdc_held(v: &Vault, usdc_balance: u64) -> u64 {
+    v.usdc_ledger.min(usdc_balance)
+}
+
+/// Stock in the vault's account that its books explain: min(ledger, balance).
+pub fn stock_held(v: &Vault, stock_balance: u64) -> u64 {
+    v.stock_ledger.min(stock_balance)
+}
+
+/// The vault's own USDC: held, net of what it owes members and of members' unpriced deposits (theirs until the
+/// close prices them, so they never back a trade or a perp entry of the vault).
+pub fn own_usdc(v: &Vault, usdc_balance: u64) -> u128 {
+    (usdc_held(v, usdc_balance) as u128).saturating_sub(v.owed_usdc as u128 + v.pending_usdc as u128)
+}
+
+/// The vault's own stock: held, net of members' unpriced stock deposits.
+pub fn own_stock(v: &Vault, stock_balance: u64) -> u64 {
+    stock_held(v, stock_balance).saturating_sub(v.pending_stock)
 }
 
 // ------------------------------------------------------------------------------------------- member requests
@@ -217,6 +260,8 @@ pub fn deposit(
 ) -> Result<u64> {
     require!(!v.paused, VaultError::Paused);
     require!(v.kind == KIND_STOCK || got_stock == 0, VaultError::StockIntoStable);
+    // before the pool's first close stock has no value for the $1 minimum and the cap
+    require!(got_stock == 0 || pool.last_value != 0, VaultError::NoPrice);
     let d = request_day(v, pool, day, now)?;
     book_member(v, m, book)?;
     require!(m.dep_day == 0 || m.dep_day == d, VaultError::PendingOtherDay);
@@ -231,6 +276,7 @@ pub fn deposit(
     vday.dep_stock = add64(vday.dep_stock, got_stock)?;
     v.pending_usdc = add64(v.pending_usdc, got_usdc)?;
     v.pending_stock = add64(v.pending_stock, got_stock)?;
+    v.usdc_ledger = add64(v.usdc_ledger, got_usdc)?;
     v.stock_ledger = add64(v.stock_ledger, got_stock)?;
     m.dep_day = d;
     m.dep_usdc = add64(m.dep_usdc, got_usdc)?;
@@ -265,15 +311,23 @@ pub fn withdraw(
     Ok(d)
 }
 
+/// sync_member: books the member's priced requests; None (no event, nothing changed) when there was nothing to book.
+pub fn sync_member(v: &Vault, m: &mut Member, days: &[&VaultDay]) -> Result<Option<(u128, u64)>> {
+    let before = (m.dep_day, m.red_day);
+    let r = book_member(v, m, days)?;
+    Ok(if (m.dep_day, m.red_day) == before { None } else { Some(r) })
+}
+
 /// Books, then returns the USDC to pay the member (all of it). Pending deposits' USDC is never used to pay a
-/// claim: the vault must hold `pending_usdc + owed` (else NotYetLiquid, nothing paid).
+/// claim: the vault must hold `pending_usdc + owed` on its books (else NotYetLiquid, nothing paid).
 pub fn claim(v: &mut Vault, m: &mut Member, book: &[&VaultDay], usdc_balance: u64) -> Result<u64> {
     book_member(v, m, book)?;
     let amt = m.owed_usdc;
     require!(amt != 0, VaultError::NothingToClaim);
-    require!(usdc_balance as u128 >= v.pending_usdc as u128 + amt as u128, VaultError::NotYetLiquid);
+    require!(usdc_held(v, usdc_balance) as u128 >= v.pending_usdc as u128 + amt as u128, VaultError::NotYetLiquid);
     m.owed_usdc = 0;
     v.owed_usdc = sub64(v.owed_usdc, amt)?;
+    v.usdc_ledger = sub64(v.usdc_ledger, amt)?;
     Ok(amt)
 }
 
@@ -312,8 +366,11 @@ pub struct Closed {
 }
 
 /// Prices every open day ≤ s.day at the latest settled close `s`. `vdays` must be exactly those days' accounts.
-/// NAV is taken twice from the same balances: rounded down (`nav`, for exits) and up (`nav_hi`, for entries), so
-/// rounding never pays anyone more than their share.
+/// NAV is taken twice from the same books: rounded down (`nav`, for exits) and up (`nav_hi`, for entries), so
+/// rounding never pays anyone more than their share. The token balances count only up to the ledgers (a gift into
+/// the vault's accounts is not NAV), and both directions price with the virtual holder (VIRTUAL_SHARES /
+/// VIRTUAL_USD). A day whose deposits would get less than one share per whole USDC is refused (`ZeroShares`):
+/// never take money for (almost) nothing; with the virtual holder that needs ~1e6 × the deposit given to the vault.
 #[allow(clippy::too_many_arguments)]
 pub fn close_day(
     v: &mut Vault,
@@ -347,9 +404,10 @@ pub fn close_day(
 
     let val = s.value;
     let (tok_lo, tok_hi) = pos_tokens(v, pool, pos, authority)?;
-    let stock = stock_balance as u128;
-    let a_lo = add(usdc_balance as u128, usd(v, add(stock, tok_lo)?, val, false)?)?;
-    let a_hi = add(usdc_balance as u128, usd(v, add(stock, tok_hi)?, val, true)?)?;
+    let usdc = usdc_held(v, usdc_balance) as u128;
+    let stock = stock_held(v, stock_balance) as u128;
+    let a_lo = add(usdc, usd(v, add(stock, tok_lo)?, val, false)?)?;
+    let a_hi = add(usdc, usd(v, add(stock, tok_hi)?, val, true)?)?;
     let owed = v.owed_usdc as u128;
     let l_lo = add(owed, add(v.pending_usdc as u128, usd(v, v.pending_stock as u128, val, false)?)?)?;
     let l_hi = add(owed, add(v.pending_usdc as u128, usd(v, v.pending_stock as u128, val, true)?)?)?;
@@ -363,14 +421,17 @@ pub fn close_day(
 
     let (mut minted, mut burned, mut owed_add, mut dep_usd_sum) = (0u128, 0u128, 0u128, 0u128);
     let (mut dep_usdc_sum, mut dep_stock_sum) = (0u64, 0u64);
+    let one = pow10(v.usdc_decimals);
     for vd in vdays.iter_mut() {
         let dep_usd = add(vd.dep_usdc as u128, usd(v, vd.dep_stock as u128, val, false)?)?;
         let shares_out = if ts == 0 {
             dep_usd.checked_mul(INITIAL_SHARES).ok_or_else(|| error!(VaultError::MathOverflow))?
         } else {
-            md(dep_usd, ts, nav_hi)?
+            md(dep_usd, add(ts, VIRTUAL_SHARES)?, add(nav_hi, VIRTUAL_USD)?)?
         };
-        let usdc_out = if vd.red_shares == 0 { 0 } else { md(vd.red_shares, nav, ts)? };
+        // at least one share per whole USDC (and one for any deposit worth something at this close)
+        require!(dep_usd == 0 || shares_out >= (dep_usd / one).max(1), VaultError::ZeroShares);
+        let usdc_out = if vd.red_shares == 0 { 0 } else { md(vd.red_shares, add(nav, VIRTUAL_USD)?, add(ts, VIRTUAL_SHARES)?)? };
         vd.priced = true;
         vd.value = val;
         vd.dep_usd = dep_usd;
@@ -406,6 +467,7 @@ pub fn close_day(
     v.last_nav = u64::try_from(after).unwrap_or(u64::MAX);
     v.last_priced_day = s.day;
     v.last_value = val;
+    v.last_flow_usd = u64::try_from(add(dep_usd_sum, owed_add)?).unwrap_or(u64::MAX);
     Ok(Closed {
         day: s.day,
         value: val,
@@ -426,14 +488,21 @@ pub fn require_keeper(v: &Vault, signer: &Pubkey) -> Result<()> {
     Ok(())
 }
 
-/// Common precondition of perp_enter / perp_exit / perp_cancel, with `cur` the perp day the request goes into:
-/// every vault day before it has been priced, the vault's record of its exits matches the position, and `pos`
-/// is the vault's own position.
-pub fn check_perp_action(v: &Vault, cur: &Day, pos: &Position, authority: &Pubkey) -> Result<()> {
+/// Common precondition of perp_enter / perp_exit / perp_cancel / hedge_buy, with `cur` the perp day the request
+/// goes into: every earlier vault day that a SETTLED perp day has filled (so close_day could price it now) has been
+/// priced, the vault's record of its exits matches the position, and `pos` is the vault's own position. Vault days
+/// rolled by a skip (or whose perp day is not settled yet) do not block: they are priced together with the next
+/// settled day, which also fills this request.
+pub fn check_perp_action(v: &Vault, pool: &Pool, cur: &Day, pos: &Position, authority: &Pubkey) -> Result<()> {
     require_keys_eq!(cur.pool, v.perp_pool, VaultError::WrongPool);
     require!(pos.pool == v.perp_pool && pos.owner == *authority && pos.tier == v.tier, VaultError::WrongAccount);
     exits_in_sync(v, pos)?;
-    require!(!v.open_days[..v.n_open as usize].iter().any(|&d| d < cur.day), VaultError::EarlierDayOpen);
+    // the last perp day filled by a settlement (days after it up to last_settled were skipped)
+    let filled = pool.last_settled.saturating_sub(pool.skip_run);
+    require!(
+        !v.open_days[..v.n_open as usize].iter().any(|&d| d < cur.day && d <= filled),
+        VaultError::EarlierDayOpen
+    );
     Ok(())
 }
 
@@ -480,10 +549,26 @@ pub fn exit_tokens(r: &PerpExit, s: &Day, tier: u8) -> Result<u128> {
     }
 }
 
-/// The vault claimed its exit of `day_no` into `stock_account` (`got` arrived): drop the record.
-pub fn exit_claimed(v: &mut Vault, pos_after: &Position, day_no: u64, got: u64) -> Result<()> {
+/// perp_claim, before the CPI: the exit of `day_no` is in the vault's record AND still in the position, the same.
+/// An exit already claimed outside the vault goes through sweep + resolve_exit (the perp's claim would return Ok
+/// with nothing paid when it books an entry instead, and the record must not be dropped for that).
+pub fn check_claim(v: &Vault, pos: &Position, day_no: u64) -> Result<()> {
+    let r = v.pexits[find_pexit(v, day_no)?];
+    let there = pos.exits[..pos.n_exits as usize]
+        .iter()
+        .any(|x| x.day == day_no && x.red == r.red && x.red_gen == r.red_gen && x.exempt == r.exempt);
+    require!(there, VaultError::ExitClaimedElsewhere);
+    Ok(())
+}
+
+/// The vault claimed its exit of `day_no` (filled at settled day `s`) into `stock_account` and `got` arrived: it
+/// must be exactly the exit's tokens (the perp's own formula); then the record is dropped.
+pub fn exit_claimed(v: &mut Vault, pos_after: &Position, s: &Day, day_no: u64, got: u64) -> Result<()> {
     let i = find_pexit(v, day_no)?;
     require!(!pos_after.exits[..pos_after.n_exits as usize].iter().any(|x| x.day == day_no), VaultError::UnknownExit);
+    require_keys_eq!(s.pool, v.perp_pool, VaultError::WrongPool);
+    require!(s.fills(day_no), VaultError::NotSettled);
+    require!(got as u128 == exit_tokens(&v.pexits[i], s, v.tier)?, VaultError::ClaimMismatch);
     remove_pexit(v, i);
     ledger_in(v, got)
 }
@@ -511,17 +596,21 @@ pub fn ledger_in(v: &mut Vault, got: u64) -> Result<()> {
     Ok(())
 }
 
-/// Stock that left `stock_account` through the vault comes off the explained part first, so tokens that arrived
-/// from outside stay available to `resolve_exit`.
-pub fn ledger_out(v: &mut Vault, sent: u64) {
-    v.stock_ledger = v.stock_ledger.saturating_sub(sent);
+/// Stock that left `stock_account` through the vault: only stock its books explain may leave (callers check it
+/// before the transfer), so tokens that arrived from outside stay out of NAV and available to `resolve_exit`.
+pub fn ledger_out(v: &mut Vault, sent: u64) -> Result<()> {
+    require!(sent <= v.stock_ledger, VaultError::NotOwnStock);
+    v.stock_ledger -= sent;
+    Ok(())
 }
 
-/// Stock vault 1x guard for perp_enter: with V = the pool's last close, the vault's tokens in Long 2x after the
-/// entry (booked, rounded up, + every unbooked entry + this one) may be worth at most its USDC net of what it owes,
-/// plus the slack. (Holding X in Long 2x and X in USDC is exactly 1x.) Stable vault: no guard (the hedge only lowers
-/// its exposure).
-pub fn enter_guard(v: &Vault, pool: &Pool, pos: &Position, usdc_balance: u64, amount: u64) -> Result<()> {
+/// perp_enter: only the vault's own stock may go in (not members' pending deposits, not unexplained tokens).
+/// Stock vault 1x guard: with V = the pool's last close, the vault's tokens in Long 2x after the entry (booked,
+/// rounded up, + every unbooked entry + this one) may be worth at most its own USDC (held, net of what it owes and
+/// of pending deposits), plus the slack. (Holding X in Long 2x and X in USDC is exactly 1x.) Stable vault: no
+/// guard (the hedge only lowers its exposure).
+pub fn enter_guard(v: &Vault, pool: &Pool, pos: &Position, usdc_balance: u64, stock_balance: u64, amount: u64) -> Result<()> {
+    require!(amount <= own_stock(v, stock_balance), VaultError::NotOwnStock);
     if v.kind != KIND_STOCK {
         return Ok(());
     }
@@ -534,19 +623,79 @@ pub fn enter_guard(v: &Vault, pool: &Pool, pos: &Position, usdc_balance: u64, am
         tokens = add(tokens, e.dep as u128)?;
     }
     let exposure = usd(v, tokens, lv, true)?;
-    let cash = (usdc_balance as u128).saturating_sub(v.owed_usdc as u128);
+    let cash = own_usdc(v, usdc_balance);
     let limit = md(cash, BPS + v.exposure_slack_bps as u128, BPS)?;
     require!(exposure <= limit, VaultError::ExposureTooHigh);
     Ok(())
 }
 
-/// Buy, before any transfer: the USDC paid may not dig into what is owed to members.
+/// Buy, before any transfer: only the vault's own USDC — never what it owes members, never their pending deposits.
 pub fn check_buy(v: &Vault, usdc_balance: u64, amount_in: u64) -> Result<()> {
     require!(amount_in != 0, VaultError::Zero);
-    require!(
-        usdc_balance >= amount_in && usdc_balance - amount_in >= v.owed_usdc,
-        VaultError::SpendsOwed
-    );
+    require!(amount_in as u128 <= own_usdc(v, usdc_balance), VaultError::SpendsOwed);
+    Ok(())
+}
+
+/// trade(buy): the stock vault only. The stable vault stays at 0x: it buys stock only straight into its hedge
+/// (hedge_buy).
+pub fn check_trade_buy(v: &Vault, usdc_balance: u64, amount_in: u64) -> Result<()> {
+    require!(v.kind == KIND_STOCK, VaultError::WrongKind);
+    check_buy(v, usdc_balance, amount_in)
+}
+
+/// hedge_buy: the stable vault only.
+pub fn check_hedge_buy(v: &Vault, usdc_balance: u64, amount_in: u64) -> Result<()> {
+    require!(v.kind == KIND_STABLE, VaultError::WrongKind);
+    check_buy(v, usdc_balance, amount_in)
+}
+
+/// After the transfers of a buy (trade or hedge_buy): `paid` USDC left the vault, `got` stock arrived. Price bound,
+/// turnover cap, books.
+pub fn bought(v: &mut Vault, pool: &Pool, paid: u64, got: u64) -> Result<()> {
+    check_buy_price(v, pool, paid, got)?;
+    use_turnover(v, pool, paid)?;
+    v.usdc_ledger = sub64(v.usdc_ledger, paid)?;
+    ledger_in(v, got)
+}
+
+/// trade(sell), before any transfer: only stock the vault's books explain.
+pub fn check_sell(v: &Vault, stock_balance: u64, amount_in: u64) -> Result<()> {
+    require!(amount_in != 0, VaultError::Zero);
+    require!(amount_in <= stock_held(v, stock_balance), VaultError::NotOwnStock);
+    Ok(())
+}
+
+/// After the transfers of a sell: `sent` stock left, `got` USDC arrived (`usdc_before` = the vault's USDC balance
+/// before the trade). Price bound, turnover cap, books. The part of `got` that only raises the USDC the vault is
+/// short of (owed + pending deposits − held) does not count against the cap: members must always be payable, and
+/// that part cannot be traded back (a buy spends only own USDC, which is zero while the vault is short).
+pub fn sold(v: &mut Vault, pool: &Pool, usdc_before: u64, sent: u64, got: u64) -> Result<()> {
+    check_sell_price(v, pool, sent, got)?;
+    let short = (v.owed_usdc as u128 + v.pending_usdc as u128).saturating_sub(usdc_held(v, usdc_before) as u128);
+    use_turnover(v, pool, to64((got as u128).saturating_sub(short))?)?;
+    ledger_out(v, sent)?;
+    v.usdc_ledger = add64(v.usdc_ledger, got)?;
+    Ok(())
+}
+
+/// What desk trades may still move in the current perp day (USDC raw): last_nav × turnover_bps / 10_000 + the USD
+/// value of the member flows priced at that day's close, minus what was traded since that day settled. A perp day
+/// here runs from one settled (or skipped) day to the next (`pool.last_settled`).
+pub fn turnover_left(v: &Vault, pool: &Pool) -> Result<u128> {
+    let used = if v.turnover_day == pool.last_settled { v.turnover_used as u128 } else { 0 };
+    let flows = if v.last_priced_day == pool.last_settled { v.last_flow_usd as u128 } else { 0 };
+    let cap = add(md(v.last_nav as u128, v.turnover_bps as u128, BPS)?, flows)?;
+    Ok(cap.saturating_sub(used))
+}
+
+/// Counts `notional` USDC of a desk trade against the turnover cap (`TurnoverCap` beyond it).
+pub fn use_turnover(v: &mut Vault, pool: &Pool, notional: u64) -> Result<()> {
+    require!(notional as u128 <= turnover_left(v, pool)?, VaultError::TurnoverCap);
+    if v.turnover_day != pool.last_settled {
+        v.turnover_day = pool.last_settled;
+        v.turnover_used = 0;
+    }
+    v.turnover_used = add64(v.turnover_used, notional)?;
     Ok(())
 }
 
