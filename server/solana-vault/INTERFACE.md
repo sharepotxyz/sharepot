@@ -92,6 +92,36 @@ per token (an address may take SPYx and USDC once a day each; 5 a day per networ
 until `server/solana-perps.json` has `usdcMint` (= vaults on). `userLeadSecs` is `null` until the site has read the
 pool.
 
+## History and activity (S adds, W may read) — 2026-12-03, asked for by W
+
+- Page route: `GET /vault` serves `sperp-vault.html`.
+- `/api/activity/<address>` now also lists the perp requests the vaults make inside their CPIs (`DepositRequested`,
+  `RedeemRequested`, …: the perp's events emitted inside the vault program's invoke were dropped by anchor's parser), so
+  `/api/activity/<vault authority>` shows a vault's entries and exits like anyone's.
+- `GET /api/vault-history?s=SYM|pool=…` (Cache-Control `max-age=60`) — what each close earned each vault, written by the
+  keeper (it notes the pool before each close and replays the program's settlement after it; the chain keeps no such
+  per-vault record). Newest first, up to 120 closes:
+  ```json
+  { "pool": "7Ef…", "symbol": "SPY", "closes": [ { "day": 6, "value": "10200000000", "prevValue": "10300000000",
+      "vaults": { "stable": { "inPool": "1650976602", "priceTokens": "16182240", "fundingTokens": "102331",
+                              "feeTokens": "14099810", "priceUsd": "16505885", "fundingUsd": "104377", "feesUsd": "14381806" },
+                  "stock": null } } ] }
+  ```
+  Per vault: `inPool` = its tokens in its tier before that close; `priceTokens` / `fundingTokens` = its part of its
+  tier's move from the price change / the funding (signed); `feeTokens` = the close's fees (stable vault, as the pool's
+  treasury; `"0"` for the stock vault); `*Usd` = those at that close's value (USDC raw, signed). Raw units as decimal
+  strings. A vault not in the pool at that close has zeros; `null` = the vault did not exist; a close the keeper did not
+  see the pool before has `"note"` and both vaults `null`.
+- `GET /api/vault-events?s=SYM&kind=0|1` (`max-age=15`) — one vault's own events, newest first (≤ 300): `{ pool, symbol,
+  kind, vault, indexedAt, rows: [{ ev, ts, tx, a }] }` with `ev` ∈ the vault program's events (`Deposited`,
+  `WithdrawRequested`, `Claimed`, `MemberSynced`, `DayPriced`, `DayClosed`, `PerpEntered`, `PerpExitRequested`,
+  `PerpCancelled`, `PerpClaimed`, `ExitResolved`, `Swept`, `Traded`, `VaultConfigChanged`, `VaultCreated`), `a` = its
+  fields (camelCase, amounts as decimal strings, keys base58), e.g. `Traded { vault, buyStock, paid, received }`,
+  `DayClosed { vault, settledDay, value, nav, navHi, totalSharesBefore, minted, burned, owedAdded, days }`.
+- `GET /api/vault-activity/<address>` — one wallet's vault rows in every pool, newest first: `{ address, indexedAt,
+  rows: [{ sym, pool, kind, vault, ev, ts, tx, day, usdc, stock, shares }] }`, `ev` ∈ `Deposited | WithdrawRequested |
+  MemberSynced | Claimed` (`usdc` of a `Claimed` row = paid; of a `MemberSynced` row = owed booked).
+
 ## On-chain reads (W, directly from the browser)
 
 Vault program `6ijx8wEhvUx9DymkaWMe77DH9o4UjDpeQD2RWymL9MGd`, IDL `idl/sharepot_vault.json`; accounts and PDAs in
