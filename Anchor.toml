@@ -8,10 +8,12 @@ skip-lint = false
 [programs.localnet]
 sharepot = "8TzdVXpqa52o3fBvYynSxHTWP4zuWfZmTvSkpdLT9rWW"
 sharepot_perp = "HyjRRsY22B6WBYqUH44ztH2J77E7kMNQ4A24rYcVzQ7X"
+sharepot_vault = "6ijx8wEhvUx9DymkaWMe77DH9o4UjDpeQD2RWymL9MGd"
 
 [programs.devnet]
 sharepot = "8TzdVXpqa52o3fBvYynSxHTWP4zuWfZmTvSkpdLT9rWW"
 sharepot_perp = "HyjRRsY22B6WBYqUH44ztH2J77E7kMNQ4A24rYcVzQ7X"
+sharepot_vault = "6ijx8wEhvUx9DymkaWMe77DH9o4UjDpeQD2RWymL9MGd"
 
 [registry]
 url = "https://api.apr.dev"
