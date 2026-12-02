@@ -55,7 +55,14 @@ export const hex = (s: unknown, n: number) => (n === 40 ? isB58(s) : typeof s ==
 export const short = (a: string) => a.slice(0, 6) + "…" + a.slice(-4);
 export const txLink = (h: string, label = pt("tx")) => { const u = explorerTx(h); return u ? ` <a href="${esc(u)}" target="_blank" rel="noopener">${esc(label)}</a>` : ""; };
 export const addrLink = (a: string, label = short(a), _explorer?: string) => { const u = explorerAddr(a); return u ? `<a class="mono" href="${esc(u)}" target="_blank" rel="noopener">${esc(label)}</a>` : esc(label); };
-export const errText = (e: any) => { const logs: string[] = e?.logs ?? []; const m = logs.map((l) => l.match(/Error Message: (.*)$/)?.[1]).find(Boolean); return String(m ?? e?.shortMessage ?? e?.details ?? e?.message ?? e).split("\n")[0].slice(0, 200); };
+/** A program error in the page's language when we have words for it (perr.<Error Code>), else the program's own message. */
+export const errText = (e: any) => {
+  const logs: string[] = e?.logs ?? [];
+  const code = logs.map((l) => l.match(/Error Code: (\w+)/)?.[1]).find(Boolean);
+  if (code && dict[`perr.${code}`]) return pt(`perr.${code}`);
+  const m = logs.map((l) => l.match(/Error Message: (.*)$/)?.[1]).find(Boolean);
+  return String(m ?? e?.shortMessage ?? e?.details ?? e?.message ?? e).split("\n")[0].slice(0, 200);
+};
 export async function api<T = any>(path: string): Promise<T> {
   const r = await fetch("/api" + path, { headers: { accept: "application/json" } });
   const j = await r.json().catch(() => ({}));
@@ -118,8 +125,11 @@ export const SCHEDULED = 1, PROPOSED = 2, SETTLED = 3, SKIPPED = 4;
 export type St = {
   pool: Pool; now: number; lastScheduled: number; lastSettled: number; lastValue: bigint; dispute: number; feeBps: number; fundingBps: number; paused: boolean;
   tiers: Tier[]; hedge: number; treasuryTok: bigint; open: Ep | null; next: Ep | null; settled: Ep | null; waiting: bigint[]; problem: string | null;
-  /** Solana only: the raw days read (for the wallet's own requests), the treasury key. */
-  daysRead: Map<number, RDay>; treasury: string;
+  /** Solana only: the raw days read (for the wallet's own requests), the treasury key, the user lead (ordinary
+   *  requests for a day stop this many seconds before its cutoff) and the two vaults' keys allowed in that gap. */
+  daysRead: Map<number, RDay>; treasury: string; userLead: number; vaults: string[];
+  /** The browser's clock (seconds) when `now`, the chain's clock, was read: the chain can run behind or ahead. */
+  readAt: number;
 };
 export type Exit = { day: number; tier: number; ready: boolean; tokens: bigint; cutoff: number; ep: Ep };
 export type Mine = { bal: bigint; allowance: bigint; eth: bigint; pos: { tier: number; tokens: bigint; shares: bigint; pending: { day: number; amount: bigint; cutoff: number; ep: Ep }[] }[]; exits: Exit[] };
@@ -178,7 +188,7 @@ export async function loadState(pool: Pool): Promise<St> {
   for (let d = ls; last && last.state !== SETTLED && d > 1; ) { const [b] = await getMany([dayPda(pool.address, --d)]); last = b ? decodeDay(b) : null; }
   const eps = ahead.map((d) => days.get(d)).filter(Boolean).map((d) => toEp(d!));
   return { pool, now, problem, lastScheduled: sched, lastSettled: ls, lastValue: p.lastValue, dispute: p.disputeWindowSecs, feeBps: p.feeBps, fundingBps: p.fundingBps, paused: p.paused, tiers: p.tiers, hedge, treasuryTok, waiting,
-    open: eps.find((e) => e.cutoff > now) ?? null, next: eps.find((e) => e.day === ls + 1) ?? null, settled: last && last.state === SETTLED ? toEp(last) : null, daysRead: days, treasury: p.treasury };
+    open: eps.find((e) => e.cutoff > now) ?? null, next: eps.find((e) => e.day === ls + 1) ?? null, settled: last && last.state === SETTLED ? toEp(last) : null, daysRead: days, treasury: p.treasury, userLead: p.userLeadSecs, vaults: p.vaults, readAt: Date.now() / 1000 };
 }
 
 /** On Solana every request lives in the wallet's position accounts: nothing to remember in the browser. */

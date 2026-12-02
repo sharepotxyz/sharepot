@@ -13,6 +13,7 @@ import { ALL_POOLS, api, esc, poolLabel, exposures, fillOf, fmtTime, hex, loadMi
 import { buildLedger, type LedgerDay, type LedgerEvent, type LedgerRow, type TierSum } from "./perp-ledger";
 import { getSession, mountShell, onHealth, onSession, oursKind } from "./perp-shell";
 import { effBlock } from "./perp-viz";
+import * as ext from "./perp-ext";
 
 type Row = LedgerEvent & { sym: string; pool: string };
 type Act = { address: string; indexedAt: number | null; pools: Record<string, { symbol: string; retired: boolean; deposited: string; withdrawn: string }>; rows: Row[] };
@@ -128,7 +129,7 @@ function render() {
       if (!p.shares && !p.pending.length && !ex.length) return "";
       const lines = [
         p.shares ? `<b>${esc(pt("me.hold"))}</b> ${money(p.tokens)}${effBlock(t, fillOf(t, e), p.tokens, px, v.pool.symbol, v.pool.tokenSymbol)}` : "",
-        ...p.pending.map((q) => `<b>${esc(pt("me.waitIn"))}</b> ${tok(q.amount)} ${T} <span class="note">· ${esc(fmtTime(q.cutoff))}</span>${!other && v.st.open && q.day === v.st.open.day && q.cutoff > v.st.now ? ` <a href="${href(v.pool)}">${esc(pt("me.cancelLink"))}</a>` : ""}${why(waitWhy(q.ep, "in", v.st.now, v.st.dispute))}`),
+        ...p.pending.map((q) => `<b>${esc(pt("me.waitIn"))}</b> ${tok(q.amount)} ${T} <span class="note">· ${esc(fmtTime(q.cutoff))}</span>${!other && v.st.open && q.day === v.st.open.day && ext.requestEnd(q.cutoff) > v.st.now ? ` <a href="${href(v.pool)}">${esc(pt("me.cancelLink"))}</a>${ext.deadlineNote(q.cutoff, v.st.now) ? ` <span class="note">${esc(ext.deadlineNote(q.cutoff, v.st.now))}</span>` : ""}` : ""}${why(waitWhy(q.ep, "in", v.st.now, v.st.dispute))}`),
         ...ex.map((x) => x.ready ? `<b>${esc(pt("me.ready"))}</b> ${tok(x.tokens)} ${T} <a href="${href(v.pool)}">${esc(pt("me.withdraw"))}</a>`
           : `<b>${esc(pt("me.waitOut"))}</b> ${esc(pt("me.about"))} ${tok(x.tokens)} ${T} <span class="note">· ${esc(fmtTime(x.cutoff))}</span>${why(waitWhy(x.ep, "out", v.st.now, v.st.dispute))}`)].filter(Boolean);
       const r = result[t.i];

@@ -1,0 +1,61 @@
+/* SharePot Perp on Solana only (sperp*.html): the vaults page and the vault parts of the shared pages. On top of
+   styles.css and perp.css, same palette (CSS variables, light and dark) and controls. */
+
+/* faucet: the stock card and the USDC card stacked in the right column */
+.fcol{display:grid;gap:14px;min-width:0}
+
+/* pool page: the next close forecast */
+.pfcsub{margin:0 0 12px}
+.pfcfund{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 8px;margin-top:12px;font-size:13.5px}.pfcfund>span:first-child{color:var(--dim)}
+.pfcyou{margin-top:12px;padding:10px 12px;border-radius:10px;background:var(--accent-bg);font-size:13.5px;line-height:1.45}.pfcyou b{display:block;font-weight:600}
+.pfcv{list-style:none;margin:12px 0 0;padding:0;display:grid;gap:4px;font-size:13px}.pfcv b{font-weight:600}
+.pfc .pfchow{margin-top:10px}
+.pchip a{color:inherit;text-decoration:underline dotted;text-underline-offset:3px}
+
+/* vaults: the two vault tabs */
+.pvtabs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin:0 0 16px;max-width:620px}
+.pvtab{display:flex;flex-direction:column;align-items:flex-start;gap:1px;text-align:left;padding:10px 12px;min-width:0;min-height:44px}
+.pvtab b{font-size:15px}.pvtab small{color:var(--dim);font-size:12px;line-height:1.35}.pvtab .pvtabv{font-size:13px;color:var(--fg);font-variant-numeric:tabular-nums;margin-top:2px}
+.pvtab.on{border-color:var(--accent);background:var(--accent-bg)}
+
+/* vaults: the member's money first */
+.pvyou .pvbig{font-size:30px;font-weight:700;letter-spacing:-.02em;line-height:1.15;font-variant-numeric:tabular-nums}
+.pvyou .pvbigsub{color:var(--dim);font-size:13px;margin:2px 0 12px}
+.pvrows{display:grid;gap:8px}
+.pvrow{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px 12px;padding:10px 12px;border-radius:10px;background:var(--surface2)}
+.pvrow>div{min-width:0;flex:1 1 220px}.pvrow b{font-weight:600}.pvrow .note{display:block;margin-top:2px}
+.pvrow.ok{background:var(--ok-bg)}
+.pvrow button{min-height:44px}
+.pvwhy{margin:4px 0 14px;font-size:14px;line-height:1.5}
+.pvkv{margin-top:12px}
+
+/* vaults: deposit / withdraw */
+.pvseg{display:grid;grid-template-columns:1fr 1fr;gap:4px;background:var(--surface2);border-radius:10px;padding:3px;margin-bottom:14px}
+.pvseg button{border:0;background:none;min-height:40px;color:var(--dim);font-weight:500}.pvseg button.on{background:var(--surface);color:var(--fg);box-shadow:0 1px 2px rgba(0,0,0,.08)}
+.pvpcts{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px;margin-bottom:10px}
+.pvpcts button{min-height:44px;padding:6px 4px}.pvpcts button.on{border-color:var(--accent);background:var(--accent-bg);color:var(--accent);font-weight:600}
+.pvwmode{display:flex;gap:8px;align-items:center;margin-bottom:10px;font-size:13px}
+.pvwmode button{padding:6px 10px;min-height:44px}
+.pvprev{padding:10px 0;border-top:1px solid var(--line);margin:4px 0 10px;font-size:13.5px;display:grid;gap:4px}
+.pin button.ghost{min-height:40px}
+
+/* vaults: what it did at each close */
+.pvchart{margin:4px 0 12px}
+.pvchart svg{display:block;width:100%;height:auto;overflow:visible}
+.pvchart .ax{stroke:var(--line);stroke-width:1}
+.pvchart .ln{stroke:var(--accent);stroke-width:2;fill:none;stroke-linejoin:round;stroke-linecap:round}
+.pvchart .dot{fill:var(--accent);stroke:var(--surface);stroke-width:2}
+.pvchart .hit{fill:transparent;cursor:default}
+.pvchart .hit:hover+.dot,.pvchart .dot.hi{r:5}
+.pvchart text{fill:var(--dim);font-size:11px;font-family:var(--font)}
+.pvtip{font-size:12.5px;color:var(--dim);min-height:1.5em}
+.pvhist td.num,.pvhist th.num{text-align:right;font-variant-numeric:tabular-nums}
+@media(max-width:640px){.pvhist thead{display:none}.pvhist table,.pvhist tbody,.pvhist tr,.pvhist td{display:block;width:100%}.pvhist tr{padding:10px 0;border-top:1px solid var(--line)}.pvhist tr:first-child{border-top:0}.pvhist td{border:0;padding:2px 0;white-space:normal;text-align:left!important}.pvhist td[data-l]::before{content:attr(data-l) " ";color:var(--dim);font-size:12.5px}}
+
+/* vaults: what the keeper can and cannot do */
+.pvtrust ul{margin:0;padding-left:20px;display:grid;gap:8px}
+
+/* tap targets: every control these pages add is at least 44 px tall */
+.pvseg button,.fcard button,.fcard a.btn,.pfaucetcta{min-height:44px}
+.fcard a.btn{display:flex;align-items:center;justify-content:center}
+.pvv .pdecay summary,.pfc .pdecay summary{display:inline-flex;align-items:center;min-height:44px}

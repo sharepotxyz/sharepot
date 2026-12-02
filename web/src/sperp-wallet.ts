@@ -17,6 +17,8 @@ export type WalletChoice = { name: string; icon?: string; handle: unknown };
 export type Session = {
   label: string; address: string;
   write?: (call: { address: string; abi?: readonly unknown[]; functionName: string; args: readonly unknown[] }, onSent?: (txid: string) => void) => Promise<string>;
+  /** Solana only: sends instructions built by the page (the vault page), simulated first like `write`. */
+  send?: (ixs: TransactionInstruction[], onSent?: (txid: string) => void) => Promise<string>;
   disconnect: () => Promise<void>;
   /** for the faucet page: sign nothing, only say which key */
   publicKey: PublicKey;
@@ -88,8 +90,9 @@ async function buildIxs(user: PublicKey, call: { address: string; functionName: 
 }
 
 function sessionFor(label: string, publicKey: PublicKey, signAndSend: (tx: Transaction) => Promise<string>, disconnect: () => Promise<void>): Session {
-  const write: NonNullable<Session["write"]> = async (call, onSent) => {
-    const tx = new Transaction().add(...(await buildIxs(publicKey, call)));
+  const write: NonNullable<Session["write"]> = async (call, onSent) => send(await buildIxs(publicKey, call), onSent);
+  const send: NonNullable<Session["send"]> = async (ixs, onSent) => {
+    const tx = new Transaction().add(...ixs);
     tx.feePayer = publicKey;
     tx.recentBlockhash = (await connection.getLatestBlockhash("confirmed")).blockhash;
     // simulate first: a request that would fail says why before the wallet asks to sign
@@ -100,7 +103,7 @@ function sessionFor(label: string, publicKey: PublicKey, signAndSend: (tx: Trans
     await confirm(sig);
     return sig;
   };
-  return { label, address: publicKey.toBase58(), publicKey, write, disconnect };
+  return { label, address: publicKey.toBase58(), publicKey, write, send, disconnect };
 }
 
 const enc58 = (bytes: Uint8Array) => {

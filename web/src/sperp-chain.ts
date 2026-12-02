@@ -42,21 +42,26 @@ const big = (v: any) => BigInt(v.toString());
 const num = (v: any) => Number(v.toString());
 export type RTier = { i: number; c: number; isLong: boolean; gen: number; held: bigint; shares: bigint };
 export type RPool = { mint: string; treasury: string; feeBps: number; fundingBps: number; disputeWindowSecs: number; paused: boolean; hedgeTier: number; tiers: RTier[];
-  lastScheduled: number; lastCutoff: number; lastSettled: number; lastValue: bigint; openEpoch: number; feeShares: bigint; feeGen: number };
+  lastScheduled: number; lastCutoff: number; lastSettled: number; lastValue: bigint; openEpoch: number; feeShares: bigint; feeGen: number;
+  /** Ordinary requests for a day stop this long before its cutoff (0 = at the cutoff); `vaults` may request until it. */
+  userLeadSecs: number; vaults: string[] };
 export type Batch = { depIn: bigint; sharesOut: bigint; redIn: bigint; tokensOut: bigint; gen: number };
-export type RDay = { day: number; cutoff: number; prevCutoff: number; state: number; proposedAt: number; value: bigint; rolledTo: number; coversFrom: number; batches: Batch[][] };
+/** `redQueued[tier][bucket]`: shares asking to exit at this day's close (counted when `redGen[tier]` is the tier's gen). */
+export type RDay = { day: number; cutoff: number; prevCutoff: number; state: number; proposedAt: number; value: bigint; rolledTo: number; coversFrom: number; batches: Batch[][]; redQueued: bigint[][]; redGen: number[] };
 export type RPos = { shares: bigint; gen: number; entries: { day: number; dep: bigint; exempt: boolean }[]; exits: { day: number; red: bigint; redGen: number; exempt: boolean }[] };
 const coder = (program as any).coder.accounts;
 export const decodePool = (data: Buffer): RPool => {
   const a = coder.decode("pool", data);
   return { mint: a.mint.toBase58(), treasury: a.treasury.toBase58(), feeBps: a.feeBps, fundingBps: a.fundingBps, disputeWindowSecs: num(a.disputeWindowSecs), paused: a.paused, hedgeTier: a.hedgeTier,
     tiers: a.tiers.slice(0, a.nTiers).map((t: any, i: number) => ({ i, c: t.c, isLong: t.isLong, gen: t.gen, held: big(t.held), shares: big(t.shares) })),
-    lastScheduled: num(a.lastScheduled), lastCutoff: num(a.lastCutoff), lastSettled: num(a.lastSettled), lastValue: big(a.lastValue), openEpoch: num(a.openEpoch), feeShares: big(a.feeShares), feeGen: a.feeGen };
+    lastScheduled: num(a.lastScheduled), lastCutoff: num(a.lastCutoff), lastSettled: num(a.lastSettled), lastValue: big(a.lastValue), openEpoch: num(a.openEpoch), feeShares: big(a.feeShares), feeGen: a.feeGen,
+    userLeadSecs: num(a.userLeadSecs ?? 0), vaults: (a.vaults ?? []).map((k: PublicKey) => k.toBase58()).filter((k: string) => k !== PublicKey.default.toBase58()) };
 };
 export const decodeDay = (data: Buffer): RDay => {
   const a = coder.decode("day", data);
   return { day: num(a.day), cutoff: num(a.cutoff), prevCutoff: num(a.prevCutoff), state: a.state, proposedAt: num(a.proposedAt), value: big(a.value), rolledTo: num(a.rolledTo), coversFrom: num(a.coversFrom),
-    batches: a.batches.map((b: any[]) => b.map((x: any) => ({ depIn: big(x.depIn), sharesOut: big(x.sharesOut), redIn: big(x.redIn), tokensOut: big(x.tokensOut), gen: x.gen }))) };
+    batches: a.batches.map((b: any[]) => b.map((x: any) => ({ depIn: big(x.depIn), sharesOut: big(x.sharesOut), redIn: big(x.redIn), tokensOut: big(x.tokensOut), gen: x.gen }))),
+    redQueued: a.redQueued.map((q: any[]) => q.map(big)), redGen: a.redGen.map(Number) };
 };
 export const decodePos = (data: Buffer): RPos => {
   const a = coder.decode("position", data);

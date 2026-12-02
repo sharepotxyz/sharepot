@@ -7,12 +7,13 @@ import { setLang } from "./i18n";
 import { PLANGS, POOLS, PL, TESTNET, addrLink, ataOf, errText, esc, geo, noSend, pt, tok, txLink } from "./sperp-core";
 import { connection, isB58 } from "./sperp-chain";
 import { PublicKey } from "@solana/web3.js";
+import { getAssociatedTokenAddressSync } from "@solana/spl-token";
 import { ICON_BASE, ICON_GLOBE, ICON_ROBINHOOD, iconSolana } from "./perp-icons";
 
 const LOGO = `<svg viewBox="0 0 64 64" aria-hidden="true"><rect width="64" height="64" rx="16" fill="#5b4bdb"/><g fill="none" stroke="#fff" stroke-width="4.5" stroke-linecap="round"><path d="M24 23c-4-4 4-7 0-11"/><path d="M40 23c-4-4 4-7 0-11"/></g><rect x="6" y="30" width="52" height="8" rx="4" fill="#fff"/><path d="M12 30h40v8a16 16 0 0 1-16 16h-8a16 16 0 0 1-16-16z" fill="#fff"/><path d="M17 36h13v13.5a11 11 0 0 1-13-11z" fill="#ffd166"/><path d="M47 36H34v13.5a11 11 0 0 0 13-11z" fill="#f2545b"/></svg>`;
-export type PageName = "pool" | "history" | "me" | "faucet" | "docs";
+export type PageName = "pool" | "vault" | "history" | "me" | "faucet" | "docs";
 // the faucet only on a test network: a mainnet build has no link to it
-const PAGES: [PageName, string, string][] = ([["pool", "/", "nav.pool"], ["history", "/history", "nav.history"], ["me", "/me", "nav.me"], ["faucet", "/faucet", "nav.faucet"], ["docs", "/docs", "nav.docs"]] as [PageName, string, string][]).filter(([k]) => k !== "faucet" || TESTNET);
+const PAGES: [PageName, string, string][] = ([["pool", "/", "nav.pool"], ["vault", "/vault", "nav.vault"], ["history", "/history", "nav.history"], ["me", "/me", "nav.me"], ["faucet", "/faucet", "nav.faucet"], ["docs", "/docs", "nav.docs"]] as [PageName, string, string][]).filter(([k]) => k !== "faucet" || TESTNET);
 // The same product family on the other chains (the four-range daily pools): one-way links, see the docs.
 // Every chain the product family runs on, as marks: this one (no link) and the others (the four-range daily pools,
 // one-way links, see the docs). A new chain is one more entry here.
@@ -25,8 +26,10 @@ const CHAINS: Chain[] = [
 const HERE = CHAINS.find((c) => !c.href)!;
 
 // ---------------------------------------------------------------- site API flags
-/** /api/health: whether this site has a faucet, and which wallets are ours (demo bots, the treasury). */
-export const health: { faucet: boolean; demoWallets: string[]; treasury: string | null } = { faucet: false, demoWallets: [], treasury: null };
+/** /api/health: whether this site has a faucet, and which wallets are ours (demo bots, the treasury); the vaults' test
+ *  USDC mint and the pool's user lead (seconds before each bell when ordinary requests stop), null until known. */
+export const health: { faucet: boolean; demoWallets: string[]; treasury: string | null; usdcMint: string | null; userLeadSecs: number | null; vaults: { kind: number; vault: string; authority: string }[] } =
+  { faucet: false, demoWallets: [], treasury: null, usdcMint: null, userLeadSecs: null, vaults: [] };
 /** "bot" / "treasury" when `addr` is one of ours, else null (base58 keys compare exactly). */
 export const oursKind = (addr: string) => (health.demoWallets.includes(addr) ? "bot" : health.treasury && health.treasury === addr ? "treasury" : null);
 const healthListeners: (() => void)[] = [];
@@ -45,11 +48,15 @@ loadHealth().then((h) => {
   health.faucet = !!h?.faucet;
   health.demoWallets = Array.isArray(h?.demoWallets) ? h.demoWallets.filter(isB58) : [];
   health.treasury = isB58(h?.treasury) ? h.treasury : null;
+  health.usdcMint = isB58(h?.usdcMint) ? h.usdcMint : null;
+  health.userLeadSecs = Number.isSafeInteger(h?.userLeadSecs) && h.userLeadSecs >= 0 ? h.userLeadSecs : null;
+  health.vaults = (Array.isArray(h?.vaults) ? h.vaults : []).filter((v: any) => v && (v.kind === 0 || v.kind === 1) && isB58(v.vault) && isB58(v.authority)).map((v: any) => ({ kind: v.kind, vault: v.vault, authority: v.authority }));
   healthListeners.forEach((f) => f());
+  if (health.usdcMint) refreshWallet();
 }).catch(() => {});
 /** Asks the site's faucet for SOL for fees and test tokens for `addr` (one transaction); the result line (HTML). */
-export async function askFaucet(addr: string): Promise<string> {
-  const r = await fetch("/api/faucet", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ address: addr }) });
+export async function askFaucet(addr: string, token?: "usdc"): Promise<string> {
+  const r = await fetch("/api/faucet", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(token ? { address: addr, token } : { address: addr }) });
   const j = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(j.error ?? `HTTP ${r.status}`);
   setTimeout(refreshWallet, 500);
@@ -59,7 +66,7 @@ export async function askFaucet(addr: string): Promise<string> {
 // ---------------------------------------------------------------- wallet session
 let session: Session | null = null;
 /** SOL for fees (lamports) and each pool's stock token (POOLS order), null = not read yet. */
-let eth: bigint | null = null, stockBals: (bigint | null)[] = POOLS.map(() => null);
+let eth: bigint | null = null, stockBals: (bigint | null)[] = POOLS.map(() => null), usdcBal: bigint | null = null;
 /** The top bar's dropdowns: at most one is open; opening one closes the others. */
 type MenuName = "wallet" | "nav" | "lang" | "chain";
 let open: MenuName | null = null;
@@ -75,7 +82,7 @@ export const onSession = (fn: (s: Session | null) => void) => { listeners.push(f
 /** The connected wallet's SOL for fees, in lamports (null = not read yet). */
 export const walletEth = () => eth;
 function setSession(s: Session | null) {
-  session = s; if (open === "wallet") open = null; eth = null; stockBals = POOLS.map(() => null);
+  session = s; if (open === "wallet") open = null; eth = null; stockBals = POOLS.map(() => null); usdcBal = null;
   try { s ? localStorage.setItem(WALLET_KEY, s.label) : localStorage.removeItem(WALLET_KEY); } catch {}
   renderWallet(); refreshWallet();
   listeners.forEach((f) => { try { f(s); } catch (e) { console.error(e); } });
@@ -83,10 +90,14 @@ function setSession(s: Session | null) {
 export async function refreshWallet() {
   if (!session) { renderWallet(); return; }
   const s = session, a = s.address;
-  const [e, ...bs] = await Promise.all([connection.getBalance(new PublicKey(a), "confirmed").then(BigInt).catch(() => null),
-    ...POOLS.map(async (p) => { try { const r = await connection.getTokenAccountBalance(await ataOf(p, a), "confirmed"); return BigInt(r.value.amount); } catch (err: any) { return /could not find account|Invalid param/i.test(String(err?.message ?? err)) ? 0n : null; } })]);
+  const tokBal = async (ata: PublicKey) => { try { const r = await connection.getTokenAccountBalance(ata, "confirmed"); return BigInt(r.value.amount); } catch (err: any) { return /could not find account|Invalid param/i.test(String(err?.message ?? err)) ? 0n : null; } };
+  const usdcAta = async () => { const m = health.usdcMint; if (!m) return null; const i = await connection.getAccountInfo(new PublicKey(m)); return i ? getAssociatedTokenAddressSync(new PublicKey(m), new PublicKey(a), false, i.owner) : null; };
+  const [e, u, ...bs] = await Promise.all([connection.getBalance(new PublicKey(a), "confirmed").then(BigInt).catch(() => null),
+    usdcAta().then((x) => (x ? tokBal(x) : null)).catch(() => null),
+    ...POOLS.map(async (p) => tokBal(await ataOf(p, a)))]);
   if (session !== s) return;   // switched wallets meanwhile
   if (e != null) eth = e;
+  if (u != null) usdcBal = u;
   bs.forEach((b, i) => { if (b != null) stockBals[i] = b; });
   renderWallet();
 }
@@ -103,6 +114,7 @@ function renderWallet() {
     el.innerHTML = `<button class="wbtn" id="pwbtn" aria-expanded="${isOpen("wallet")}"><span class="dot"></span><span class="mono">${esc(a.slice(0, 6) + "…" + a.slice(-4))}</span></button>${isOpen("wallet") ? `<div class="menu" id="pwmenu">
       <div class="mh">${esc(session.label === TEST_WALLET ? pt("wallet.test") : session.label)}</div>
       ${POOLS.map((p, i) => `<div class="pwbal"><span>${esc(p.tokenSymbol)}${TESTNET ? ` <small>${esc(pt("wallet.testTok"))}</small>` : ""}</span><b>${esc(bal(stockBals[i], (x) => tok(x)))}</b></div>`).join("")}
+      ${health.usdcMint ? `<div class="pwbal"><span>USDC${TESTNET ? ` <small>${esc(pt("wallet.testTok"))}</small>` : ""}</span><b>${esc(bal(usdcBal, (x) => (Number(x) / 1e6).toLocaleString("en-US", { maximumFractionDigits: 2 })))}</b></div>` : ""}
       <div class="pwbal"><span>SOL <small>${esc(pt("wallet.forFees"))}</small></span><b>${esc(bal(eth, (x) => (Number(x) / 1e9).toFixed(4)))}</b></div>
       ${TESTNET ? `<a class="mi" href="/faucet">${esc(pt("wallet.faucet"))}</a>` : ""}<hr>
       <button id="pwcopy">${esc(pt("wallet.copy"))}</button><a class="mi" href="/me">${esc(pt("nav.me"))}</a><button id="pwdis">${esc(pt("wallet.disconnect"))}</button></div>` : ""}`;

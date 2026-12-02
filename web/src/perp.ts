@@ -10,6 +10,8 @@ import {
 } from "./perp-core";
 import { health, mountShell, onHealth, onSession, refreshWallet } from "./perp-shell";
 import { balanceChart, effBlock, scenarioChart, tierGlyph } from "./perp-viz";
+// what one chain adds (Solana: the vaults, the user lead, the next close forecast); every hook is a no-op on Base
+import * as ext from "./perp-ext";
 
 let session: Session | null = null;
 
@@ -34,7 +36,7 @@ async function refresh() {
     st = s; loadErr = ""; lastOkAt = Date.now(); armBellTimers(s);
     if (!p.retired) closes[p.symbol] = s.lastValue > 0n ? price(s) : null;   // the tabs show the live pools' closes
     render();   // the pool first; the wallet's side follows
-    const m = session ? await loadMine(s, session.address as Address) : null;
+    const [m] = await Promise.all([session ? loadMine(s, session.address as Address) : null, ext.loadExtra(s)]);
     if (p !== pool) return;
     mine = m;
   } catch (e) {
@@ -48,15 +50,20 @@ async function refresh() {
 // the bell — an entry or exit is then filled at the NEXT close, a cancel fails or takes back the next day's entry —
 // while the page said otherwise. The chain itself takes requests up to the bell; this margin is the site's own.
 const LOCK_SECS = Number(import.meta.env.VITE_PERP_LOCK_SECS ?? 300);   // a local test build shortens it (days a minute long)
-/** True from LOCK_SECS before the open day's bell until the page has read the next open day. */
-const nearBell = (s: St) => !!s.open && s.open.cutoff - Date.now() / 1000 < LOCK_SECS;
+/** From when the site sends nothing for the open day: LOCK_SECS before its bell, or what the chain's site says (Solana:
+ *  its user deadline, ext.lockFrom). */
+const lockAt = (s: St) => ext.lockFrom(s) ?? (s.open ? s.open.cutoff - LOCK_SECS : Infinity);
+/** True from lockAt until the page has read the next open day. */
+const nearBell = (s: St) => !!s.open && Date.now() / 1000 > lockAt(s);
+/** Why nothing is sent right now (the order button, its note, the positions note). */
+const lockWords = (s: St) => ext.lockTexts(s) ?? { btn: pt("ord.locked"), note: pt("ord.lockedNote", { time: fmtTime(s.open?.cutoff ?? 0) }), pos: pt("pos.locked") };
 let lockTimers: number[] = [];
 /** Re-renders when the margin starts and re-reads the pool just after the bell (the next close then opens). */
 function armBellTimers(s: St) {
   lockTimers.forEach((t) => clearTimeout(t)); lockTimers = [];
   if (!s.open) return;
   const at = (sec: number, fn: () => void) => { const ms = sec * 1000 - Date.now(); if (ms > 0 && ms < 2 ** 31 - 1) lockTimers.push(window.setTimeout(fn, ms)); };
-  at(s.open.cutoff - LOCK_SECS + 1, () => render());
+  at(lockAt(s) + 1, () => render());
   at(s.open.cutoff + 5, () => { if (!busy) refresh(); });
 }
 
@@ -82,14 +89,15 @@ function marketCard(s: St) {
   const wl = side(true), ws = side(false);
   const now = Date.now() / 1000;
   // three tiles (they wrap, never squeeze): the next close, the last settled close, the funding rate
-  const tile = (label: string, value: string, sub: string) => `<div class="ptile"><span>${esc(label)}</span><b>${esc(value)}</b>${sub ? `<small>${esc(sub)}</small>` : ""}</div>`;
+  const tile = (label: string, value: string, sub: string, sub2 = "") => `<div class="ptile"><span>${esc(label)}</span><b>${esc(value)}</b>${sub ? `<small>${esc(sub)}</small>` : ""}${sub2 ? `<small>${esc(sub2)}</small>` : ""}</div>`;
   const tiles = `<div class="ptiles">
-    ${!s.open ? tile(pt("mk.nextClose"), pt("mk.noneScheduled"), "") : tile(pt("mk.nextClose"), s.open.cutoff > now ? left(s.open.cutoff, now) : fmtTime(s.open.cutoff), s.open.cutoff > now ? fmtTime(s.open.cutoff) : "")}
+    ${!s.open ? tile(pt("mk.nextClose"), pt("mk.noneScheduled"), "") : tile(pt("mk.nextClose"), s.open.cutoff > now ? left(s.open.cutoff, now) : fmtTime(s.open.cutoff), s.open.cutoff > now ? fmtTime(s.open.cutoff) : "", s.open.cutoff > now ? ext.deadlineNote(s.open.cutoff, now) : "")}
     ${s.settled ? tile(pt("mk.lastClose"), usd(px), fmtDate(s.settled.cutoff)) : tile(pt("mk.lastClose"), "—", pt("mk.noCloseYet"))}
     ${tile(pt("mk.funding"), pt("mk.fundDay", { pct: pct(Math.abs(f), 3) }), pt("mk.fundYear", { who, pct: pct(Math.abs(f) * 252, 1) }))}
   </div>`;
   const chips = [
-    s.treasuryTok > 0n ? `<span class="pchip">${esc(pt("mk.chipTreasury", { usd: dollars(Number(s.treasuryTok)) }))}</span>` : "",
+    s.treasuryTok > 0n && ext.treasuryShown(s) ? `<span class="pchip">${esc(pt("mk.chipTreasury", { usd: dollars(Number(s.treasuryTok)) }))}</span>` : "",
+    ext.poolChips(s),
     wl + ws > 0n && e.L + e.S > 0 ? `<span class="pchip">${esc(pt("mk.chipWaiting", { l: tok(wl), s: tok(ws), tok: s.pool.tokenSymbol }))}</span>` : "",
     health.demoWallets.length ? `<span class="pchip">${pt("mk.chipDemo", { n: health.demoWallets.length })}</span>` : "",
   ].filter(Boolean).join("");
@@ -119,7 +127,10 @@ function orderCard(s: St) {
   const fee = amt ? (amt * BigInt(s.feeBps)) / 10_000n : 0n, net = amt ? amt - fee : 0n;
   // the pool at this entry's close: entries waiting for a close are in by then (before their fees: close enough here)
   const atClose = s.tiers.map((x) => ({ ...x, held: x.held + (s.waiting[x.i] ?? 0n) }));
-  const e = exposures(atClose, net > 0n ? { tier: t.i, amount: net } : undefined);
+  // (or the chain's own forecast of that close, ext.closeExposure: exits and the vaults' moves too)
+  const ce = ext.closeExposure(s), add = t.c * Number(net);
+  const e = ce ? { L: ce.L + (t.isLong ? add : 0), S: ce.S + (t.isLong ? 0 : add), M: Math.min(ce.L + (t.isLong ? add : 0), ce.S + (t.isLong ? 0 : add)) }
+    : exposures(atClose, net > 0n ? { tier: t.i, amount: net } : undefined);
   const f = fillOf(t, e), k = netLev(t, f), fd = fundingDaily(s.fundingBps, e);
   const crowdedLong = fd > 0, mineCrowded = t.isLong === crowdedLong, fPos = Math.abs(fd) * t.c * f;
   const funding = fd === 0 || f === 0 ? pt("ord.fundNone") : mineCrowded ? pt("ord.fundPay", { pct: pct(fPos, 3) }) : pt("ord.fundRecv", { pct: pct(fPos, 3) });
@@ -138,7 +149,7 @@ function orderCard(s: St) {
   const needApprove = !!(amt && mine && mine.allowance < amt);
   // test tokens are on their own page (/faucet); pointed to only when this wallet is short of them
   const toFaucet = TESTNET && !!mine && (mine.bal === 0n || mine.eth === 0n || over);
-  const btn = !session ? pt("ord.connect") : !s.open ? pt("ord.noOpen") : locked ? pt("ord.locked") : needApprove ? pt("ord.approve", { tok: s.pool.tokenSymbol }) : pt("ord.submit");
+  const btn = !session ? pt("ord.connect") : !s.open ? pt("ord.noOpen") : locked ? lockWords(s).btn : needApprove ? pt("ord.approve", { tok: s.pool.tokenSymbol }) : pt("ord.submit");
   return `<section class="card pord">
     <h2>${esc(pt("ord.title"))}</h2>
     <div class="ptiers" role="radiogroup">${s.tiers.map((x) => `<button role="radio" aria-checked="${x.i === t.i}" class="ptier ${tierCls(x)}${x.i === t.i ? " on" : ""}" data-tier="${x.i}" title="${esc(pt(tierKey(x) + ".d"))}">${tierGlyph(x)}<b>${esc(pt(tierKey(x)))}</b></button>`).join("")}</div>
@@ -151,9 +162,9 @@ function orderCard(s: St) {
       ${scenarioChart(S, k, kFull, net > 0n ? (Number(net) / 1e8) * price(s) : 0)}
       ${why && !actsLong ? `<div class="note pwarn">${esc(why)}</div>` : ""}
       <div class="ptiles sm">${tile(pt("ord.funding"), funding)}${tile(pt("ord.zero"), zero)}${tile(pt("ord.fee"), pt("ord.feeVal", { pct: pct(s.feeBps / 1e4, 1), n: tok(fee, 8), tok: s.pool.tokenSymbol }))}</div>
-      ${s.open ? `<div class="note">${esc(pt("ord.priceShort", { time: fmtTime(s.open.cutoff) }))}</div>${Math.abs(k) > 1.05 ? `<details class="pdecay"${decayOpen ? " open" : ""}><summary>${esc(pt("ord.decayShort"))} ⓘ</summary><div class="note">${esc(pt("ord.decay"))}</div></details>` : ""}` : ""}
+      ${s.open ? `<div class="note">${esc(pt("ord.priceShort", { time: fmtTime(s.open.cutoff) }))}${!locked && ext.deadlineNote(s.open.cutoff, Date.now() / 1000) ? `<br>${esc(ext.deadlineNote(s.open.cutoff, Date.now() / 1000))}` : ""}</div>${Math.abs(k) > 1.05 ? `<details class="pdecay"${decayOpen ? " open" : ""}><summary>${esc(pt("ord.decayShort"))} ⓘ</summary><div class="note">${esc(pt("ord.decay"))}</div></details>` : ""}` : ""}
     </div>
-    ${locked && s.open ? `<div class="note pwarn">${esc(pt("ord.lockedNote", { time: fmtTime(s.open.cutoff) }))}</div>` : ""}
+    ${locked && s.open ? `<div class="note pwarn">${esc(lockWords(s).note)}</div>` : ""}
     ${over ? `<div class="note warn">${esc(pt("ord.tooBig"))}</div>` : ""}
     ${toFaucet ? `<div class="note">${pt("ord.toFaucet", { tok: esc(s.pool.tokenSymbol) })}</div>` : ""}
     <button class="primary big" id="penter" ${can && !busy && !over && !!amt && !badAmt ? "" : "disabled"}>${esc(btn)}</button>
@@ -182,10 +193,10 @@ function positionsCard(s: St) {
       <div class="pexit"><input data-exitamt="${t.i}" inputmode="decimal" placeholder="${esc(pt("pos.exitAmt", { tok: s.pool.tokenSymbol }))}" value="${esc(exitStr[t.i] ?? "")}"><button data-exit="${t.i}" ${busy || !s.open || s.paused || noSend() || !!s.problem || locked ? "disabled" : ""}>${esc(pt("pos.exit"))}</button><button class="ghost" data-exitall="${t.i}" ${busy || !s.open || s.paused || noSend() || !!s.problem || locked ? "disabled" : ""}>${esc(pt("pos.exitAll"))}</button></div>` : "";
     return `<div class="pposr"><div class="pposh"><b class="tc-${tierCls(t)}">${esc(pt(tierKey(t)))}</b></div>${held}${pend}${exits}</div>`;
   }).join("");
-  return `<section class="card ppos"><h2>${esc(pt("pos.title"))}</h2>${rows && locked ? `<div class="note pwarn">${esc(pt("pos.locked"))}</div>` : ""}${rows || `<div class="note">${esc(pt("pos.none"))}</div>`}${msgs.pos ? `<div class="note pmsg">${msgs.pos}</div>` : ""}</section>`;
+  return `<section class="card ppos"><h2>${esc(pt("pos.title"))}</h2>${rows && locked ? `<div class="note pwarn">${esc(lockWords(s).pos)}</div>` : ""}${rows || `<div class="note">${esc(pt("pos.none"))}</div>`}${msgs.pos ? `<div class="note pmsg">${msgs.pos}</div>` : ""}</section>`;
 }
 
-const rules = (s: St) => `<details class="card prules"><summary>${esc(pt("rules.title"))}</summary><ol>${[1, 2, 3, 4, 5, 6, 7].map((i) => `<li>${pt("rules." + i, { sym: esc(s.pool.symbol) })}</li>`).join("")}</ol></details>`;
+const rules = (s: St) => `<details class="card prules"><summary>${esc(pt("rules.title"))}</summary><ol>${[1, 2, 3, 4, 5, 6, 7].map((i) => `<li>${ext.rule(s, i) ?? pt("rules." + i, { sym: esc(s.pool.symbol) })}</li>`).join("")}</ol></details>`;
 
 function render() {
   const root = document.getElementById("perp")!;
@@ -205,7 +216,7 @@ function render() {
     + (st.pool.retired ? `<div class="card pwarn">${esc(pt("ret.banner", { sym: st.pool.symbol }))}</div>` : "")
     // a later read failed: what is shown is the last good one, and says from when
     + (loadErr && lastOkAt ? `<div class="card pwarn perr" title="${esc(loadErr)}"><p>${esc(pt("err.stale", { time: new Date(lastOkAt).toLocaleTimeString(LOCALE, { hour: "2-digit", minute: "2-digit" }) }))}</p>${retryBtn}</div>` : "");
-  root.innerHTML = hero + tabs + problem + `<div class="pgrid">${marketCard(st)}${orderCard(st)}${positionsCard(st)}${rules(st)}</div>`
+  root.innerHTML = hero + tabs + problem + `<div class="pgrid">${marketCard(st)}${ext.forecastCard(st, { tier: st.tiers[pick] ?? st.tiers[0], amount: parseAmount(amountStr) })}${orderCard(st)}${positionsCard(st)}${rules(st)}</div>`
     + (loadErr ? `<div class="note warn">${esc(pt("err", { err: loadErr }))}</div>` : "");
   bind();
   if (keepFocus) {
@@ -234,7 +245,7 @@ function bind() {
   if (ent) ent.onclick = () => run("enter", async () => {
     // every send goes to the pool whose numbers were on screen (s.pool), never to whatever is picked by the time it signs
     const s = st!, t = s.tiers[pick], a = parseAmount(amountStr), P = s.pool.address as Address, TOKEN = s.pool.token as Address;
-    if (nearBell(s)) throw new Error(pt("ord.locked"));
+    if (nearBell(s)) throw new Error(lockWords(s).btn);
     if (!session?.write) throw new Error(pt("ord.connect"));
     if (!a) throw new Error(pt("ord.zeroAmt"));
     let h = "";
@@ -245,7 +256,7 @@ function bind() {
       msgs.enter = esc(pt("ord.approving", { tok: s.pool.tokenSymbol })); render();
       await session.write({ address: TOKEN, abi: erc20, functionName: "approve", args: [P, MAXU] });
     }
-    if (nearBell(s)) throw new Error(pt("ord.locked"));   // again: an approval may have taken the user past the margin
+    if (nearBell(s)) throw new Error(lockWords(s).btn);   // again: an approval may have taken the user past the margin
     msgs.enter = esc(pt("ord.sending")); render();
     h = await session.write({ address: P, abi, functionName: "requestDeposit", args: [t.i, a] });
     amountStr = "";
@@ -254,7 +265,7 @@ function bind() {
   document.querySelectorAll<HTMLInputElement>("input[data-exitamt]").forEach((i) => (i.oninput = () => { exitStr[Number(i.dataset.exitamt)] = i.value; }));
   const exit = (tier: number, all: boolean) => run("pos", async () => {
     const s = st!, p = mine!.pos[tier], P = s.pool.address as Address;
-    if (nearBell(s)) throw new Error(pt("ord.locked"));
+    if (nearBell(s)) throw new Error(lockWords(s).btn);
     let shares = p.shares;
     if (!all) {
       const why = amountProblem(exitStr[tier] ?? ""), a = parseAmount(exitStr[tier] ?? "");
@@ -276,7 +287,7 @@ function bind() {
     const back = cancelRefund(s, q.amount);
     if (!window.confirm(pt("pos.cancelAsk", { n: tok(back), tok: s.pool.tokenSymbol, fee: tok(q.amount - back, 8) }))) return;
     run("pos", async () => {
-      if (nearBell(s)) throw new Error(pt("ord.locked"));
+      if (nearBell(s)) throw new Error(lockWords(s).btn);
       const h = await session!.write!({ address: s.pool.address as Address, abi, functionName: "cancelDeposit", args: [tier, 0n] });
       return esc(pt("pos.cancelled", { n: tok(back), tok: s.pool.tokenSymbol, fee: tok(q.amount - back, 8) })) + txLink(h);
     });
@@ -293,6 +304,7 @@ mountShell("pool");
 document.title = `SharePot Perp · ${pool?.symbol ?? ""}`;
 onSession((s) => { session = s; refresh(); });
 onHealth(() => render());
+ext.onExtra(() => render());
 render();
 refresh();
 setInterval(() => { if (!busy && document.visibilityState === "visible") refresh(); }, 30_000);
