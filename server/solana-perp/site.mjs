@@ -7,19 +7,24 @@
 //                             funding, the transactions, a summary of the price evidence
 //   /api/evidence/SYM/:day    the evidence file byte for byte: its sha256 is the hash recorded on-chain
 //   /api/activity/:address    one wallet's entries, cancels, exits, bookings and withdrawals in every pool
-//   /api/faucet (POST)        {address}: devnet SOL for fees and test stock tokens (test networks only)
+//   /api/vault-plan?s=SYM|pool=…  the vault keeper's plan for the current day (server/solana-vault/keeper.mjs writes
+//                             DATA_DIR/perp/<chain>/<pool>/vault-plan.json), as written; null when missing or older than
+//                             15 min (the keeper has stopped). Contract: server/solana-vault/INTERFACE.md
+//   /api/faucet (POST)        {address}: devnet SOL for fees and test stock tokens; {address, token: "usdc"}: SOL and
+//                             test USDC (minted: the faucet key is the mock USDC's mint authority). Test networks only.
 //   /api/feedback (POST)      free-text feedback
 // The event index (DATA_DIR/perp/solana-<net>/<pool>/events.jsonl) is kept by this process: every 30 s it reads the
 // pool's new transactions (getSignaturesForAddress on the pool account, which every instruction touches) and parses
 // the program's events from their logs. No US block: this site has no such rule (the Base contest had one).
 //   env: PORT (5045), SOLANA_PERP_NET (devnet), CLUSTER_RPC, STATIC_DIR, DATA_DIR, FAUCET_KEYPAIR, FAUCET_RPC,
-//        FAUCET_SOL (0.05), FAUCET_TOKENS (5), FAUCET_DAILY (300)
+//        FAUCET_SOL (0.05), FAUCET_TOKENS (5), FAUCET_USDC (5000), FAUCET_DAILY (300, per token)
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
 import { Connection, Keypair, LAMPORTS_PER_SOL, PublicKey, SystemProgram, Transaction } from "@solana/web3.js";
-import { getAssociatedTokenAddressSync, createAssociatedTokenAccountIdempotentInstruction, createTransferCheckedInstruction } from "@solana/spl-token";
+import { getAssociatedTokenAddressSync, createAssociatedTokenAccountIdempotentInstruction, createTransferCheckedInstruction, createMintToInstruction } from "@solana/spl-token";
 import { CHAIN_KEY, NET, POOLS, RPC, cfg, conn, dataDir, eventsOfLogs, programId, readDays, readPool, tokenProgramOf } from "./chain.mjs";
+import { USDC_MINT, vaultList } from "../solana-vault/vchain.mjs";
 import { sourcesFor } from "./sources.mjs";
 import { clientNet } from "./client-net.mjs";
 import { cancelGross } from "./cancel-fee.mjs";
@@ -33,8 +38,10 @@ if (!POOLS.length) throw new Error(`solana-perps ${NET}: no pools`);
 const src = sourcesFor();
 const isB58 = (s) => typeof s === "string" && /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(s);
 const DEMO = (cfg.demoWallets ?? []).filter(isB58);
-let TREASURY = null;
-readPool(POOLS[0]).then((p) => { TREASURY = p.treasury; }).catch(() => {});
+let TREASURY = null, USER_LEAD = null;
+// the treasury and the user lead can change (perp configure): re-read every minute
+const readFirstPool = () => readPool(POOLS[0]).then((p) => { TREASURY = p.treasury; USER_LEAD = p.userLeadSecs; }).catch(() => {});
+readFirstPool(); setInterval(readFirstPool, 60_000).unref();
 const TYPES = { ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg", ".ico": "image/x-icon", ".json": "application/json", ".webmanifest": "application/manifest+json", ".woff2": "font/woff2", ".txt": "text/plain; charset=utf-8", ".mp4": "video/mp4" };
 const country = (req) => String(req.headers["cf-ipcountry"] ?? "").toUpperCase().slice(0, 2);
 const clientIp = (req) => String(req.headers["cf-connecting-ip"] ?? req.socket.remoteAddress ?? "?").trim();
@@ -167,6 +174,18 @@ async function readDaysView(S) {
   return S.daysCache;
 }
 
+// ---------- the vault keeper's plan ----------
+const PLAN_MAX_AGE = 15 * 60;
+/** The plan file as the keeper wrote it, or null when there is none or it is older than 15 min (by its `at`, the chain
+ *  time of the run that wrote it; by the file's mtime if it has none). */
+function vaultPlan(S) {
+  const f = path.join(S.dir, "vault-plan.json");
+  let raw; try { raw = fs.readFileSync(f); } catch { return null; }
+  let at; try { at = Number(JSON.parse(raw).at); } catch { return null; }
+  if (!Number.isFinite(at) || at <= 0) at = Math.floor(fs.statSync(f).mtimeMs / 1000);
+  return Date.now() / 1000 - at > PLAN_MAX_AGE ? null : raw;
+}
+
 // ---------- activity ----------
 const USER_EVENTS = new Set(["DepositRequested", "DepositCancelled", "RedeemRequested", "EntryBooked", "Claimed"]);
 /** One wallet's rows in every pool (each row names its pool by its base58 address as is: Solana addresses are
@@ -188,10 +207,12 @@ function activity(addr) {
 
 // ---------- faucet (test networks) ----------
 const FAUCET_SOL = Number(process.env.FAUCET_SOL ?? 0.05), FAUCET_TOKENS = Number(process.env.FAUCET_TOKENS ?? 5), FAUCET_DAILY = Number(process.env.FAUCET_DAILY ?? 300);
+const FAUCET_USDC = Number(process.env.FAUCET_USDC ?? 5000);
 const faucetKey = process.env.FAUCET_KEYPAIR;
 const faucet = cfg.test && faucetKey && fs.existsSync(faucetKey) ? Keypair.fromSecretKey(Uint8Array.from(JSON.parse(fs.readFileSync(faucetKey, "utf8")))) : null;
 const faucetConn = process.env.FAUCET_RPC && process.env.FAUCET_RPC !== RPC ? new Connection(process.env.FAUCET_RPC, "confirmed") : conn;
-let fDay = "", fToday = 0; const fAddr = new Set(), fIp = new Map();
+// the limits are per token: an address may take the stock tokens and USDC once a day each (5 a day per network, each)
+let fDay = ""; const fToday = new Map(), fAddr = new Set(), fIp = new Map();
 let fSending = Promise.resolve();
 // Cross-site guard for the two POSTs (black-box 12-01): any page elsewhere could make its visitors' browsers send a
 // "simple" text/plain POST here (no CORS preflight) and claim the faucet for an attacker with each visitor's IP. Only
@@ -206,19 +227,28 @@ const crossSite = (req) => {
 async function faucetClaim(req, res) {
   if (crossSite(req)) return json(res, 403, { error: "send JSON from this site" });
   if (!faucet) return json(res, 403, { error: `no faucet on ${cfg.name ?? NET}` });
-  const day = new Date().toISOString().slice(0, 10); if (day !== fDay) { fDay = day; fToday = 0; fAddr.clear(); fIp.clear(); }
-  let address; try { address = String(JSON.parse(await readBody(req)).address); } catch { return json(res, 400, { error: "body must be {\"address\": \"<base58>\"}" }); }
+  const day = new Date().toISOString().slice(0, 10); if (day !== fDay) { fDay = day; fToday.clear(); fAddr.clear(); fIp.clear(); }
+  let body; try { body = JSON.parse(await readBody(req)); if (!body || typeof body !== "object") throw 0; } catch { return json(res, 400, { error: "body must be {\"address\": \"<base58>\"} (and \"token\": \"usdc\" for test USDC)" }); }
+  const address = String(body.address), token = body.token == null || body.token === "" ? "stock" : String(body.token).toLowerCase();
+  if (token !== "stock" && token !== "usdc") return json(res, 400, { error: "token must be \"usdc\" (or left out for the test stock tokens)" });
   let to; try { if (!isB58(address)) throw 0; to = new PublicKey(address); } catch { return json(res, 400, { error: "address must be a Solana address (base58)" }); }
-  const ip = clientNet(clientIp(req));   // an IPv6 client counts as its /64
-  if (fAddr.has(address)) return json(res, 429, { error: "this address already received test tokens today" });
-  if ((fIp.get(ip) ?? 0) >= 5) return json(res, 429, { error: "too many faucet requests from this network today" });
-  if (fToday >= FAUCET_DAILY) return json(res, 429, { error: "the faucet is empty for today, try tomorrow" });
-  fAddr.add(address); fIp.set(ip, (fIp.get(ip) ?? 0) + 1); fToday++;
-  const undo = () => { fAddr.delete(address); fIp.set(ip, Math.max(0, (fIp.get(ip) ?? 1) - 1)); fToday--; };
+  if (token === "usdc" && !USDC_MINT) return json(res, 403, { error: `no test USDC on ${cfg.name ?? NET}` });
+  const ip = clientNet(clientIp(req)), aKey = `${token}:${address}`, iKey = `${token}:${ip}`;   // an IPv6 client counts as its /64
+  if (fAddr.has(aKey)) return json(res, 429, { error: token === "usdc" ? "this address already received test USDC today" : "this address already received test tokens today" });
+  if ((fIp.get(iKey) ?? 0) >= 5) return json(res, 429, { error: "too many faucet requests from this network today" });
+  if ((fToday.get(token) ?? 0) >= FAUCET_DAILY) return json(res, 429, { error: "the faucet is empty for today, try tomorrow" });
+  fAddr.add(aKey); fIp.set(iKey, (fIp.get(iKey) ?? 0) + 1); fToday.set(token, (fToday.get(token) ?? 0) + 1);
+  const undo = () => { fAddr.delete(aKey); fIp.set(iKey, Math.max(0, (fIp.get(iKey) ?? 1) - 1)); fToday.set(token, (fToday.get(token) ?? 1) - 1); };
   const run = fSending.then(async () => {
     const tx = new Transaction(), sent = [];
     if ((await faucetConn.getBalance(to)) < FAUCET_SOL * LAMPORTS_PER_SOL / 2) { tx.add(SystemProgram.transfer({ fromPubkey: faucet.publicKey, toPubkey: to, lamports: Math.round(FAUCET_SOL * LAMPORTS_PER_SOL) })); sent.push(`${FAUCET_SOL} SOL`); }
-    for (const p of POOLS) {
+    if (token === "usdc") {
+      const tp = await tokenProgramOf(USDC_MINT.toBase58()), dst = getAssociatedTokenAddressSync(USDC_MINT, to, false, tp);
+      tx.add(createAssociatedTokenAccountIdempotentInstruction(faucet.publicKey, dst, to, USDC_MINT, tp),
+        createMintToInstruction(USDC_MINT, dst, faucet.publicKey, BigInt(Math.round(FAUCET_USDC * 1e6)), [], tp));
+      sent.push(`${FAUCET_USDC} USDC`);
+    }
+    for (const p of token === "usdc" ? [] : POOLS) {
       const mint = new PublicKey(p.mint), tp = await tokenProgramOf(p.mint);
       const dst = getAssociatedTokenAddressSync(mint, to, false, tp), from = getAssociatedTokenAddressSync(mint, faucet.publicKey, false, tp);
       tx.add(createAssociatedTokenAccountIdempotentInstruction(faucet.publicKey, dst, to, mint, tp),
@@ -278,11 +308,21 @@ function serveStatic(req, res, p) {
 }
 
 const POOL_LIST = POOLS.map((p) => ({ symbol: p.symbol, tokenSymbol: p.tokenSymbol, pool: p.address, token: p.mint }));
+// the vaults of every pool (derived addresses; empty until solana-perps.json has vaultProgramId and usdcMint)
+const VAULTS = POOLS.flatMap((pool) => vaultList(pool).map((v) => ({ ...v, pool: pool.address })));
 const server = http.createServer(async (req, res) => {
   let url; try { url = new URL(req.url, "http://x"); } catch { res.writeHead(400, { "content-type": "text/plain" }); return res.end("bad request"); }
   const p = url.pathname;
   try {
-    if (p === "/api/health") return json(res, 200, { ok: true, chain: CHAIN_KEY, cluster: cfg.cluster ?? NET, programId: programId.toBase58(), perp: POOLS[0].address, pools: POOL_LIST, faucet: !!faucet, demoWallets: DEMO, treasury: TREASURY, country: country(req) || null, blocked: false, indexedAt: indexedAt(), indexBehind: SITES.some((S) => !!S.syncError) });
+    if (p === "/api/health") return json(res, 200, { ok: true, chain: CHAIN_KEY, cluster: cfg.cluster ?? NET, programId: programId.toBase58(), perp: POOLS[0].address, pools: POOL_LIST, faucet: !!faucet, demoWallets: DEMO, treasury: TREASURY, country: country(req) || null, blocked: false, indexedAt: indexedAt(), indexBehind: SITES.some((S) => !!S.syncError),
+      vaults: VAULTS, usdcMint: USDC_MINT?.toBase58() ?? null, userLeadSecs: USER_LEAD });
+    if (p === "/api/vault-plan") {
+      const S = siteFor(url); if (!S) return json(res, 404, { error: `no such pool (${SITES.map((x) => x.pool.symbol).join(", ")}, or ?pool=<address>)` });
+      chargeRead(req);
+      const raw = vaultPlan(S);
+      res.writeHead(200, { "content-type": "application/json", "cache-control": "max-age=30", ...SEC });
+      return res.end(raw ?? "null");
+    }
     if (p === "/api/faucet") return req.method === "POST" ? await faucetClaim(req, res) : json(res, 405, { error: "POST only" });
     if (p === "/api/feedback") return req.method === "POST" ? await feedback(req, res) : json(res, 405, { error: "POST only" });
     if (p === "/api/days") {

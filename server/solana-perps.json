@@ -1,11 +1,13 @@
 {
-  "_doc": "SharePot Perp on Solana (server/solana-perp/*): one entry per network, picked with SOLANA_PERP_NET (default devnet). `pools`: one live pool per stock, in the order the site shows them — {symbol, tokenSymbol, id, mint, mainnetMint, pool}: `mint` is the token the pool takes on this network (on devnet our mock with the xStocks extension set, multiplier 1), `mainnetMint` the real issuer's mint whose ScaledUiAmount multiplier prices the token value (value = official close x that multiplier, 8-decimal fixed point), `pool` the pool PDA [\"pool\", mint, id_le8] (checked against the derivation at load). `demoWallets`: our bot wallets, labelled as ours on the site. `rpc` is the public endpoint the browser uses; the server jobs take CLUSTER_RPC when set. A local test run points SOLANA_PERPS_FILE at its own copy of this file.",
+  "_doc": "SharePot Perp on Solana (server/solana-perp/*): one entry per network, picked with SOLANA_PERP_NET (default devnet). `pools`: one live pool per stock, in the order the site shows them — {symbol, tokenSymbol, id, mint, mainnetMint, pool}: `mint` is the token the pool takes on this network (on devnet our mock with the xStocks extension set, multiplier 1), `mainnetMint` the real issuer's mint whose ScaledUiAmount multiplier prices the token value (value = official close x that multiplier, 8-decimal fixed point), `pool` the pool PDA [\"pool\", mint, id_le8] (checked against the derivation at load). `demoWallets`: our bot wallets, labelled as ours on the site. `rpc` is the public endpoint the browser uses; the server jobs take CLUSTER_RPC when set. A local test run points SOLANA_PERPS_FILE at its own copy of this file. Vaults (server/solana-vault): `vaultProgramId` (the sharepot-vault program) and `usdcMint` (the network's mock USDC, created by scripts/solana-vault-init.mjs; its mint authority is the faucet key); both set = vaults on for the keeper, the site and the bots, `usdcMint` empty = off.",
   "devnet": {
     "name": "Solana Devnet",
     "cluster": "devnet",
     "rpc": "https://api.devnet.solana.com",
     "mainnetRpc": "https://api.mainnet-beta.solana.com",
     "programId": "HyjRRsY22B6WBYqUH44ztH2J77E7kMNQ4A24rYcVzQ7X",
+    "vaultProgramId": "6ijx8wEhvUx9DymkaWMe77DH9o4UjDpeQD2RWymL9MGd",
+    "usdcMint": "",
     "test": true,
     "pools": [
       {

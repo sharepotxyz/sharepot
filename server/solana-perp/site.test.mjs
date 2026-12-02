@@ -2,7 +2,8 @@
 // client counts as its /64, so rotating addresses inside one /64 buys no more faucet or feedback quota; IPv4 and the
 // faucet's daily total are as before. The second part runs the real site.mjs on 127.0.0.1 against an RPC that never
 // answers (a faucet request then stays in flight and keeps its place in the counts); no key with any funds, no
-// network beyond this host, no Telegram.
+// network beyond this host, no Telegram. The vault additions (2026-12-03, server/solana-vault/INTERFACE.md): the USDC
+// faucet's own limits, /api/vault-plan (as written, null when missing or stale) and the health fields.
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -31,7 +32,8 @@ test("clientNet: IPv6 by its /64, IPv4 (also IPv4-mapped) as it is", () => {
 
 // ---------------------------------------------------------------- the running site
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "sperp-site-test-"));
-const PROGRAM = "HyjRRsY22B6WBYqUH44ztH2J77E7kMNQ4A24rYcVzQ7X";
+const PROGRAM = "HyjRRsY22B6WBYqUH44ztH2J77E7kMNQ4A24rYcVzQ7X", VAULT_PROGRAM = "6ijx8wEhvUx9DymkaWMe77DH9o4UjDpeQD2RWymL9MGd";
+const usdcMint = Keypair.generate().publicKey;
 const mint = Keypair.generate().publicKey, id = Buffer.alloc(8); id.writeBigUInt64LE(1n);
 const poolAddr = PublicKey.findProgramAddressSync([Buffer.from("pool"), mint.toBuffer(), id], new PublicKey(PROGRAM))[0];
 const freePort = () => new Promise((r) => { const s = net.createServer().listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => r(p)); }); });
@@ -42,7 +44,8 @@ test.before(async () => {
   hang = http.createServer(() => {});   // the RPC: accepts every request, answers none
   await new Promise((r) => hang.listen(0, "127.0.0.1", r));
   const rpc = `http://127.0.0.1:${hang.address().port}`, port = await freePort();
-  fs.writeFileSync(path.join(tmp, "perps.json"), JSON.stringify({ localnet: { rpc, programId: PROGRAM, test: true, pools: [{ symbol: "SPY", tokenSymbol: "SPYx", id: 1, mint: mint.toBase58(), pool: poolAddr.toBase58() }] } }));
+  fs.writeFileSync(path.join(tmp, "perps.json"), JSON.stringify({ localnet: { rpc, programId: PROGRAM, test: true, pools: [{ symbol: "SPY", tokenSymbol: "SPYx", id: 1, mint: mint.toBase58(), pool: poolAddr.toBase58() }],
+    vaultProgramId: VAULT_PROGRAM, usdcMint: usdcMint.toBase58() } }));
   fs.writeFileSync(path.join(tmp, "faucet.json"), JSON.stringify([...Keypair.generate().secretKey]));
   fs.mkdirSync(path.join(tmp, "static"));
   site = spawn(process.execPath, [new URL("./site.mjs", import.meta.url).pathname], { env: { ...process.env, SOLANA_PERPS_FILE: path.join(tmp, "perps.json"), SOLANA_PERP_NET: "localnet", CLUSTER_RPC: rpc, PORT: String(port),
@@ -104,4 +107,58 @@ test("faucet and feedback refuse a cross-site simple POST (text/plain) and a for
   // this site's own Origin and no Origin (scripts) still reach the normal checks
   assert.equal(await raw("/api/feedback", { "content-type": "application/json", origin: "https://solana.sharepot.xyz" }, JSON.stringify({ message: "same-site note" })), 200);
   assert.equal(await raw("/api/feedback", { "content-type": "application/json" }, JSON.stringify({ message: "script note" })), 200);
+});
+
+// ---------------------------------------------------------------- vaults (INTERFACE.md)
+const get = (p) => fetch(base + p, { signal: inFlight.signal }).then(async (r) => ({ status: r.status, cache: r.headers.get("cache-control"), text: await r.text() }));
+
+test("health: both vaults (derived addresses), the USDC mint and the user lead (null until the pool is read)", async () => {
+  const h = JSON.parse((await get("/api/health")).text);
+  const vp = new PublicKey(VAULT_PROGRAM);
+  const vault = (kind) => PublicKey.findProgramAddressSync([Buffer.from("vault"), poolAddr.toBuffer(), Buffer.from([kind])], vp)[0];
+  const auth = (v) => PublicKey.findProgramAddressSync([Buffer.from("auth"), v.toBuffer()], vp)[0];
+  assert.equal(h.usdcMint, usdcMint.toBase58());
+  assert.equal(h.userLeadSecs, null, "the RPC never answered: unknown, not 0");
+  assert.equal(h.vaults.length, 2);
+  for (const kind of [0, 1]) {
+    const v = h.vaults.find((x) => x.kind === kind);
+    assert.equal(v.vault, vault(kind).toBase58());
+    assert.equal(v.authority, auth(vault(kind)).toBase58());
+    assert.equal(v.usdcMint, usdcMint.toBase58());
+  }
+});
+
+test("vault plan: null when missing, the keeper's file byte for byte when fresh, null when older than 15 min; 30 s cache", async () => {
+  const none = await get("/api/vault-plan");
+  assert.equal(none.status, 200); assert.equal(none.text, "null"); assert.equal(none.cache, "max-age=30");
+  const dir = path.join(tmp, "data", "perp", "solana-localnet", poolAddr.toBase58());
+  fs.mkdirSync(dir, { recursive: true });
+  const fresh = JSON.stringify({ at: Math.floor(Date.now() / 1000) - 60, pool: poolAddr.toBase58(), day: 3, final: false, vaults: { stable: { action: "wait" } } });
+  fs.writeFileSync(path.join(dir, "vault-plan.json"), fresh);
+  const r = await get("/api/vault-plan?s=SPY");
+  assert.equal(r.text, fresh); assert.equal(r.cache, "max-age=30");
+  assert.equal((await get(`/api/vault-plan?pool=${poolAddr.toBase58()}`)).text, fresh);
+  fs.writeFileSync(path.join(dir, "vault-plan.json"), JSON.stringify({ at: Math.floor(Date.now() / 1000) - 16 * 60, day: 3 }));
+  assert.equal((await get("/api/vault-plan")).text, "null", "a plan the keeper stopped updating is not shown");
+  fs.writeFileSync(path.join(dir, "vault-plan.json"), "{ torn");
+  assert.equal((await get("/api/vault-plan")).text, "null");
+  assert.equal((await get("/api/vault-plan?s=QQQ")).status, 404);
+});
+
+test("faucet USDC: {token: \"usdc\"} has its own limits (an address may take both), same cross-site and IP rules", async () => {
+  const usdc = (ip, address = Keypair.generate().publicKey.toBase58()) => post("/api/faucet", ip, { address, token: "usdc" });
+  const first = await Promise.all([1, 2, 3, 4, 5].map((i) => usdc(`2001:db8:5:5::${i}`)));
+  assert.deepEqual(first.map((r) => r.status), Array(5).fill("in flight"));
+  const sixth = await usdc("2001:db8:5:5:9::9");
+  assert.equal(sixth.status, 429); assert.match(sixth.error, /from this network/);
+  // one address: stock tokens and USDC once each a day
+  const a = Keypair.generate().publicKey.toBase58();
+  assert.equal((await post("/api/faucet", "198.51.100.200", { address: a })).status, 429, "the stock tokens' daily total is spent by the earlier tests");
+  assert.equal((await usdc("198.51.100.201", a)).status, "in flight");
+  const again = await usdc("198.51.100.202", a);
+  assert.equal(again.status, 429); assert.match(again.error, /already received test USDC today/);
+  assert.equal((await post("/api/faucet", "198.51.100.203", { address: a, token: "doge" })).status, 400);
+  const raw = (headers) => fetch(base + "/api/faucet", { method: "POST", headers: { "cf-connecting-ip": "198.51.100.204", ...headers }, body: JSON.stringify({ address: a, token: "usdc" }), signal: inFlight.signal }).then((r) => r.status);
+  assert.equal(await raw({ "content-type": "text/plain" }), 403);
+  assert.equal(await raw({ "content-type": "application/json", origin: "https://evil.example" }), 403);
 });
