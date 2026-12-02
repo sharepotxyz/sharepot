@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# SharePot vaults on Solana, end to end on a fresh local validator with both programs: the perp daily job on a fake fast
+# calendar (60-second trading days, fake closes), scripts/solana-vault-init.mjs (dry run, then for real, then again: it
+# must find nothing to do), the vault keeper with its desk, the real site (web pages built against this chain; faucet,
+# health, /api/vault-plan, the indexes, /api/vault-history) and the demo bots, with scripted members and users: the
+# stable vault enters after longs are ahead >= 20 % for 3 closes, a user is refused in the gap while it acts, a member's
+# withdrawal is paid right after the close, an exit claimed behind the vault's back is swept and resolved, the stock
+# vault enters once shorts are crowded (never both in), the plan and the history are checked against the chain, and
+# /vault is opened in a headless browser (desktop English, 375 px Chinese). Own ports (rpc 48899, faucet 49900, gossip
+# 48001, 48002-48030, site 45046) and ledger (/root/stocklana/ledger-vault-e2e); leaves nothing running. ~16 minutes;
+# results in $E2E_DIR (default /tmp/svault-e2e): results.json, every process's log, shots/.
+#   scripts/solana-vault-e2e.sh            builds both programs first (nice -n 10)
+#   SKIP_BUILD=1 scripts/solana-vault-e2e.sh
+set -euo pipefail
+export PATH=/root/stocklana/tools/node22/bin:/root/.cargo/bin:/root/.local/share/solana/install/active_release/bin:$PATH
+cd "$(dirname "$0")/.."
+PERP_ID=HyjRRsY22B6WBYqUH44ztH2J77E7kMNQ4A24rYcVzQ7X
+VAULT_ID=6ijx8wEhvUx9DymkaWMe77DH9o4UjDpeQD2RWymL9MGd
+WALLET=/root/stocklana/secrets/localnet-admin.json
+if [ ! -f target/deploy/sharepot_vault-keypair.json ]; then
+  (umask 077; mkdir -p target/deploy; cp /root/stocklana/secrets/sharepot-vault-program.json target/deploy/sharepot_vault-keypair.json)
+fi
+if [ -z "${SKIP_BUILD:-}" ]; then
+  nice -n 10 anchor build -p sharepot_perp
+  nice -n 10 anchor build -p sharepot_vault
+fi
+export E2E_DIR="${E2E_DIR:-/tmp/svault-e2e}"
+rm -rf "$E2E_DIR"; mkdir -p "$E2E_DIR"
+LEDGER=/root/stocklana/ledger-vault-e2e
+rm -rf "$LEDGER"
+export E2E_RPC=http://127.0.0.1:48899 E2E_ADMIN="$WALLET" E2E_PORT="${E2E_PORT:-45046}" E2E_PERP_ID="$PERP_ID" E2E_VAULT_ID="$VAULT_ID"
+solana-test-validator --reset --quiet --ledger "$LEDGER" --mint "$(solana-keygen pubkey "$WALLET")" \
+  --rpc-port 48899 --faucet-port 49900 --gossip-port 48001 --dynamic-port-range 48002-48030 \
+  --bpf-program "$PERP_ID" target/deploy/sharepot_perp.so \
+  --bpf-program "$VAULT_ID" target/deploy/sharepot_vault.so > "$E2E_DIR/validator.log" 2>&1 &
+VPID=$!
+trap 'kill "$VPID" 2>/dev/null; wait "$VPID" 2>/dev/null || true; rm -rf "$LEDGER"' EXIT
+for _ in $(seq 1 60); do solana -u "$E2E_RPC" cluster-version >/dev/null 2>&1 && break; sleep 1; done
+node scripts/solana-vault-e2e.mjs

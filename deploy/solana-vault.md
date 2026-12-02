@@ -99,6 +99,8 @@ The bots' crontab line needs nothing new (they read `usdcMint` from the config; 
 - within 2 minutes `curl -s https://solana.sharepot.xyz/api/vault-plan` is not `null`; `day`, `streak`, both actions.
 - VPS `~/logs/vault-keeper-solana-devnet.log`: one line per run, no `FAILED`.
 - a faucet claim with `{"address": …, "token": "usdc"}` from the site gives test USDC.
+- `https://solana.sharepot.xyz/vault` loads; after the first close `/api/vault-history?s=SPY` has a row per close, and
+  `/api/vault-events?s=SPY&kind=0` the vaults' own events (the site indexes each vault account every 30 s).
 - first gap (20 min before the next NYSE close): the log shows the decision; `final: true` in the plan after it.
 - before going live on devnet you can dry-run the keeper by hand: `VAULT_KEEPER_KEY_FILE=… node server/solana-vault/keeper.mjs plan`
   (computes and prints the plan; sends and writes nothing).
