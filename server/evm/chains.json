@@ -92,7 +92,7 @@
     "test": false
   },
   "base-sepolia": {
-    "_doc": "SharePot Perp (server/evm/perp.mjs, perp-site.mjs): `perps` lists the pools, one per stock, in the order the site shows them: `symbol` whose official closes settle it, `tokenSymbol`/`token` its stock token (a MockStock on this testnet), `pool` the SharePotPerp contract, `deployBlock` where the event index starts, `feed` the Chainlink feed on Base MAINNET used as a sanity check, `mainnetToken` the real Coinbase token whose multiplier that check applies. Every pool has the same admin, operator, guardian and treasury. `retired`: an older pool of the same stock (before 2026-11-18 it had no cancel): still scheduled and settled every day so whoever is in it can exit and withdraw, but the site takes no new entries into it.",
+    "_doc": "SharePot Perp (server/evm/perp.mjs, perp-site.mjs) and its vaults (server/evm-vault, server/evm/VAULT-INTERFACE.md): `perps` lists the pools, one per stock, in the order the site shows them: `symbol` whose official closes settle it, `tokenSymbol`/`token` its stock token (a MockStock on this testnet), `pool` the SharePotPerp contract (empty = a placeholder for a pool not deployed yet: nothing reads it as a pool), `deployBlock` where the event index starts, `stockVault` the pool's StockVault (version 2 pools), `feed` the Chainlink feed on Base MAINNET used as a sanity check, `mainnetToken` the real Coinbase token whose multiplier that check applies. Every live pool has the same admin, operator and guardian; the version 2 pools' treasury is the stable vault. `retired`: an older pool of the same stock: the site offers its holders exit and withdrawal only, never an entry; the daily job and the verifier keep scheduling and settling it while it holds anything (a share in any tier or an entry waiting); the demo bots leave it. `usdc` the (mock) USDC the vaults take, `stableVault` the one StableVault of every version 2 pool, `vaultsDeployBlock` where the vaults' event index starts (all empty = no vaults: keeper, site and bots leave them alone).",
     "name": "Base Sepolia",
     "chainId": 84532,
     "rpc": "https://sepolia.base.org",
@@ -102,11 +102,17 @@
     "stocks": [],
     "test": true,
     "perps": [
-      { "symbol": "NVDA", "tokenSymbol": "NVDAc", "pool": "0x834412789E5D585f4835670909f64Aaf6dacAC5F", "token": "0xdFe9b139A9DA77Fe3de7Bc4656443c934b497915", "deployBlock": 60240391,
+      { "symbol": "NVDA", "tokenSymbol": "NVDAc", "pool": "", "token": "0xdFe9b139A9DA77Fe3de7Bc4656443c934b497915", "deployBlock": 0, "stockVault": "",
         "feed": "0x04689a41629776563E6822F76f2e57D148d28513", "mainnetToken": "0xb20000000000000000000078ee7ce2fE4908108C" },
-      { "symbol": "TSLA", "tokenSymbol": "TSLAc", "pool": "0x859fAcbA35D439Bce7701b176A85065bAE2eB287", "token": "0x1cC48bc9193f92aF35B254f4e0DE3fECD68712D6", "deployBlock": 60240425,
+      { "symbol": "TSLA", "tokenSymbol": "TSLAc", "pool": "", "token": "0x1cC48bc9193f92aF35B254f4e0DE3fECD68712D6", "deployBlock": 0, "stockVault": "",
         "feed": "0xFaf869185383a24F8cb00e27BdA6b63B9905DCb4", "mainnetToken": "0xb2000000000000000000001e800a7f5189430cD0" },
-      { "symbol": "META", "tokenSymbol": "METAc", "pool": "0x326C7f39F768112851867C580d6dA89B99B49a40", "token": "0x1E5C148E8953839C5fCa7C28223978ea874049DD", "deployBlock": 60240461,
+      { "symbol": "META", "tokenSymbol": "METAc", "pool": "", "token": "0x1E5C148E8953839C5fCa7C28223978ea874049DD", "deployBlock": 0, "stockVault": "",
+        "feed": "0x6526aE6797A76123638b863AeE4dD27Ba4E4b27D", "mainnetToken": "0xb2000000000000000000008bC8786B856E61707C" },
+      { "symbol": "NVDA", "tokenSymbol": "NVDAc", "pool": "0x834412789E5D585f4835670909f64Aaf6dacAC5F", "token": "0xdFe9b139A9DA77Fe3de7Bc4656443c934b497915", "deployBlock": 60240391, "retired": true,
+        "feed": "0x04689a41629776563E6822F76f2e57D148d28513", "mainnetToken": "0xb20000000000000000000078ee7ce2fE4908108C" },
+      { "symbol": "TSLA", "tokenSymbol": "TSLAc", "pool": "0x859fAcbA35D439Bce7701b176A85065bAE2eB287", "token": "0x1cC48bc9193f92aF35B254f4e0DE3fECD68712D6", "deployBlock": 60240425, "retired": true,
+        "feed": "0xFaf869185383a24F8cb00e27BdA6b63B9905DCb4", "mainnetToken": "0xb2000000000000000000001e800a7f5189430cD0" },
+      { "symbol": "META", "tokenSymbol": "METAc", "pool": "0x326C7f39F768112851867C580d6dA89B99B49a40", "token": "0x1E5C148E8953839C5fCa7C28223978ea874049DD", "deployBlock": 60240461, "retired": true,
         "feed": "0x6526aE6797A76123638b863AeE4dD27Ba4E4b27D", "mainnetToken": "0xb2000000000000000000008bC8786B856E61707C" }
     ],
     "perpDemoWallets": ["0x4d9dBd730a2EF82b867473cd7c229E87bcEafA02", "0x033Da3a0B7a96c9fF85cD84687d970252D24E6d4", "0x96490AB6A9A20bc342D06157Fb25fb9C24d035c3", "0xBaC7e279921B1bD6cEce66e7Ac0d9Ca234735ee8", "0xE3Fe0e4E70D8562b7ff8F645c74Cf45C32C09E73", "0x669ec46F8CebecA7642e15399Cb30A493aBD1cA7", "0x6aE42e4F75646EBb229F140E3b0ac77c06768506", "0xf80Fa9461758167726c77BBa0905cEC1Be1da66A", "0x533018509c8A840D68828EBEaB9Ed6574254Ba26"],
@@ -114,6 +120,9 @@
       { "url": "https://base-sepolia.gateway.tenderly.co", "window": 100000 },
       { "url": "https://base-sepolia-rpc.publicnode.com", "window": 45000 }
     ],
-    "perpLogsConfirm": 3000
+    "perpLogsConfirm": 3000,
+    "usdc": "",
+    "stableVault": "",
+    "vaultsDeployBlock": 0
   }
 }
