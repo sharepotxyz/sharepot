@@ -101,6 +101,14 @@ USDC/stock `approve` + `deposit`, `withdraw`, `claim`, `syncMember`, mock USDC m
   past its cutoff), `stuckTx` (transactions of the keeper or the desk unmined past their expiry) and `bad` (any of those,
   stale or failing); the top-level `ok` is false while any entry is `bad`. `error` is a KIND, never a message: one of
   `settings keys code config timeout insolvent transaction rpc gap-action error`, or null.
+  After the contracts' audit fixes (evm/VAULT-SPEC.md §3, §3b): `heldCloses` = `[{ vault: "stable" | "stock", symbol,
+  day, reason: "too soon" | "moved" | "rejected", until }]` (closes the vaults' guard will not price yet; `until` = when
+  one releases itself, null for a rejection: it waits for the pool's next close or the admin's ack; any held close
+  makes the entry `bad`), `waiting` = `{ open, pool, symbol, why, oldestKey, lateSecs }` (the stable vault's open
+  sessions and the pool holding them up: why 1–3 its close is held, 4 its last day is not a settlement, 5 it is behind
+  the others; pool null when none), `recoveryPending` (a pool removed from the stable vault still holds something of it:
+  the vault refuses deposits, `RecoveryPending`, until the keeper has recovered it). Plan: a vault whose close is held
+  does not add at it (`action` "wait", the reason says so).
 - **chains.json** (base-sepolia): a live pool not deployed yet is a placeholder (`"pool": ""`, left out everywhere);
   `usdc`, `stableVault`, `vaultsDeployBlock` and each live pool's `stockVault` (all empty = no vaults). The platform's
   seed wallet (its $1,000 in each vault) is in `perpDemoWallets` (labelled as ours).
