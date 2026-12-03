@@ -637,5 +637,13 @@
   "va.sh.n": "{n} shares",
   "va.sh.pct": "{pct} of the vault",
   "va.depPrevNoUnit": "Worth {usd} at the last close; the shares it gets are set at the close.",
-  "va.keeperNone": "The keeper has not reported yet: the vaults' moves may be late. Deposits, withdrawals and claims still work."
+  "va.keeperNone": "The keeper has not reported yet: the vaults' moves may be late. Deposits, withdrawals and claims still work.",
+  "va.err.changed": "The vault this page showed is not the one the site names now. Reload the page.",
+  "va.st.ackWait": "The price moved more than {pct} from the value the vault last priced this pool at, so the vault is priced at this close after {time}, or sooner once the admin confirms the price. Requests wait for it; nothing is lost meanwhile.",
+  "va.st.removedHolds": "Deposits are off for now: a pool taken out of the stable vault still holds some of its money, and a new deposit would share in what comes back from it. Withdrawals and claims still work.",
+  "va.st.latestSession": "Several closes are waiting for their price: a request now joins the latest of them, the close of {time}.",
+  "va.st.keeperDayLimit": "The keeper can enter or leave each pool at most once a day; past that it waits for the next day, whatever its plan says.",
+  "va.st.keeperLimitHit": "The keeper has already moved in this pool today; the rest waits for the next day.",
+  "va.st.ackRejected": "The admin did not confirm this close's price: the vault is priced at a later close instead. Requests wait for it.",
+  "va.st.joined": "Your request joined the close of {time}, the latest of the closes waiting for their price."
 }

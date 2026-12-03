@@ -266,7 +266,7 @@ function requestInfo() {
 function actionCard(w: VaultView) {
   const v = w.v, n = KN[kind], m = members[kind], P = vs!.pool;
   const ri = requestInfo(), d = ri?.d ?? null, cd = d ? closeDayOf(d.day) ?? d : null;
-  const seg = `<div class="pvseg" role="tablist">${(["deposit", "withdraw"] as const).map((x) => `<button role="tab" aria-selected="${mode === x}" class="${mode === x ? "on" : ""}" data-mode="${x}">${esc(pt(`va.${x}`))}</button>`).join("")}</div>`;
+  const seg = `<div class="pvseg" role="tablist">${(["deposit", "withdraw"] as const).map((x) => `<button role="tab" aria-selected="${mode === x}" class="${mode === x ? "on" : ""}" data-mode="${x}"${busy ? " disabled" : ""}>${esc(pt(`va.${x}`))}</button>`).join("")}</div>`;
   const when = d && cd ? `<div class="note">${esc(pt(mode === "deposit" ? "va.pricedAt" : "va.paidAt", { time: fmtTime(cd.cutoff) }))}${P.userLeadSecs > 0 ? `<br>${esc(pt("vx.until", { when: deadlineText(d.cutoff - P.userLeadSecs) }))}` : ""}</div>` : "";
   const gap = ri?.gap ? `<div class="note pwarn">${esc(ri.gap)}</div>` : "";
   let body = "", problem = "", can = false, label = "";
@@ -274,7 +274,7 @@ function actionCard(w: VaultView) {
     const u = parseUnits(usdcStr, v.usdcDecimals) ?? 0n, s = kind === STOCK ? parseUnits(stockStr, 8) ?? 0n : 0n;
     const val = u + usdOf(v, s, P.lastValue);
     const box = (id: string, str: string, unit: string, bal: bigint | null, balTxt: string) => `<label class="pamt"><span>${esc(pt("va.amount", { unit }))} <small class="note">${bal != null ? esc(pt("ord.balance", { n: balTxt, tok: unit })) : ""}</small></span>
-      <span class="pin"><input id="${id}" inputmode="decimal" autocomplete="off" placeholder="0.00" value="${esc(str)}"><span class="unit">${esc(unit)}</span>${bal != null && bal > 0n ? `<button class="ghost" data-max="${id}">${esc(pt("ord.max"))}</button>` : ""}</span></label>`;
+      <span class="pin"><input id="${id}" inputmode="decimal" autocomplete="off" placeholder="0.00" value="${esc(str)}"${busy ? " disabled" : ""}><span class="unit">${esc(unit)}</span>${bal != null && bal > 0n ? `<button class="ghost" data-max="${id}"${busy ? " disabled" : ""}>${esc(pt("ord.max"))}</button>` : ""}</span></label>`;
     body = box("pvusdc", usdcStr, "USDC", m ? m.usdcBal : null, m ? usdNum(v, m.usdcBal).toLocaleString("en-US", { maximumFractionDigits: 2 }) : "")
       + (kind === STOCK ? box("pvstock", stockStr, TOK, m ? m.stockBal : null, m ? tok(m.stockBal) : "") : "");
     const pend = v.pendingUsdc + usdOf(v, v.pendingStock, P.lastValue), room = v.capUsd > 0n ? v.capUsd - v.lastNav - pend : null;
@@ -293,9 +293,9 @@ function actionCard(w: VaultView) {
     const mine = m?.shares ?? 0n, value = worth(w, mine);
     const usdWant = wBy === "usd" ? parseUnits(wUsdStr, v.usdcDecimals) : null;
     const shares = wBy === "pct" ? (wPct >= 100 ? mine : (mine * BigInt(wPct)) / 100n) : usdWant == null || value === 0n ? 0n : usdWant >= value ? mine : (usdWant * mine) / value;
-    body = `<div class="pvwmode"><span class="note">${esc(pt("va.by"))}</span>${(["pct", "usd"] as const).map((b) => `<button class="${wBy === b ? "primary" : ""}" data-by="${b}">${esc(pt(`va.by.${b}`))}</button>`).join("")}</div>`
-      + (wBy === "pct" ? `<div class="pvpcts">${[25, 50, 75, 100].map((p) => `<button class="${wPct === p ? "on" : ""}" data-pct="${p}">${p}%</button>`).join("")}</div>`
-        : `<label class="pamt"><span>${esc(pt("va.wAmount"))} <small class="note">${m ? esc(pt("va.wHave", { usd: usd(usdNum(v, value)) })) : ""}</small></span><span class="pin"><input id="pvwusd" inputmode="decimal" autocomplete="off" placeholder="0.00" value="${esc(wUsdStr)}"><span class="unit">USD</span></span></label>`);
+    body = `<div class="pvwmode"><span class="note">${esc(pt("va.by"))}</span>${(["pct", "usd"] as const).map((b) => `<button class="${wBy === b ? "primary" : ""}" data-by="${b}"${busy ? " disabled" : ""}>${esc(pt(`va.by.${b}`))}</button>`).join("")}</div>`
+      + (wBy === "pct" ? `<div class="pvpcts">${[25, 50, 75, 100].map((p) => `<button class="${wPct === p ? "on" : ""}" data-pct="${p}"${busy ? " disabled" : ""}>${p}%</button>`).join("")}</div>`
+        : `<label class="pamt"><span>${esc(pt("va.wAmount"))} <small class="note">${m ? esc(pt("va.wHave", { usd: usd(usdNum(v, value)) })) : ""}</small></span><span class="pin"><input id="pvwusd" inputmode="decimal" autocomplete="off" placeholder="0.00" value="${esc(wUsdStr)}"${busy ? " disabled" : ""}><span class="unit">USD</span></span></label>`);
     const pendOther = m?.red && d && m.red.day !== d.day ? closeDayOf(m.red.day) : null;
     const bad = wBy === "usd" ? amountWhy(wUsdStr, v.usdcDecimals) : "";
     problem = !session ? pt("ord.connect") : mine === 0n ? pt("va.err.noShares") : bad ? bad
@@ -312,7 +312,7 @@ function render() {
   const root = document.getElementById("perp")!;
   const keep = document.activeElement instanceof HTMLInputElement ? { id: document.activeElement.id, pos: document.activeElement.selectionStart } : null;
   const hero = `<section class="phero"><h1>${pt("va.h1")}</h1><p>${esc(pt("va.intro", { sym: SYM }))}</p>${TESTNET ? `<a class="btn pfaucetcta" href="/faucet">${esc(pt("va.faucetCta"))}</a>` : ""}</section>`;
-  const tabs = `<div class="pvtabs" role="tablist">${KN.map((n, k) => `<button role="tab" aria-selected="${k === kind}" class="pvtab${k === kind ? " on" : ""}" data-kind="${k}"><b>${esc(pt(`va.name.${n}`))}</b><small>${esc(pt(`va.tag.${n}`, { sym: SYM, tok: TOK }))}</small></button>`).join("")}</div>`;
+  const tabs = `<div class="pvtabs" role="tablist">${KN.map((n, k) => `<button role="tab" aria-selected="${k === kind}" class="pvtab${k === kind ? " on" : ""}" data-kind="${k}"${busy ? " disabled" : ""}><b>${esc(pt(`va.name.${n}`))}</b><small>${esc(pt(`va.tag.${n}`, { sym: SYM, tok: TOK }))}</small></button>`).join("")}</div>`;
   if (!pool) { root.innerHTML = hero + `<div class="note">${esc(pt("va.noPool"))}</div>`; return; }
   if (!vs) {
     root.innerHTML = hero + tabs + (loadErr ? `<div class="card pwarn perr" title="${esc(loadErr)}"><p>${esc(pt("err.readPools"))}</p><button class="ghost" id="pretry">${esc(pt("err.retry"))}</button></div>` : `<div class="note">${esc(pt("va.loading"))}</div>`);
@@ -347,19 +347,20 @@ async function fresh(k: Kind) {
 
 function bind() {
   document.querySelectorAll<HTMLButtonElement>("button[data-kind]").forEach((b) => (b.onclick = () => {
-    const k = Number(b.dataset.kind) as Kind; if (k === kind) return;
+    const k = Number(b.dataset.kind) as Kind; if (k === kind || busy) return;
     kind = k; usdcStr = stockStr = wUsdStr = ""; wPct = 0; delete msgs.act; delete msgs.you;
     const u = new URL(location.href); u.searchParams.set("v", KN[k]); history.replaceState(null, "", u);
     render(); refresh();
   }));
   const rb = document.getElementById("pretry"); if (rb) rb.onclick = () => { loadErr = ""; render(); refresh(); };
-  document.querySelectorAll<HTMLButtonElement>("button[data-mode]").forEach((b) => (b.onclick = () => { mode = b.dataset.mode as typeof mode; delete msgs.act; render(); }));
-  document.querySelectorAll<HTMLButtonElement>("button[data-by]").forEach((b) => (b.onclick = () => { wBy = b.dataset.by as typeof wBy; render(); }));
-  document.querySelectorAll<HTMLButtonElement>("button[data-pct]").forEach((b) => (b.onclick = () => { wPct = Number(b.dataset.pct); render(); }));
-  const inp = (id: string, set: (s: string) => void) => { const el = document.getElementById(id) as HTMLInputElement | null; if (el) el.oninput = () => { set(el.value); render(); }; };
+  // (while something is being sent the panel is off, and these change nothing: the send uses the form as it was clicked)
+  document.querySelectorAll<HTMLButtonElement>("button[data-mode]").forEach((b) => (b.onclick = () => { if (busy) return; mode = b.dataset.mode as typeof mode; delete msgs.act; render(); }));
+  document.querySelectorAll<HTMLButtonElement>("button[data-by]").forEach((b) => (b.onclick = () => { if (busy) return; wBy = b.dataset.by as typeof wBy; render(); }));
+  document.querySelectorAll<HTMLButtonElement>("button[data-pct]").forEach((b) => (b.onclick = () => { if (busy) return; wPct = Number(b.dataset.pct); render(); }));
+  const inp = (id: string, set: (s: string) => void) => { const el = document.getElementById(id) as HTMLInputElement | null; if (el) el.oninput = () => { if (busy) return; set(el.value); render(); }; };
   inp("pvusdc", (s) => (usdcStr = s)); inp("pvstock", (s) => (stockStr = s)); inp("pvwusd", (s) => (wUsdStr = s));
   document.querySelectorAll<HTMLButtonElement>("button[data-max]").forEach((b) => (b.onclick = () => {
-    const w = viewOf(kind), m = members[kind]; if (!w || !m) return;
+    const w = viewOf(kind), m = members[kind]; if (!w || !m || busy) return;
     const str = (raw: bigint, dec: number) => { const s = raw.toString().padStart(dec + 1, "0"); const f = s.slice(-dec).replace(/0+$/, ""); return s.slice(0, -dec) + (f ? "." + f : ""); };
     if (b.dataset.max === "pvusdc") usdcStr = str(m.usdcBal, w.v.usdcDecimals); else stockStr = str(m.stockBal, 8);
     render();
@@ -368,28 +369,37 @@ function bind() {
   const tip = document.getElementById("pvtip");
   if (tip) document.querySelectorAll<SVGRectElement>(".pvchart rect.hit").forEach((r) => { r.onpointerenter = () => { tip.textContent = r.dataset.tip ?? ""; }; });
   const go = document.getElementById("pvgo");
-  if (go) go.onclick = () => run("act", async () => {
-    const k = kind, s = session; if (!s?.send) throw new Error(pt("ord.connect"));
-    const f = await fresh(k);
-    if (!f.d || !f.cd) throw new Error(pt("va.err.noDay"));
-    if (mode === "deposit") {
-      const u = parseUnits(usdcStr, f.w.v.usdcDecimals) ?? 0n, st = k === STOCK ? parseUnits(stockStr, 8) ?? 0n : 0n;
-      const sig = await s.send(await depositIx(f.w, f.mv, s.publicKey, f.d.day, u, st));
-      usdcStr = stockStr = "";
-      return esc(pt("va.sentDep", { time: fmtTime(f.cd.cutoff) })) + txLink(sig);
-    }
-    const mine = f.mv.shares, value = payout(f.w.nav, f.w.v.totalShares, mine);
-    const want = wBy === "usd" ? parseUnits(wUsdStr, f.w.v.usdcDecimals) : null;
-    const shares = wBy === "pct" ? (wPct >= 100 ? mine : (mine * BigInt(wPct)) / 100n) : want == null || value === 0n ? 0n : want >= value ? mine : sharesFor(f.w.nav, f.w.v.totalShares, want);
-    if (shares <= 0n) throw new Error(pt("va.err.noShares"));
-    const sig = await s.send(await withdrawIx(f.w, f.mv, s.publicKey, f.d.day, shares));
-    wPct = 0; wUsdStr = "";
-    return esc(pt("va.sentRed", { time: fmtTime(f.cd.cutoff) })) + txLink(sig);
-  });
+  if (go) go.onclick = () => {
+    // the form and the vault as they are at the click (audit 12-03, Base I13/I15): switching between deposit and
+    // withdraw, or editing an amount while the wallet asks, never changes what is sent; the panel is off until done
+    const F = { k: kind, mode, usdcStr, stockStr, wBy, wPct, wUsdStr }, s = session;
+    run("act", async () => {
+      if (!s?.send) throw new Error(pt("ord.connect"));
+      const f = await fresh(F.k);
+      if (!f.d || !f.cd) throw new Error(pt("va.err.noDay"));
+      if (F.mode === "deposit") {
+        const u = parseUnits(F.usdcStr, f.w.v.usdcDecimals) ?? 0n, st = F.k === STOCK ? parseUnits(F.stockStr, 8) ?? 0n : 0n;
+        // checked again on what was just read: a request of another close still waiting, the wallet's balance
+        if (f.mv.dep && f.mv.dep.day !== f.d.day) { const c = closeDayOf(f.mv.dep.day); throw new Error(pt("va.err.pendDep", { time: c ? fmtTime(c.cutoff) : "?" })); }
+        if (u > f.mv.usdcBal || st > f.mv.stockBal) throw new Error(pt("ord.tooBig"));
+        const sig = await s.send(await depositIx(f.w, f.mv, s.publicKey, f.d.day, u, st));
+        usdcStr = stockStr = "";
+        return esc(pt("va.sentDep", { time: fmtTime(f.cd.cutoff) })) + txLink(sig);
+      }
+      const mine = f.mv.shares, value = payout(f.w.nav, f.w.v.totalShares, mine);
+      const want = F.wBy === "usd" ? parseUnits(F.wUsdStr, f.w.v.usdcDecimals) : null;
+      const shares = F.wBy === "pct" ? (F.wPct >= 100 ? mine : (mine * BigInt(F.wPct)) / 100n) : want == null || value === 0n ? 0n : want >= value ? mine : sharesFor(f.w.nav, f.w.v.totalShares, want);
+      if (shares <= 0n) throw new Error(pt("va.err.noShares"));
+      if (f.mv.red && f.mv.red.day !== f.d.day) { const c = closeDayOf(f.mv.red.day); throw new Error(pt("va.err.pendRed", { time: c ? fmtTime(c.cutoff) : "?" })); }
+      const sig = await s.send(await withdrawIx(f.w, f.mv, s.publicKey, f.d.day, shares));
+      wPct = 0; wUsdStr = "";
+      return esc(pt("va.sentRed", { time: fmtTime(f.cd.cutoff) })) + txLink(sig);
+    });
+  };
   const cl = document.getElementById("pvclaim");
   if (cl) cl.onclick = () => run("you", async () => {
     const s = session; if (!s?.send) throw new Error(pt("ord.connect"));
-    const f = await fresh(kind), amt = f.mv.owed;
+    const k = kind, f = await fresh(k), amt = f.mv.owed;
     const sig = await s.send(await claimIx(f.w, f.mv, s.publicKey));
     return esc(pt("va.claimed", { usd: usd(usdNum(f.w.v, amt)) })) + txLink(sig);
   });

@@ -348,49 +348,69 @@ function requestInfo(v: VaultView) {
   return { cutoff: c?.cutoff ?? null, until: c?.cutoff && lead > 0 ? c.cutoff - lead : null, gap };
 }
 
+/** What the action panel holds. Taken at the click and used from then on (audit 12-03 I13/I15): switching between
+ *  deposit and withdraw, or editing an amount while the wallet asks, never changes what is sent (and the panel is off
+ *  until it is done). */
+type Form = { kind: string; mode: "deposit" | "withdraw"; usdcStr: string; stockStr: string; wBy: "pct" | "usd"; wPct: number; wUsdStr: string };
+const formNow = (): Form => ({ kind, mode, usdcStr, stockStr, wBy, wPct, wUsdStr });
+/** A deposit of `f` into `v` for member `m`: its amounts, the approvals it needs first, and why it cannot be sent ("" when
+ *  it can). The panel shows it; the send checks it again on the vault and member read right before sending. */
+function depositOf(v: VaultView, m: MemberView | null, f: Form) {
+  const stable = v.kind === "stable", l = v.legs[0];
+  const u = parseUnits(f.usdcStr, v.usdcDecimals) ?? 0n, s = !stable ? parseUnits(f.stockStr, 8) ?? 0n : 0n;
+  const val = u + (!stable && l ? legUsd(v, l, s) : 0n);
+  const pend = v.pendingUsdc + (!stable && l ? legUsd(v, l, v.pendingStock) : 0n), room = v.capUsd > 0n ? v.capUsd - v.lastNav - pend : null;
+  const pendOther = m?.dep && v.reqKey != null && m.dep.key !== v.reqKey ? m.dep.key : null;
+  const bad = amountWhy(f.usdcStr, v.usdcDecimals) || (!stable ? amountWhy(f.stockStr, 8) : "");
+  const problem = v.problem ? pt("va.err.problem", { why: v.problem }) : v.paused ? pt("va.err.paused") : bad ? bad
+    : v.reqKey == null ? pt("va.err.noDay") : pendOther ? pt("va.err.pendDep", { time: closeTime(v, pendOther) })
+    : s > 0n && (l?.st?.lastValue ?? 0n) === 0n ? pt("perr.NoPrice")
+    : m && (u > m.usdcBal || s > m.stockBal) ? pt("ord.tooBig") : val > 0n && val < 10n ** BigInt(v.usdcDecimals) ? pt("va.err.min")
+    : room != null && val > room ? pt("va.err.cap", { usd: money(v, room > 0n ? room : 0n) }) : "";
+  const needs = m ? (u > 0n && m.usdcAllow < u ? 1 : 0) + (s > 0n && m.stockAllow < s ? 1 : 0) : 0;
+  return { u, s, val, problem, needs };
+}
+/** A withdrawal of `f` from `v` for member `m`: the shares it asks for and why it cannot be sent ("" when it can). */
+function withdrawOf(v: VaultView, m: MemberView | null, f: Form) {
+  const mine = m?.shares ?? 0n, value = worth(v, mine);
+  const usdWant = f.wBy === "usd" ? parseUnits(f.wUsdStr, v.usdcDecimals) : null;
+  const shares = f.wBy === "pct" ? (f.wPct >= 100 ? mine : (mine * BigInt(f.wPct)) / 100n) : usdWant == null || value === 0n ? 0n : usdWant >= value ? mine : sharesFor(v.nav, v.totalShares, usdWant);
+  const pendOther = m?.red && v.reqKey != null && m.red.key !== v.reqKey ? m.red.key : null;
+  const bad = f.wBy === "usd" ? amountWhy(f.wUsdStr, v.usdcDecimals) : "";
+  const problem = v.problem ? pt("va.err.problem", { why: v.problem }) : mine === 0n ? pt("va.err.noShares") : bad ? bad
+    : v.reqKey == null ? pt("va.err.noDay") : pendOther ? pt("va.err.pendRed", { time: closeTime(v, pendOther) }) : "";
+  return { shares, value, problem };
+}
+
 function actionCard(v: VaultView) {
-  const m = members.get(kind) ?? null, stable = v.kind === "stable", l = v.legs[0], T = l?.pool?.tokenSymbol ?? "";
-  const ri = requestInfo(v);
-  const seg = `<div class="pvseg" role="tablist">${(["deposit", "withdraw"] as const).map((x) => `<button role="tab" aria-selected="${mode === x}" class="${mode === x ? "on" : ""}" data-mode="${x}">${esc(pt(`va.${x}`))}</button>`).join("")}</div>`;
+  const m = members.get(kind) ?? null, stable = v.kind === "stable", l = v.legs[0], T = l?.pool?.tokenSymbol ?? "", f = formNow();
+  const ri = requestInfo(v), off = busy ? " disabled" : "";
+  const seg = `<div class="pvseg" role="tablist">${(["deposit", "withdraw"] as const).map((x) => `<button role="tab" aria-selected="${mode === x}" class="${mode === x ? "on" : ""}" data-mode="${x}"${off}>${esc(pt(`va.${x}`))}</button>`).join("")}</div>`;
   const when = ri?.cutoff ? `<div class="note">${esc(pt(mode === "deposit" ? "va.pricedAt" : "va.paidAt", { time: fmtTime(ri.cutoff) }))}${ri.until ? `<br>${esc(pt("vx.until", { when: deadlineText(ri.until) }))}` : ""}</div>` : "";
   const gap = ri?.gap ? `<div class="note pwarn">${esc(ri.gap)}</div>` : "";
   let body = "", problem = "", can = false, label = "";
   if (mode === "deposit") {
-    const u = parseUnits(usdcStr, v.usdcDecimals) ?? 0n, s = !stable ? parseUnits(stockStr, 8) ?? 0n : 0n;
-    const val = u + (!stable && l ? legUsd(v, l, s) : 0n);
+    const d = depositOf(v, m, f);
     const box = (id: string, str: string, unit: string, bal: bigint | null, balTxt: string) => `<label class="pamt"><span>${esc(pt("va.amount", { unit }))} <small class="note">${bal != null ? esc(pt("ord.balance", { n: balTxt, tok: unit })) : ""}</small></span>
-      <span class="pin"><input id="${id}" inputmode="decimal" autocomplete="off" placeholder="0.00" value="${esc(str)}"><span class="unit">${esc(unit)}</span>${bal != null && bal > 0n ? `<button class="ghost" data-max="${id}">${esc(pt("ord.max"))}</button>` : ""}</span></label>`;
+      <span class="pin"><input id="${id}" inputmode="decimal" autocomplete="off" placeholder="0.00" value="${esc(str)}"${off}><span class="unit">${esc(unit)}</span>${bal != null && bal > 0n ? `<button class="ghost" data-max="${id}"${off}>${esc(pt("ord.max"))}</button>` : ""}</span></label>`;
     body = box("pvusdc", usdcStr, "USDC", m ? m.usdcBal : null, m ? usdNum(v.usdcDecimals, m.usdcBal).toLocaleString("en-US", { maximumFractionDigits: 2 }) : "")
       + (!stable ? box("pvstock", stockStr, T, m ? m.stockBal : null, m ? tok(m.stockBal) : "") : "");
-    const pend = v.pendingUsdc + (!stable && l ? legUsd(v, l, v.pendingStock) : 0n), room = v.capUsd > 0n ? v.capUsd - v.lastNav - pend : null;
-    const pendOther = m?.dep && v.reqKey != null && m.dep.key !== v.reqKey ? m.dep.key : null;
-    const bad = amountWhy(usdcStr, v.usdcDecimals) || (!stable ? amountWhy(stockStr, 8) : "");
-    problem = !session ? pt("va.err.connect") : v.problem ? pt("va.err.problem", { why: v.problem }) : v.paused ? pt("va.err.paused") : bad ? bad
-      : v.reqKey == null ? pt("va.err.noDay") : pendOther ? pt("va.err.pendDep", { time: closeTime(v, pendOther) })
-      : s > 0n && (l?.st?.lastValue ?? 0n) === 0n ? pt("perr.NoPrice")
-      : m && (u > m.usdcBal || s > m.stockBal) ? pt("ord.tooBig") : val > 0n && val < 10n ** BigInt(v.usdcDecimals) ? pt("va.err.min")
-      : room != null && val > room ? pt("va.err.cap", { usd: money(v, room > 0n ? room : 0n) }) : "";
-    can = !problem && val > 0n && !!m && !busy && !noSend();
+    problem = !session ? pt("va.err.connect") : d.problem;
+    can = !problem && d.val > 0n && !!m && !busy && !noSend();
     // the approvals this deposit needs first (exact amounts), said on the button
-    const needs = m ? (u > 0n && m.usdcAllow < u ? 1 : 0) + (s > 0n && m.stockAllow < s ? 1 : 0) : 0;
-    label = val > 0n ? (needs ? pt("va.approveBtn", { usd: money(v, val), n: needs + 1 }) : pt("va.depositBtn", { usd: money(v, val) })) : pt("va.deposit");
+    label = d.val > 0n ? (d.needs ? pt("va.approveBtn", { usd: money(v, d.val), n: d.needs + 1 }) : pt("va.depositBtn", { usd: money(v, d.val) })) : pt("va.deposit");
     const px = sharePx(v);
-    body += val > 0n && !problem ? `<div class="pvprev"><span>${esc(px ? pt("va.depPrev", { usd: money(v, val), n: (usdNum(v.usdcDecimals, val) / px).toLocaleString("en-US", { maximumFractionDigits: 2 }) }) : pt("va.depPrevNoUnit", { usd: money(v, val) }))}</span>${needs ? `<span class="note">${esc(pt("va.approveNote"))}</span>` : ""}</div>` : "";
+    body += d.val > 0n && !problem ? `<div class="pvprev"><span>${esc(px ? pt("va.depPrev", { usd: money(v, d.val), n: (usdNum(v.usdcDecimals, d.val) / px).toLocaleString("en-US", { maximumFractionDigits: 2 }) }) : pt("va.depPrevNoUnit", { usd: money(v, d.val) }))}</span>${d.needs ? `<span class="note">${esc(pt("va.approveNote"))}</span>` : ""}</div>` : "";
     if (TESTNET && m && m.usdcBal === 0n && (stable || m.stockBal === 0n)) body += `<div class="note">${pt("va.toFaucet")}</div>`;
   } else {
-    const mine = m?.shares ?? 0n, value = worth(v, mine);
-    const usdWant = wBy === "usd" ? parseUnits(wUsdStr, v.usdcDecimals) : null;
-    const shares = wBy === "pct" ? (wPct >= 100 ? mine : (mine * BigInt(wPct)) / 100n) : usdWant == null || value === 0n ? 0n : usdWant >= value ? mine : sharesFor(v.nav, v.totalShares, usdWant);
-    body = `<div class="pvwmode"><span class="note">${esc(pt("va.by"))}</span>${(["pct", "usd"] as const).map((b) => `<button class="${wBy === b ? "primary" : ""}" data-by="${b}">${esc(pt(`va.by.${b}`))}</button>`).join("")}</div>`
-      + (wBy === "pct" ? `<div class="pvpcts">${[25, 50, 75, 100].map((p) => `<button class="${wPct === p ? "on" : ""}" data-pct="${p}">${p}%</button>`).join("")}</div>`
-        : `<label class="pamt"><span>${esc(pt("va.wAmount"))} <small class="note">${m ? esc(pt("va.wHave", { usd: money(v, value) })) : ""}</small></span><span class="pin"><input id="pvwusd" inputmode="decimal" autocomplete="off" placeholder="0.00" value="${esc(wUsdStr)}"><span class="unit">USD</span></span></label>`);
-    const pendOther = m?.red && v.reqKey != null && m.red.key !== v.reqKey ? m.red.key : null;
-    const bad = wBy === "usd" ? amountWhy(wUsdStr, v.usdcDecimals) : "";
-    problem = !session ? pt("va.err.connect") : v.problem ? pt("va.err.problem", { why: v.problem }) : mine === 0n ? pt("va.err.noShares") : bad ? bad
-      : v.reqKey == null ? pt("va.err.noDay") : pendOther ? pt("va.err.pendRed", { time: closeTime(v, pendOther) }) : "";
-    can = !problem && shares > 0n && !busy && !noSend();
+    const w = withdrawOf(v, m, f);
+    body = `<div class="pvwmode"><span class="note">${esc(pt("va.by"))}</span>${(["pct", "usd"] as const).map((b) => `<button class="${wBy === b ? "primary" : ""}" data-by="${b}"${off}>${esc(pt(`va.by.${b}`))}</button>`).join("")}</div>`
+      + (wBy === "pct" ? `<div class="pvpcts">${[25, 50, 75, 100].map((p) => `<button class="${wPct === p ? "on" : ""}" data-pct="${p}"${off}>${p}%</button>`).join("")}</div>`
+        : `<label class="pamt"><span>${esc(pt("va.wAmount"))} <small class="note">${m ? esc(pt("va.wHave", { usd: money(v, w.value) })) : ""}</small></span><span class="pin"><input id="pvwusd" inputmode="decimal" autocomplete="off" placeholder="0.00" value="${esc(wUsdStr)}"${off}><span class="unit">USD</span></span></label>`);
+    problem = !session ? pt("va.err.connect") : w.problem;
+    can = !problem && w.shares > 0n && !busy && !noSend();
     label = pt("va.withdrawBtn");
-    body += shares > 0n && !problem ? `<div class="pvprev"><span>${esc(pt("va.wPrev", { sh: sh(v, shares), usd: money(v, worth(v, shares)) }))}</span></div>` : "";
+    body += w.shares > 0n && !problem ? `<div class="pvprev"><span>${esc(pt("va.wPrev", { sh: sh(v, w.shares), usd: money(v, worth(v, w.shares)) }))}</span></div>` : "";
   }
   return `<section class="card pord pvact"><h2>${esc(pt("va.act.stable"))}</h2>${seg}${gap}${body}${problem ? `<div class="note warn">${esc(problem)}</div>` : ""}${when}
     <button class="primary big" id="pvgo" ${can ? "" : "disabled"}>${esc(label)}</button>${msgs.act ? `<div class="note pmsg">${msgs.act}</div>` : ""}</section>`;
@@ -404,7 +424,7 @@ function render() {
   const tabsList = ["stable", ...POOLS.map((p) => p.symbol)];
   const tabs = `<div class="pvtabs pvtabs4" role="tablist">${tabsList.map((k) => {
     const p = poolOfKind(k);
-    return `<button role="tab" aria-selected="${k === kind}" class="pvtab${k === kind ? " on" : ""}" data-kind="${esc(k)}"><b>${esc(vName(k))}</b><small>${esc(k === "stable" ? pt("va.tag.stableB", { list: syms }) : pt("va.tag.stock", { sym: k, tok: p?.tokenSymbol ?? "" }))}</small></button>`;
+    return `<button role="tab" aria-selected="${k === kind}" class="pvtab${k === kind ? " on" : ""}" data-kind="${esc(k)}"${busy ? " disabled" : ""}><b>${esc(vName(k))}</b><small>${esc(k === "stable" ? pt("va.tag.stableB", { list: syms }) : pt("va.tag.stock", { sym: k, tok: p?.tokenSymbol ?? "" }))}</small></button>`;
   }).join("")}</div>`;
   if (!POOLS.length) { root.innerHTML = hero + `<div class="note">${esc(pt("va.noPool"))}</div>`; return; }
   const v = view(), addr = vaultAddr(kind);
@@ -430,8 +450,10 @@ async function run(key: string, fn: () => Promise<string>) {
   finally { busy = false; members.delete(kind); await refresh(); }
 }
 /** Re-reads the vault and the member right before sending; refuses a vault this page may not send to. */
-async function fresh(k: string) {
+async function fresh(k: string, seen?: string) {
   const addr = vaultAddr(k); if (!addr || !session) throw new Error(pt("va.notYet"));
+  // the vault the page showed at the click, never another one /api/health names since
+  if (seen && addr.toLowerCase() !== seen.toLowerCase()) throw new Error(pt("va.err.changed"));
   const v = await loadVault(k === "stable" ? "stable" : "stock", addr as Address, k === "stable" ? null : k);
   if (v.problem) throw new Error(pt("va.err.problem", { why: v.problem }));
   const m = await loadMember(v, session.address as Address);
@@ -448,13 +470,14 @@ function bind() {
     render(); refresh();
   }));
   const rb = document.getElementById("pretry"); if (rb) rb.onclick = () => { loadErr = ""; render(); refresh(); };
-  document.querySelectorAll<HTMLButtonElement>("button[data-mode]").forEach((b) => (b.onclick = () => { mode = b.dataset.mode as typeof mode; delete msgs.act; render(); }));
-  document.querySelectorAll<HTMLButtonElement>("button[data-by]").forEach((b) => (b.onclick = () => { wBy = b.dataset.by as typeof wBy; render(); }));
-  document.querySelectorAll<HTMLButtonElement>("button[data-pct]").forEach((b) => (b.onclick = () => { wPct = Number(b.dataset.pct); render(); }));
-  const inp = (id: string, set: (s: string) => void) => { const el = document.getElementById(id) as HTMLInputElement | null; if (el) el.oninput = () => { set(el.value); render(); }; };
+  // (while something is being sent the panel is off, and these change nothing: the send uses the form as it was clicked)
+  document.querySelectorAll<HTMLButtonElement>("button[data-mode]").forEach((b) => (b.onclick = () => { if (busy) return; mode = b.dataset.mode as typeof mode; delete msgs.act; render(); }));
+  document.querySelectorAll<HTMLButtonElement>("button[data-by]").forEach((b) => (b.onclick = () => { if (busy) return; wBy = b.dataset.by as typeof wBy; render(); }));
+  document.querySelectorAll<HTMLButtonElement>("button[data-pct]").forEach((b) => (b.onclick = () => { if (busy) return; wPct = Number(b.dataset.pct); render(); }));
+  const inp = (id: string, set: (s: string) => void) => { const el = document.getElementById(id) as HTMLInputElement | null; if (el) el.oninput = () => { if (busy) return; set(el.value); render(); }; };
   inp("pvusdc", (s) => (usdcStr = s)); inp("pvstock", (s) => (stockStr = s)); inp("pvwusd", (s) => (wUsdStr = s));
   document.querySelectorAll<HTMLButtonElement>("button[data-max]").forEach((b) => (b.onclick = () => {
-    const v = view(), m = members.get(kind); if (!v || !m) return;
+    const v = view(), m = members.get(kind); if (!v || !m || busy) return;
     if (b.dataset.max === "pvusdc") usdcStr = rawStr(m.usdcBal, v.usdcDecimals); else stockStr = rawStr(m.stockBal, 8);
     render();
   }));
@@ -462,43 +485,46 @@ function bind() {
   const tip = document.getElementById("pvtip");
   if (tip) document.querySelectorAll<SVGRectElement>(".pvchart rect.hit").forEach((r) => { r.onpointerenter = () => { tip.textContent = r.dataset.tip ?? ""; }; });
   const go = document.getElementById("pvgo");
-  if (go) go.onclick = () => run("act", async () => {
-    const k = kind, s = session; if (!s?.write) throw new Error(pt("va.err.connect"));
-    const { v, m } = await fresh(k), A = v.kind === "stable" ? stableAbi : stockAbi;
-    if (v.reqKey == null) throw new Error(pt("va.err.noDay"));
-    const at = kc(v, v.reqKey)?.cutoff ?? 0;
-    if (mode === "deposit") {
-      const u = parseUnits(usdcStr, v.usdcDecimals) ?? 0n, st = v.kind === "stock" ? parseUnits(stockStr, 8) ?? 0n : 0n;
-      if (u + st === 0n) throw new Error(pt("va.err.zero"));
-      if (m.dep && m.dep.key !== v.reqKey) throw new Error(pt("va.err.pendDep", { time: closeTime(v, m.dep.key) }));
-      // exact approvals, one per token that needs one, then the deposit
-      if (u > 0n && m.usdcAllow < u) { say(esc(pt("va.approving", { tok: "USDC" }))); await s.write({ address: v.usdc, abi: erc20, functionName: "approve", args: [v.address, u] }); }
-      if (st > 0n && m.stockAllow < st) { const T = v.legs[0]?.pool?.tokenSymbol ?? ""; say(esc(pt("va.approving", { tok: T }))); await s.write({ address: v.legs[0].stock, abi: erc20, functionName: "approve", args: [v.address, st] }); }
-      say(esc(pt("ord.sending")));
-      const h = await s.write({ address: v.address, abi: A, functionName: "deposit", args: [u, st] });
-      usdcStr = stockStr = "";
-      return esc(pt("va.sentDep", { time: at ? fmtTime(at) : "?" })) + txLink(h);
-    }
-    const mine = m.shares, value = payout(v.nav, v.totalShares, mine);
-    const want = wBy === "usd" ? parseUnits(wUsdStr, v.usdcDecimals) : null;
-    const shares = wBy === "pct" ? (wPct >= 100 ? mine : (mine * BigInt(wPct)) / 100n) : want == null || value === 0n ? 0n : want >= value ? mine : sharesFor(v.nav, v.totalShares, want);
-    if (shares <= 0n) throw new Error(pt("va.err.noShares"));
-    if (m.red && m.red.key !== v.reqKey) throw new Error(pt("va.err.pendRed", { time: closeTime(v, m.red.key) }));
-    const h = await s.write({ address: v.address, abi: A, functionName: "withdraw", args: [shares] });
-    wPct = 0; wUsdStr = "";
-    return esc(pt("va.sentRed", { time: at ? fmtTime(at) : "?" })) + txLink(h);
-  });
+  if (go) go.onclick = () => {
+    // the form, the vault and the session as they are at the click: nothing after this reads the panel again
+    const f = formNow(), seen = view()?.address, s = session;
+    run("act", async () => {
+      if (!s?.write) throw new Error(pt("va.err.connect"));
+      const { v, m } = await fresh(f.kind, seen), A = v.kind === "stable" ? stableAbi : stockAbi;
+      if (v.reqKey == null) throw new Error(pt("va.err.noDay"));
+      const at = kc(v, v.reqKey)?.cutoff ?? 0;
+      if (f.mode === "deposit") {
+        // the same checks as the panel's, on what was just read (balance, minimum, cap, a request waiting elsewhere)
+        const d = depositOf(v, m, f);
+        if (d.problem) throw new Error(d.problem);
+        if (d.u + d.s === 0n) throw new Error(pt("va.err.zero"));
+        // exact approvals, one per token that needs one, then the deposit
+        if (d.u > 0n && m.usdcAllow < d.u) { say(esc(pt("va.approving", { tok: "USDC" }))); await s.write({ address: v.usdc, abi: erc20, functionName: "approve", args: [v.address, d.u] }); }
+        if (d.s > 0n && m.stockAllow < d.s) { const T = v.legs[0]?.pool?.tokenSymbol ?? ""; say(esc(pt("va.approving", { tok: T }))); await s.write({ address: v.legs[0].stock, abi: erc20, functionName: "approve", args: [v.address, d.s] }); }
+        say(esc(pt("ord.sending")));
+        const h = await s.write({ address: v.address, abi: A, functionName: "deposit", args: [d.u, d.s] });
+        usdcStr = stockStr = "";
+        return esc(pt("va.sentDep", { time: at ? fmtTime(at) : "?" })) + txLink(h);
+      }
+      const w = withdrawOf(v, m, f);
+      if (w.problem) throw new Error(w.problem);
+      if (w.shares <= 0n) throw new Error(pt("va.err.noShares"));
+      const h = await s.write({ address: v.address, abi: A, functionName: "withdraw", args: [w.shares] });
+      wPct = 0; wUsdStr = "";
+      return esc(pt("va.sentRed", { time: at ? fmtTime(at) : "?" })) + txLink(h);
+    });
+  };
   const cl = document.getElementById("pvclaim");
   if (cl) cl.onclick = () => run("you", async () => {
     const s = session; if (!s?.write) throw new Error(pt("va.err.connect"));
-    const { v, m } = await fresh(kind), amt = m.owed;
+    const { v, m } = await fresh(kind, view()?.address), amt = m.owed;
     const h = await s.write({ address: v.address, abi: v.kind === "stable" ? stableAbi : stockAbi, functionName: "claim", args: [s.address] });
     return esc(pt("va.claimed", { usd: money(v, amt) })) + txLink(h);
   });
   const sy = document.getElementById("pvsync");
   if (sy) sy.onclick = () => run("you", async () => {
     const s = session; if (!s?.write) throw new Error(pt("va.err.connect"));
-    const { v } = await fresh(kind);
+    const { v } = await fresh(kind, view()?.address);
     const h = await s.write({ address: v.address, abi: v.kind === "stable" ? stableAbi : stockAbi, functionName: "syncMember", args: [s.address] });
     return esc(pt("va.synced")) + txLink(h);
   });
