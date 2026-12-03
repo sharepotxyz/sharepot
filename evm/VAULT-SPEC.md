@@ -134,15 +134,19 @@ and to size an entry — at a pool's last settled close while it is held (`Close
    by the admin (`ackClose`), and less than `closeDelaySecs` (24 h, configurable 1 h … 7 days) after its proposal: a
    guardian or a human has a day to look; after that it is used (a real big move does not freeze the vault);
 3. **rejected**: the admin or the pool's guardian called `rejectClose`: never used; the open keys wait for the pool's
-   next close (always fair: later). `ackClose` lifts a rejection; the guardian cannot reject a close the admin
-   acknowledged (fix review C7: only the admin may overturn his own ack);
+   next close (always fair: later). `ackClose` lifts a rejection (of that close only); the guardian cannot reject a
+   close the admin acknowledged (fix review C7: only the admin may overturn his own ack, which withdraws it);
 4. **window**: the pool's dispute window is now below `minDisputeSecs`: `until` = 0 (it does not end by itself);
    raising the window releases it, and so does the admin's `ackClose` of that close (fix review FR-K4: it used to be
    "too soon" for ever, with a past `until`, and the ack could not release it).
 
 **The reference follows the pool** (fix review FR-C1, FR-C2, C5, FR-C4): it is the newest **trusted** close before the
-one checked — trusted = settled, not rejected, and acknowledged by the admin or at least `closeDelaySecs` old under a
-dispute window ≥ the floor (a close is never the reference before it has been public and vetoable for a day). It is
+one checked — trusted = settled and acknowledged by the admin, or at least `closeDelaySecs` old under a dispute window
+≥ the floor and **after the latest rejected day** (a close is never the reference before it has been public and
+vetoable for a day). `guard(pool).rejected` is the latest rejected day and a rejection covers every day up to it
+(rejections are only ever of the last settled close, so they only grow): rejecting the next fake close never makes the
+one rejected before it trusted (fix review round 3, R3-1: a single "rejected day" slot did, and the third fake close in
+a row was traded at as it settled). It is
 found in two ways: the pool's previous settled close (looking back over at most 8 skipped days) if it is trusted and
 newer than the stored reference, else the stored one (`guard(pool).ref` / `.refDay`). The stored reference is updated
 by every check that uses a close (closes, trades), by the admin's ack (the acknowledged close becomes it at once: an
@@ -159,8 +163,10 @@ the reference only after a day of public veto (a fake −24 % is used within the
 measured from it once it is a day old). The defences stay the pool's guardian (6 h window), the vault-level
 `rejectClose` (also of a close the operator skipped past: the admin and the guardian act on the **last settled** close
 — the one trades use — not the last processed day, so a skip no longer shields a fake close: fix review C2, FR-C5),
-the trade bound and the turnover cap. A rejection does not change the stored reference: a close rejected after it
-became one (acknowledged, or a day old) stays the reference until a newer trusted close.
+the trade bound and the turnover cap. A rejection of the close that already is the stored reference (acknowledged, or
+rejected more than a day late) gives the reference back to the one before it (`guard(pool).prevRef` / `.prevRefDay`,
+event `GuardRef`; fix review round 3, R3-2); a first reference with none before it (the pool's value at its listing or
+the vault's first deposit) stays.
 
 A held close is not "priceable": it does not block the keeper's perp actions (`EarlierDayOpen`); trades and the 1x
 guard in that pool refuse (they would use the held value). `CloseAcked(pool, day, value)` / `CloseRejected(pool, day,
@@ -232,7 +238,7 @@ decimals: `valueScale` = 1e8). Shares are raw (an empty vault mints 1e6 per raw 
 of the last booking: call `syncMember` or compute with `day(key)`); `day(key)` = `Day{depUsdc, depStock, redShares,
 priced, value, depUsd, sharesOut, usdcOut, nav, navHi, totalShares, pricedAt, refunded}` (`refunded`: the key's
 deposits paid back instead of priced, StableVault §3; its members are owed their `depUsdc`); `guard(pool)` =
-`Guard{ref, refDay, acked, rejected, enterDay}` (§3b). Booking: a refunded key owes the deposit back; otherwise shares
+`Guard{ref, refDay, acked, rejected, enterDay, prevRef, prevRefDay}` (§3b). Booking: a refunded key owes the deposit back; otherwise shares
 += (depUsdc + usd(depStock, value)) × sharesOut / depUsd; owed += redShares × usdcOut / redShares(day) (rounded down).
 `openKeys()` lists the queue oldest first; `refundThrough()` is 0 on a stock vault.
 
@@ -427,8 +433,12 @@ addresses. `test/DeployVaults.t.sol` runs the script in the local test EVM; it w
   value when the pool is listed (stable) or at the vault's first deposit; the very first close of a brand-new pool
   (no earlier close at all) is checked only for the floor, the window and a rejection.
 - **Base only, the close guard** (§3b): a stolen operator key can walk the price ≤ 25 % a day, each step a day old
-  before it is the reference; a rejection after a close became the reference does not undo it; the guard reads the
-  pool's dispute window as it is now (an admin could lower it, settle at once, raise it: the admin is trusted anyway).
+  before it is the reference (unless rejected within that day); a real close that had not become the reference yet
+  when a later close was rejected waits for the next trusted close (a rejection covers the days up to it); the guard
+  reads the pool's dispute window as it is now (an admin could lower it, settle at once, raise it: the admin is trusted
+  anyway). A close past 32 open keys prices its second batch at the NAV after the first (same close; rounding-level).
+  A deposit into a session the removal paid back is refused (`RecoveryPending`) until that session is priced, even
+  once the recovery itself is over (the page says so).
 - **Base only, a removal** (§3): members who leave while a removed pool is being recovered get the written-off NAV;
   what comes back later goes to those still in (as on Solana's write-off). After `abandonPool` whatever still comes
   back is a windfall for those in then. Deposits made in a removal's own session are refused until the next session.
@@ -473,3 +483,16 @@ fail there, all pass here), and a naive group puts the reviewed line back.
 | C7: the guardian's reject overruled the admin's ack | only the admin may reject a close he acknowledged | `test_C7_theGuardianCannotRejectAnAcknowledgedClose` (N35) |
 | FR-C9: no invariant run with an admin `removePool` / `abandonPool` | the stable handler removes (one pool stays listed) and abandons; refund-aware checks; no deposit taken during a recovery; refunds only for sessions opened before a removal | `VaultInvariants.t.sol` (`invariant_recoveryTarget` and the five others), `VaultFuzz.t.sol` |
 | C13 (info): the guard reads the pool's window as it is now | documented (§8) | — |
+
+## 9c. The third-round review (2026-12-03, `…/20261203-1241/fix-review/round3.md`) and what changed
+
+| Finding | Fix | Test |
+|---|---|---|
+| R3-1 (high, mainnet): one "rejected day" slot — rejecting the next fake close made the first one (a day old by then) trusted; `syncGuard` (the keeper's too) made it the reference and the third fake close was traded at as it settled ($300 of stock for $174.60) | a rejection covers every day up to it (`e <= rejected` is never trusted unless acked); an ack of a rejected close keeps the days before it rejected; the keeper's mirror (strategy.mjs `trusted`) the same | `test/VaultFixReview3.t.sol` `test_R3_1_twoRejectionsInARowKeepTheFirstOut`, `…anAckOfARejectedCloseKeepsTheEarlierRejection`, `…aRealCloseAfterARejectionBecomesTheReference`; strategy.test.mjs "rejections cover every day up to the latest" |
+| R3-2 (low, mainnet): a rejection of the close that already was the reference left it there | the reference before it is kept (`prevRef`, `prevRefDay`) and given back; the admin's rejection of his own ack withdraws the ack | `test_R3_2_aLateRejectionGivesTheReferenceBack`, `test_R3_2_anAdminRejectionOfItsOwnAckUndoesIt` |
+| R3-7 (info): the "moved" alert printed the stored reference, not the one compared | closeHold (mirror) returns the reference day and value it compared with; the alert prints them | strategy.test.mjs closeHold |
+| R3-8 (info): a replacement whose broadcast got no answer was dropped, so the next one bid the same fee and never rose; the "needs a human" unstick command named Sepolia's RPC file | only a node's refusal drops it; an unconfirmed one is kept as taken (the next bids over it); the RPC file follows the chain (and a missing file falls back to chains.json) | — |
+| R3-4, R3-5, R3-6 (info) | documented (§8) | — |
+
+All four R3 behaviour tests fail on c76dde5 and pass here (the fifth, a real close after a rejection, passes on both:
+it guards against over-blocking).

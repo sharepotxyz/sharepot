@@ -803,14 +803,18 @@ abstract contract VaultBase {
         Guard storage g = _guards[address(p)];
         uint256 v = _lastValue(p);
         g.acked = d;
-        if (g.rejected == d) g.rejected = 0;
+        if (g.rejected == d) g.rejected = d - 1; // the days before it stay rejected (R3-1)
+        if (g.refDay != d) (g.prevRef, g.prevRefDay) = (g.ref, g.refDay);
         g.ref = v;
         g.refDay = d;
         emit CloseAcked(address(p), d, v);
     }
 
     /// The admin or the pool's guardian (not of a close the admin acknowledged) refuses the pool's last settled
-    /// close: nothing is priced or traded at it; the vault waits for the next.
+    /// close: nothing is priced or traded at it, and no day up to it becomes the guard's reference unless the admin
+    /// acknowledges it; the vault waits for the next. The admin's rejection of a close it acknowledged withdraws the
+    /// acknowledgement. A close that had already become the reference (a rejection more than a day late) gives the
+    /// reference back to the one before it (fix review round 3, R3-2).
     function _rejectClose(SharePotPerp p) internal {
         uint256 d = _lastSettledClose(p);
         Guard storage g = _guards[address(p)];
@@ -818,6 +822,11 @@ abstract contract VaultBase {
             revert NotGuardian();
         }
         g.rejected = d;
+        if (g.acked == d) g.acked = 0;
+        if (g.refDay == d && g.prevRef != 0) {
+            (g.ref, g.refDay) = (g.prevRef, g.prevRefDay);
+            emit VaultPools.GuardRef(address(p), g.refDay, g.ref);
+        }
         emit CloseRejected(address(p), d, _lastValue(p));
     }
 

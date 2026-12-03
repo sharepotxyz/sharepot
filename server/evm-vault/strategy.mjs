@@ -128,10 +128,11 @@ export function stableCapOf({ hold, keepUsd, heldUsd, room, value, m }) {
 // ---------------------------------------------------------------- the close guard (evm/VAULT-SPEC.md §3b)
 export const HELD_REASONS = Object.freeze({ 1: "too soon", 2: "moved", 3: "rejected", 4: "window" });
 const SETTLED = 3, SKIPPED = 4, MAX_BACK = 8;
-/** VaultPools._trusted: a settled close the vault may take as its reference — not rejected, and acked, or at least
- *  max(closeDelaySecs, minDisputeSecs) old under a dispute window of at least minDisputeSecs (`windowOk`). */
+/** VaultPools._trusted: a settled close the vault may take as its reference — acked, or after the latest rejected day
+ *  (a rejection covers every day up to it: fix review round 3, R3-1) and at least max(closeDelaySecs, minDisputeSecs)
+ *  old under a dispute window of at least minDisputeSecs (`windowOk`). */
 const trusted = (e, ep, g, windowOk, now, delay, minDispute) =>
-  !!ep && ep.state === SETTLED && g.rejected !== e && (g.acked === e || (windowOk && now >= ep.proposedAt + Math.max(delay, minDispute)));
+  !!ep && ep.state === SETTLED && (g.acked === e || (e > Number(g.rejected ?? 0) && windowOk && now >= ep.proposedAt + Math.max(delay, minDispute)));
 /** VaultPools._ref: the reference for the close of day `day` — the pool's previous settled close (over at most 8
  *  skipped days) when it is newer than the stored one and trusted, else the stored one. Returns { ref, refDay }. */
 function refFor({ guard, day, epochs, windowOk, now, closeDelaySecs, minDisputeSecs }) {
@@ -165,10 +166,10 @@ export function closeHold({ guard, day, epoch = null, epochs = new Map(), disput
   if (now < soon) return { why: 1, value: v, until: soon };
   if (guard.acked === day) return { why: 0, value: v, until: 0 };
   if (disputeWindowSecs < minDisputeSecs) return { why: 4, value: v, until: 0 };
-  const { ref } = refFor({ guard, day, epochs, windowOk: true, now, closeDelaySecs, minDisputeSecs });
+  const { ref, refDay } = refFor({ guard, day, epochs, windowOk: true, now, closeDelaySecs, minDisputeSecs });
   if (ref !== 0n && (v > ref ? v - ref : ref - v) * BPS > ref * BigInt(maxMoveBps)) {
     const until = ep.proposedAt + closeDelaySecs;
-    if (now < until) return { why: 2, value: v, until };
+    if (now < until) return { why: 2, value: v, until, ref, refDay };   // the reference it was compared with (R3-7)
   }
   return { why: 0, value: v, until: 0 };
 }

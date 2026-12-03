@@ -46,7 +46,7 @@ import path from "node:path";
 // viem lives with the server (server/node_modules)
 const { generatePrivateKey, privateKeyToAccount } = await import(new URL("../server/node_modules/viem/_esm/accounts/index.js", import.meta.url));
 
-if (!process.env.EVM_RPC && process.env.EVM_RPC_FILE) { const m = fs.readFileSync(process.env.EVM_RPC_FILE, "utf8").match(/https?:\/\/\S+/); if (m) process.env.EVM_RPC = m[0]; }
+if (!process.env.EVM_RPC && process.env.EVM_RPC_FILE && fs.existsSync(process.env.EVM_RPC_FILE)) { const m = fs.readFileSync(process.env.EVM_RPC_FILE, "utf8").match(/https?:\/\/\S+/); if (m) process.env.EVM_RPC = m[0]; }
 const args = process.argv.slice(2), cmd = args[0];
 const opt = (name, dflt = null) => { const i = args.indexOf(`--${name}`); return i >= 0 && args[i + 1] && !args[i + 1].startsWith("--") ? args[i + 1] : dflt; };
 const YES = args.includes("--yes");

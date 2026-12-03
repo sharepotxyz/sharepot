@@ -79,7 +79,7 @@ test("the close guard, mirrored (VaultPools.closeHold): rejected, too soon, wind
   assert.deepEqual(K.closeHold({ ...base, guard: g(), now: 1000 + 3599 }), { why: 1, value: 13_000_000_000n, until: 4600 }, "a proposal younger than the floor");
   assert.deepEqual(K.closeHold({ ...base, guard: g(), disputeWindowSecs: 60, now: 50_000 }), { why: 4, value: 13_000_000_000n, until: 0 }, "a pool whose dispute window is under the floor: its own reason, never released by time (fix review K4)");
   assert.equal(K.closeHold({ ...base, guard: g({ acked: 7 }), disputeWindowSecs: 60, now: 50_000 }).why, 0, "an ack releases it");
-  assert.deepEqual(K.closeHold({ ...base, guard: g(), now: 5000 }), { why: 2, value: 13_000_000_000n, until: 87_400 }, "+30 % from the reference: held for a day");
+  assert.deepEqual(K.closeHold({ ...base, guard: g(), now: 5000 }), { why: 2, value: 13_000_000_000n, until: 87_400, ref: 10_000_000_000n, refDay: 5 }, "+30 % from the reference: held for a day (and the reference it was compared with, R3-7)");
   assert.equal(K.closeHold({ ...base, guard: g(), now: 87_400 }).why, 0, "priced after the delay");
   assert.equal(K.closeHold({ ...base, guard: g({ acked: 7 }), now: 5000 }).why, 0, "or once acked");
   assert.equal(K.closeHold({ ...base, guard: g({ ref: 12_000_000_000n }), now: 5000 }).why, 0, "within 25 %");
@@ -103,6 +103,18 @@ test("guardSync: what syncGuard would store — the newest trusted close, past t
   assert.deepEqual(K.guardSync({ ...args, epochs, now: 140_000 }), { ref: 13_000_000_000n, refDay: 7 }, "then day 7 itself");
   assert.deepEqual(K.guardSync({ ...args, epochs, now: 1000 }), { ref: 10_000_000_000n, refDay: 5 }, "nothing trusted yet: unchanged");
   assert.deepEqual(K.guardSync({ ...args, epochs, now: 140_000, disputeWindowSecs: 60 }), { ref: 10_000_000_000n, refDay: 5 }, "a window under the floor trusts nothing by time");
-  assert.deepEqual(K.guardSync({ ...args, epochs, now: 140_000, guard: { ...g, rejected: 7 } }), { ref: 12_900_000_000n, refDay: 6 }, "never a rejected close");
+  assert.deepEqual(K.guardSync({ ...args, epochs, now: 140_000, guard: { ...g, rejected: 7 } }), { ref: 10_000_000_000n, refDay: 5 }, "never a rejected close, nor a day before it that had not become the reference yet (R3-1: a rejection covers the days up to it)");
+  assert.deepEqual(K.guardSync({ ...args, epochs, now: 140_000, guard: { ...g, rejected: 6 } }), { ref: 13_000_000_000n, refDay: 7 }, "a close after the rejected one is trusted as usual");
   assert.deepEqual(K.guardDays(g, 7), [7, 6]); assert.deepEqual(K.guardDays({ ...g, refDay: 7 }, 7), [7], "the day itself, always");
+});
+
+test("the close guard's rejections cover every day up to the latest (fix review round 3, R3-1): a second rejection never makes the first day trusted", () => {
+  // days 6 and 7 fake (both rejected at once: rejected = 7), both more than a day old; day 8 the same fake value
+  const g = { ref: 10_000_000_000n, refDay: 5, acked: 0, rejected: 7, enterDay: 0 };
+  const fake = 6_000_000_000n, epochs = new Map([[6, { state: 3, proposedAt: 0, value: fake }], [7, { state: 3, proposedAt: 1000, value: fake }], [8, { state: 3, proposedAt: 200_000, value: fake }]]);
+  const args = { guard: g, disputeWindowSecs: 21_600, closeDelaySecs: 86_400, minDisputeSecs: 3600, now: 210_000 };
+  assert.deepEqual(K.guardSync({ ...args, day: 7, epochs }), { ref: 10_000_000_000n, refDay: 5 }, "day 6 stays out of the reference");
+  assert.equal(K.closeHold({ ...args, day: 8, epochs, maxMoveBps: 2500 }).why, 2, "day 8's fake close is held as moved (compared with day 5)");
+  assert.deepEqual(K.guardSync({ ...args, day: 8, epochs, now: 300_000 }), { ref: fake, refDay: 8 }, "a close after the rejections is trusted a day after its proposal");
+  assert.deepEqual(K.guardSync({ ...args, day: 7, epochs, guard: { ...g, acked: 6 } }), { ref: fake, refDay: 6 }, "an acked day is trusted whatever the rejections");
 });

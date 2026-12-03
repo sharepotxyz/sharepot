@@ -501,6 +501,16 @@
             "name": "enterDay",
             "type": "uint256",
             "internalType": "uint256"
+          },
+          {
+            "name": "prevRef",
+            "type": "uint256",
+            "internalType": "uint256"
+          },
+          {
+            "name": "prevRefDay",
+            "type": "uint256",
+            "internalType": "uint256"
           }
         ]
       }
@@ -1535,6 +1545,31 @@
   },
   {
     "type": "event",
+    "name": "GuardRef",
+    "inputs": [
+      {
+        "name": "pool",
+        "type": "address",
+        "indexed": true,
+        "internalType": "address"
+      },
+      {
+        "name": "day",
+        "type": "uint256",
+        "indexed": true,
+        "internalType": "uint256"
+      },
+      {
+        "name": "value",
+        "type": "uint256",
+        "indexed": false,
+        "internalType": "uint256"
+      }
+    ],
+    "anonymous": false
+  },
+  {
+    "type": "event",
     "name": "MemberSynced",
     "inputs": [
       {
@@ -2024,31 +2059,6 @@
     "type": "error",
     "name": "ZeroShares",
     "inputs": []
-  },
-  {
-    "type": "event",
-    "name": "GuardRef",
-    "inputs": [
-      {
-        "name": "pool",
-        "type": "address",
-        "indexed": true,
-        "internalType": "address"
-      },
-      {
-        "name": "day",
-        "type": "uint256",
-        "indexed": true,
-        "internalType": "uint256"
-      },
-      {
-        "name": "value",
-        "type": "uint256",
-        "indexed": false,
-        "internalType": "uint256"
-      }
-    ],
-    "anonymous": false
   },
   {
     "type": "error",

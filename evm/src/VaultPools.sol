@@ -15,14 +15,18 @@ struct PerpExit {
 
 /// A vault's own view of one pool: the close guard's stored reference (the newest trusted close it has seen — one
 /// the admin acknowledged, or at least `closeDelaySecs` old and not rejected — and its pool day; 0 = none yet), the
-/// pool day whose close the admin acknowledged / the admin or the pool's guardian rejected, and the perp day of the
-/// keeper's last entry there (once a day).
+/// pool day whose close the admin acknowledged, the latest pool day whose close the admin or the pool's guardian
+/// rejected (no day up to it is trusted unless acknowledged: a rejection never lapses because a later one was made,
+/// fix review round 3, R3-1), the perp day of the keeper's last entry there (once a day), and the reference before
+/// the stored one (a rejection of the stored reference's own day puts it back: R3-2).
 struct Guard {
     uint256 ref;
     uint256 refDay;
     uint256 acked;
     uint256 rejected;
     uint256 enterDay;
+    uint256 prevRef;
+    uint256 prevRefDay;
 }
 
 interface IBalance {
@@ -252,6 +256,7 @@ library VaultPools {
         if (d > g.refDay && _trusted(d, st, at, g, w, delay, minDispute)) rd = d;
         else (dv, rd) = _ref(p, d, g, w, delay, minDispute);
         if (rd > g.refDay) {
+            (g.prevRef, g.prevRefDay) = (g.ref, g.refDay);
             g.ref = dv;
             g.refDay = rd;
             emit GuardRef(address(p), rd, dv);
@@ -296,8 +301,10 @@ library VaultPools {
         }
     }
 
-    /// A settled close the vault may take as its reference: not rejected, and acknowledged by the admin or at least
-    /// `delay` (and `minDispute`) old under a dispute window of at least `minDispute` (`w`).
+    /// A settled close the vault may take as its reference: acknowledged by the admin, or at least `delay` (and
+    /// `minDispute`) old under a dispute window of at least `minDispute` (`w`) and after the latest rejected day (a
+    /// rejection covers every day up to it: one rejection never lapses because the next fake close is rejected too,
+    /// fix review round 3, R3-1; rejections are only ever of the pool's last settled close, so they only grow).
     function _trusted(
         uint256 e,
         SharePotPerp.EpochState st,
@@ -307,8 +314,9 @@ library VaultPools {
         uint256 delay,
         uint256 minDispute
     ) private view returns (bool) {
-        if (st != SharePotPerp.EpochState.Settled || g.rejected == e) return false;
+        if (st != SharePotPerp.EpochState.Settled) return false;
         if (g.acked == e) return true;
+        if (e <= g.rejected) return false;
         uint256 wait = delay > minDispute ? delay : minDispute;
         return w && block.timestamp >= uint256(at) + wait;
     }

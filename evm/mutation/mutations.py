@@ -113,9 +113,15 @@ WALK32 = (VP, """        uint256 t = block.timestamp + lead;
         }
         return (d, 0);""")
 LOOKBACK = (VP, "        for (uint256 i = 0; i < MAX_BACK && e > day + 1; i++) {", "        for (uint256 i = 0; i < 0 && e > day + 1; i++) {")
-REFSYNC = (VP, "        if (rd > g.refDay) {\n            g.ref = dv;", "        if (rd > g.refDay && rd == 0) {\n            g.ref = dv;")
+REFSYNC = (VP, "        if (rd > g.refDay) {\n            (g.prevRef,", "        if (rd > g.refDay && rd == 0) {\n            (g.prevRef,")
 TRUSTWAIT = (VP, "        return w && block.timestamp >= uint256(at) + wait;", "        return w || block.timestamp >= uint256(at) + wait;")
-TRUSTREJ = (VP, "        if (st != SharePotPerp.EpochState.Settled || g.rejected == e) return false;", "        if (st != SharePotPerp.EpochState.Settled) return false;")
+TRUSTREJ = (VP, "        if (e <= g.rejected) return false;\n", "")
+# the fix review's round 3 (R3-1, R3-2)
+REJSLOT = (VP, "        if (e <= g.rejected) return false;", "        if (e == g.rejected) return false;")
+ACKFORGET = (B, "        if (g.rejected == d) g.rejected = d - 1;", "        if (g.rejected == d) g.rejected = 0;")
+LATEREJ = (B, "        if (g.refDay == d && g.prevRef != 0) {", "        if (false) {")
+ACKKEEP = (B, "        if (g.acked == d) g.acked = 0;\n", "")
+PREVREC = (VP, "            (g.prevRef, g.prevRefDay) = (g.ref, g.refDay);\n", "")
 ACKREF = (B, "        g.ref = v;\n        g.refDay = d;\n        emit CloseAcked(address(p), d, v);", "        emit CloseAcked(address(p), d, v);")
 ACKWHO = (B, " || msg.sender == address(0) || g.acked == d)) {", " || msg.sender == address(0))) {")
 SKIPACK = (B, "        d = _settledDay(p);\n        if (d == 0) revert NotLatestClose();", "        d = _lastSettledDay(p);")
@@ -185,6 +191,11 @@ MUTATIONS = [
     ("M49", "a close within the bound is the reference at once (a 25 %-a-day walk)", [TRUSTWAIT], None),
     ("M50", "a rejected close can become the reference", [TRUSTREJ], None),
     ("M51", "a deposit paid back is owed nothing", [REFUNDBOOK], None),
+    ("M52", "a rejection covers its own day only (R3-1)", [REJSLOT], None),
+    ("M53", "an ack of a rejected close forgets the earlier rejections", [ACKFORGET], None),
+    ("M54", "a late rejection leaves the reference on the rejected close (R3-2)", [LATEREJ], None),
+    ("M55", "the admin's rejection keeps his own ack", [ACKKEEP], None),
+    ("M56", "the reference before the stored one is not kept", [PREVREC], None),
     ("M52", "a deposit joins a session a removal pays back", [REFUNDSEAL], None),
     ("M53", "a removed pool's recovery never completes", [RECDEC], None),
     ("M54", "entries unfilled at the removal are left out of the recovery", [RECFILL], None),
@@ -244,4 +255,7 @@ MUTATIONS = [
     ("N34", "naive-addPool (no reference until a deposit: C6)", [ADDREF], ["test_C6_aPoolListedLaterStartsFromItsSettledValue"]),
     ("N35", "naive-guardian (rejects an acknowledged close: C7)", [ACKWHO], ["test_C7_theGuardianCannotRejectAnAcknowledgedClose"]),
     ("N36", "naive-exit-once (one exit a day: FR-C8)", [EXITONCE], ["test_theKeeperAloneEntersOnceADayButExitsAsNeeded"]),
+    # the fix review's round 3 (2026-12-03): the reviewer's PoC against the reviewed version
+    ("N37", "naive-rejection-slot (a second rejection makes the first trusted: R3-1)", [REJSLOT], ["test_R3_1_twoRejectionsInARowKeepTheFirstOut"]),
+    ("N38", "naive-late-rejection (the reference stays on it: R3-2)", [LATEREJ], ["test_R3_2_aLateRejectionGivesTheReferenceBack"]),
 ]

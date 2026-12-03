@@ -90,7 +90,7 @@ const N = new Set(["tradeBoundBps", "exposureSlackBps", "turnoverBps", "usdcDeci
 const normDay = (d) => ({ depUsdc: d.depUsdc, depStock: d.depStock, redShares: d.redShares, priced: d.priced, value: d.value, depUsd: d.depUsd, sharesOut: d.sharesOut, usdcOut: d.usdcOut, nav: d.nav, navHi: d.navHi, totalShares: d.totalShares, pricedAt: d.pricedAt, refunded: d.refunded ?? 0n });
 /** The close guard's state of a vault in one pool (§3b): its reference value and the pool day it is from, the pool day
  *  acked / rejected, the perp day of the keeper's last entry there (once a day; exits are not limited). */
-const normGuard = (g) => ({ ref: g.ref, refDay: Number(g.refDay ?? 0), acked: Number(g.acked), rejected: Number(g.rejected), enterDay: Number(g.enterDay) });
+const normGuard = (g) => ({ ref: g.ref, refDay: Number(g.refDay ?? 0), acked: Number(g.acked), rejected: Number(g.rejected), enterDay: Number(g.enterDay), prevRef: g.prevRef ?? 0n, prevRefDay: Number(g.prevRefDay ?? 0) });
 const normExit = (x) => ({ day: Number(x.day), red: x.red, redGen: Number(x.redGen), exempt: x.exempt });
 const normPos = (p) => ({ tokLo: p.tokLo, tokHi: p.tokHi, unfilled: p.unfilled });
 async function common(address, abi, label) {
@@ -254,7 +254,14 @@ export function replaceStuck(wallet, { nonce, base, capWei, balanceBps }, { onSi
     const hash = keccak256(raw);
     onSigned?.({ hash, nonce, maxFeePerGas: f.fee.toString(), maxPriorityFeePerGas: f.prio.toString(), label: "cancel" });
     try { await publicClient.sendRawTransaction({ serializedTransaction: raw }); }
-    catch (e) { throw Object.assign(new Error(`the replacement was refused by the node: ${revertReason(e)}`), { rejected: true, hash, fees: f }); }
+    catch (e) {
+      const why = revertReason(e);
+      if (REJECTED.test(String(e?.details ?? e?.shortMessage ?? e?.message ?? e))) throw Object.assign(new Error(`the replacement was refused by the node: ${why}`), { rejected: true, hash, fees: f });
+      // no answer, or not a refusal (a timeout after the node took it): kept as taken, the next one bids over it
+      // (fix review round 3, R3-8: dropping it re-sent the same fee, refused as already known, and never rose)
+      onSent?.(hash);
+      throw Object.assign(new Error(`the replacement's broadcast is unconfirmed: ${why}`), { unknown: true, hash, fees: f });
+    }
     onSent?.(hash);
     return { hash, fees: f };
   });
