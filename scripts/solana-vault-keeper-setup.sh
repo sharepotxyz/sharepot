@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# One-off and idempotent, as root on the Tokyo host (the lead runs it; deploy/solana-vault.md 5b): makes the
+# unprivileged user the vault keeper runs as (audit 2026-12-02 fix review FR-5: this host holds other projects'
+# real-money keys; the keeper must not run as root) and everything it may touch, nothing more:
+#   /srv/vault-keeper           root:vaultkeeper 750   its home
+#     app/                      root:root 755          the reviewed code (deploy-solana-perp.sh copies it; read-only to it)
+#     keys/                     root:vaultkeeper 750   copies of the keeper, desk and faucet keys and the devnet RPC URL,
+#                                                      each vaultkeeper 600 (it can read them, not add or swap files)
+#     data/  spool/             vaultkeeper 700        its plan/history/status/streaks, and its alert spool
+#   /opt/node22                 root 755               a node 22 runtime it can run (the one in /root is out of its reach)
+#   /root/stocklana/vault-publish  root 700            where the wrapper stages what it publishes
+# Then checks that the user cannot read root's ssh key, the Telegram config or the guardian/deployer keys. It prints
+# paths and yes/no only, never a key or the RPC URL. Run it again after a key changes: it copies what differs.
+#   bash scripts/solana-vault-keeper-setup.sh
+set -euo pipefail
+umask 077
+[ "$(id -u)" = 0 ] || { echo "run as root"; exit 1; }
+U=vaultkeeper H=/srv/vault-keeper NODE_SRC=/root/stocklana/tools/node22 NODE_DST=/opt/node22
+D=/root/stocklana/secrets/devnet RPC_SRC=/root/stocklana/secrets/devnet-rpc PUB=/root/stocklana/vault-publish
+if id -u "$U" >/dev/null 2>&1; then echo "user $U: exists"; else useradd --system --user-group --home-dir "$H" --no-create-home --shell /usr/sbin/nologin "$U"; echo "user $U: created"; fi
+install -d -o root -g "$U" -m 0750 "$H"
+install -d -o root -g root -m 0755 "$H/app" "$H/app/server" "$H/app/idl"
+install -d -o root -g "$U" -m 0750 "$H/keys"
+install -d -o "$U" -g "$U" -m 0700 "$H/data" "$H/spool"
+install -d -o root -g root -m 0700 "$PUB"
+copy() {   # copy <source> <name>: into keys/, vaultkeeper 600, only when it differs; never shows the content
+  local src=$1 dst="$H/keys/$2"
+  if [ ! -s "$src" ]; then echo "MISSING: $src (create it first: deploy/solana-vault.md step 2)"; return 1; fi
+  if [ -f "$dst" ] && cmp -s "$src" "$dst"; then echo "key copy: $dst (up to date)"; else install -o "$U" -g "$U" -m 0600 "$src" "$dst"; echo "key copy: $dst (copied)"; fi
+}
+ok=0
+copy "$D/vault-keeper.json" vault-keeper.json || ok=1
+copy "$D/vault-desk.json" vault-desk.json || ok=1
+copy "$D/faucet.json" faucet.json || ok=1
+copy "$RPC_SRC" devnet-rpc || ok=1
+# the node runtime, outside /root
+mkdir -p "$NODE_DST"
+rsync -a --delete "$NODE_SRC/" "$NODE_DST/"
+chown -R root:root "$NODE_DST"; chmod -R u+rwX,go+rX,go-w "$NODE_DST"
+echo "node runtime: $NODE_DST/bin/node ($("$NODE_DST/bin/node" --version))"
+# what the keeper user must not reach
+for f in /root/.ssh/sharepot_ops /root/secrets/telegram.json /root/stocklana/secrets/devnet/perp-guardian.json /root/stocklana/secrets/devnet-deployer.json /root/stocklana/secrets/devnet/vault-keeper.json; do
+  if runuser -u "$U" -- test -r "$f" 2>/dev/null; then echo "WARNING: $U can read $f"; ok=1; else echo "ok: $U cannot read $f"; fi
+done
+if runuser -u "$U" -- test -w "$H/app/server" 2>/dev/null; then echo "WARNING: $U can write its own code"; ok=1; else echo "ok: $U cannot write $H/app"; fi
+if runuser -u "$U" -- test -r "$H/keys/vault-keeper.json" 2>/dev/null; then echo "ok: $U reads its keys"; else echo "WARNING: $U cannot read its keys"; ok=1; fi
+echo "next: deploy-solana-perp.sh fills $H/app; then the cron line (deploy/crontab-solana-vault.txt)"
+exit $ok

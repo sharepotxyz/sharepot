@@ -11,11 +11,17 @@ reach the keys that move vault money):
 | Host | Runs | Keys |
 |---|---|---|
 | VPS (`sharepot@207.180.222.242`) | the site (pm2 `sharepot-solana-perp`), the perp daily job, the demo bots | faucet, perp operator, bots — **never** the vault keeper or desk |
-| Tokyo (this host, root) | the vault keeper + its desk (`/root/stocklana/solana-vault-keeper-cron.sh`, every 2 min, from the reviewed copy `/root/stocklana/vault-app`), the perp verifier | vault keeper, vault desk, faucet (desk top-ups), guardian, deployer |
+| Tokyo, user `vaultkeeper` | the vault keeper + its desk, every 2 min, from the reviewed copy `/srv/vault-keeper/app` | copies in `/srv/vault-keeper/keys/` (600, its own): vault keeper, vault desk, faucet (desk top-ups), the devnet RPC URL — nothing else |
+| Tokyo, root | the cron wrapper `/root/stocklana/solana-vault-keeper-cron.sh` (runs the keeper as `vaultkeeper`, then publishes and forwards), the perp verifier | root's ssh key to the VPS, Telegram, guardian, deployer — never readable by `vaultkeeper` |
 
-The keeper copies its public files (`vault-plan.json`, `vault-history.json`, `vault-status.json`) into the site's data
-dir on the VPS after every run (scp to temporary names + one ssh rename, `/root/.ssh/sharepot_ops`, BatchMode); the
-site serves them as before. A failed copy alerts; the vaults keep running.
+The keeper does not run as root (fix review FR-5: this host holds other projects' real-money keys): the root cron
+wrapper starts it as the unprivileged `vaultkeeper` with an empty environment, then, as root, validates the files it
+wrote (no links, size limits, JSON of the right pool: `scripts/solana-vault-publish.py`), copies them into the site's
+data dir on the VPS (scp to temporary names + one ssh rename, `/root/.ssh/sharepot_ops`, BatchMode, once per run) and
+forwards the keeper's alerts from its spool to Telegram (`/root/stocklana/tg-notify.sh`, as plain arguments, 20 a run
+at most). The site serves the files as before. A failed copy alerts (once, every 6 h, and when it recovers); the vaults
+keep running. The Tokyo dashboard (`/root/stocklana/dash/sperp.py`) watches `/api/health`'s `vaultKeeper` on its own:
+a stale or failing keeper, a missed gap or a keeper low on SOL turns red and goes to Telegram (`dash_alert.py`).
 
 Who is who on devnet (read from the chain 2026-12-02):
 
@@ -26,8 +32,9 @@ Who is who on devnet (read from the chain 2026-12-02):
 | old perp treasury (holds the 200 SPYx hedge seed) | `$D/perp-treasury.json` | `Ak3jhQ…S9jN` |
 | faucet (site + bots; holds ~97,700 SPYx; becomes the **mock USDC mint authority**) | `$D/faucet.json` | `3m8wzq…3CrY` |
 | vault program id | `secrets/sharepot-vault-program.json` | `6ijx8w…MGd` |
-| vault keeper (new, **Tokyo only**) | `$D/vault-keeper.json` | created in step 2 |
-| vault desk (new, **Tokyo only**) | `$D/vault-desk.json` | created in step 2 |
+| vault keeper (new, **Tokyo only**; a copy for `vaultkeeper`) | `$D/vault-keeper.json` | created in step 2 |
+| vault desk (new, **Tokyo only**; a copy for `vaultkeeper`) | `$D/vault-desk.json` | created in step 2 |
+| platform seed (new, Tokyo) | `$D/vault-seed.json` | created in step 2; its $1,000 in each vault is never withdrawn (step 4b) |
 
 The desk restocks itself from the faucet key (on Tokyo too): USDC by minting (the faucet key is the mock USDC's mint
 authority), SPYx by transfer (the faucet holds the supply; the SPYx mint authority is the deployer = the pool admin,
@@ -60,8 +67,11 @@ reads both layouts (it pads a not-yet-migrated pool), so the site keeps showing 
 ## 2. Keeper and desk keys (Tokyo; prints addresses only; they never leave this host)
 
 ```bash
-node scripts/solana-vault-init.mjs keys --keeper-key $D/vault-keeper.json --desk-key $D/vault-desk.json
+node scripts/solana-vault-init.mjs keys --keeper-key $D/vault-keeper.json --desk-key $D/vault-desk.json --seed-key $D/vault-seed.json
 ```
+
+Put the printed seed address into `server/solana-perps.json` devnet `demoWallets` (with step 4's commit): the pages
+label it as ours.
 
 ## 3. Setup (dry run first, then `--yes`)
 
@@ -92,36 +102,58 @@ stock vault will enter Long 2x after three closes; once it is gone the pool's de
 
 Put the printed `usdcMint` into `server/solana-perps.json` devnet (`vaultProgramId` is there already) and commit.
 
+## 4b. The platform's seed deposit (after step 4's config is deployed or at least committed; dry run first)
+
+A vault whose members all leave has a last NAV of 0 (and the desk-trade cap with it), and a fall before its exits fill
+is a shortfall nobody shares (fix review R-9). So the platform keeps $1,000 of test USDC in each vault, from the seed
+key, never withdrawn. The faucet key mints it and gives the seed key its SOL; a vault where the seed already has shares
+or a deposit waiting is reported as done.
+
+```bash
+S=(seed --seed-key $D/vault-seed.json --faucet-key $D/faucet.json --usdc 1000)
+SOLANA_PERP_NET=devnet CLUSTER_RPC="$RPC" node scripts/solana-vault-init.mjs "${S[@]}"          # read it
+SOLANA_PERP_NET=devnet CLUSTER_RPC="$RPC" node scripts/solana-vault-init.mjs "${S[@]}" --yes    # do it (inside a member window)
+SOLANA_PERP_NET=devnet CLUSTER_RPC="$RPC" node scripts/solana-vault-init.mjs "${S[@]}"          # both "done" after the next close
+```
+
 ## 5. The site on the VPS (sharepot@207.180.222.242) and the keeper's code on Tokyo
 
 The VPS gets **no** vault key and **no** keeper cron line (if `~/secrets/devnet/vault-keeper.json` or
 `vault-desk.json` were ever copied there, delete them and make new keys: step 2, then the vault's `configure`).
 `deploy-solana-perp.sh` (outside the repo) needs one addition, next to its `verify-app` block: the keeper's reviewed
-copy, which the Tokyo cron wrapper runs (never the working tree):
+copy in the keeper user's home, root-owned (it can read its code, never change it; `/srv/vault-keeper/app` exists
+once 5b's setup ran). `server/` brings its `node_modules`:
 
 ```bash
-mkdir -p /root/stocklana/vault-app/idl /root/stocklana/vault-data
-rsync -a --delete --exclude '*.test.mjs' server/ /root/stocklana/vault-app/server/ && rsync -a idl/sharepot_perp.json idl/sharepot_vault.json /root/stocklana/vault-app/idl/
-echo "vault keeper code on Tokyo updated to this version (/root/stocklana/vault-app)"
+if [ -d /srv/vault-keeper/app ]; then
+  rsync -a --delete --exclude '*.test.mjs' server/ /srv/vault-keeper/app/server/ && rsync -a idl/sharepot_perp.json idl/sharepot_vault.json /srv/vault-keeper/app/idl/
+  chown -R root:root /srv/vault-keeper/app && chmod -R u+rwX,go+rX,go-w /srv/vault-keeper/app
+  install -m 0700 scripts/solana-vault-keeper-cron.sh /root/stocklana/solana-vault-keeper-cron.sh && install -m 0600 scripts/solana-vault-publish.py /root/stocklana/solana-vault-publish.py
+  echo "vault keeper code on Tokyo updated to this version (/srv/vault-keeper/app)"
+fi
 ```
 
 Then, as for every site change:
 
 ```bash
-/root/stocklana/deploy-solana-perp.sh        # syncs the code, builds the site, restarts sharepot-solana-perp (pm2), refreshes vault-app
+/root/stocklana/deploy-solana-perp.sh        # syncs the code, builds the site, restarts sharepot-solana-perp (pm2), refreshes the keeper's copy
 ```
 
 The bots' crontab line needs nothing new (they read `usdcMint` from the config; `VAULT_P` defaults to 0.1).
 
-## 5b. The keeper on Tokyo (root crontab, once)
+## 5b. The keeper on Tokyo (once; the order matters)
 
 ```bash
-cp /root/stocklana/repo/scripts/solana-vault-keeper-cron.sh /root/stocklana/solana-vault-keeper-cron.sh && chmod 755 /root/stocklana/solana-vault-keeper-cron.sh
+cd /root/stocklana/repo
+# the unprivileged user, its home, the node runtime in /opt/node22 and the copies of its keys (prints paths and
+# yes/no checks only: it must end with "ok: vaultkeeper cannot read" for root's ssh key, Telegram, guardian, deployer)
+bash scripts/solana-vault-keeper-setup.sh
+# its code (the rsync block of step 5, or run deploy-solana-perp.sh again now that /srv/vault-keeper/app exists)
 # ssh to the site works without a prompt (the copy uses BatchMode: an unknown host key fails, it is never accepted blindly)
 ssh -o BatchMode=yes -i /root/.ssh/sharepot_ops sharepot@207.180.222.242 'test -d ~/data/perp/solana-devnet && echo site data dir ok'
-# a dry run from the reviewed copy: computes and prints the plan, sends and writes nothing, needs no key
-(cd /root/stocklana/vault-app && SOLANA_PERP_NET=devnet CLUSTER_RPC="$RPC" DATA_DIR=/root/stocklana/vault-data PATH=/root/stocklana/tools/node22/bin:$PATH node server/solana-vault/keeper.mjs plan | tail -5)
-# one real run by hand, then read its log
+# a dry run as the keeper user: computes and prints the plan, sends and writes nothing
+(cd /srv/vault-keeper/app && runuser -u vaultkeeper -- env -i HOME=/srv/vault-keeper SOLANA_PERP_NET=devnet CLUSTER_RPC_FILE=/srv/vault-keeper/keys/devnet-rpc DATA_DIR=/srv/vault-keeper/data /opt/node22/bin/node server/solana-vault/keeper.mjs plan | tail -5)
+# one real run by hand through the wrapper, then read its log
 /root/stocklana/solana-vault-keeper-cron.sh; tail -20 /root/stocklana/logs/vault-keeper-solana-devnet.log
 # the cron line (deploy/crontab-solana-vault.txt): back up first, match on the wrapper's full path only
 crontab -l > /tmp/cron.bak && { crontab -l | grep -qF '/root/stocklana/solana-vault-keeper-cron.sh' || (crontab -l; grep -v '^#' /root/stocklana/repo/deploy/crontab-solana-vault.txt | grep -v '^\s*$') | crontab -; }
@@ -134,8 +166,11 @@ The root crontab is watched by the sentinel (`/root/ops/crontab/`): one added li
 - `curl -s https://solana.sharepot.xyz/api/health` → `vaults` (2), `usdcMint`, `userLeadSecs: 1200`, `ok: true` and
   `vaultKeeper[0]`: `stale: false`, `ageSecs` < 180, `keeperSol` ≈ 1 (`ok` is false while the keeper is stale).
 - within 2 minutes `curl -s https://solana.sharepot.xyz/api/vault-plan` is not `null`; `day`, `streak`, both actions.
-- Tokyo `/root/stocklana/logs/vault-keeper-solana-devnet.log`: a few lines per run, no `FAILED` (a `publish FAILED`
-  means the copy to the site did not go through: check the ssh line of 5b).
+- Tokyo `/root/stocklana/logs/vault-keeper-solana-devnet.log`: a few lines per run, no `FAILED`, each run ending with
+  `[vault publish] <pool>: published …` and `[vault wrapper] keeper exit 0` (a `publish FAILED` means the copy to the
+  site did not go through: check the ssh line of 5b; a `refused …` line means the keeper wrote something the wrapper
+  would not pass on).
+- `ps -o user= -C node` while it runs shows `vaultkeeper`, never root.
 - a faucet claim with `{"address": …, "token": "usdc"}` from the site gives test USDC.
 - `https://solana.sharepot.xyz/vault` loads; after the first close `/api/vault-history?s=SPY` has a row per close, and
   `/api/vault-events?s=SPY&kind=0` the vaults' own events (the site indexes each vault account every 30 s).

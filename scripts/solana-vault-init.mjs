@@ -9,6 +9,14 @@
 //        [--symbol SPY] [--usdc-mint <address>] [--user-lead 1200] [--value-scale 100000000] [--desk-usdc 1000000] \
 //        [--desk-stock 1000] [--keeper-sol 1] [--yes]
 //   SOLANA_PERP_NET=devnet CLUSTER_RPC=<url> node scripts/solana-vault-init.mjs retire-seed --treasury-key <old treasury key> [--symbol SPY] [--yes]
+//   SOLANA_PERP_NET=devnet CLUSTER_RPC=<url> node scripts/solana-vault-init.mjs seed --seed-key <file> --faucet-key <faucet key> [--usdc 1000] [--symbol SPY] [--yes]
+//        the platform's own deposit in each vault, never withdrawn, so a vault never empties (audit fix review R-9: when
+//        every member leaves, its last NAV is 0, the desk-trade cap with it, and a fall before the exits fill is a real
+//        shortfall nobody shares). Test networks only: the faucet key mints the test USDC (it is the mock USDC's mint
+//        authority) and pays the seed key's SOL; --usdc each (default 1,000) for the current member window. A vault
+//        where the seed key already has shares or a deposit waiting is done. Put the seed key's address into
+//        solana-perps.json `demoWallets`: the pages label it as ours.
+//   node scripts/solana-vault-init.mjs keys --seed-key <file>    creates the seed key if missing (mode 600), prints its address
 //
 // `setup`, in this order (the perp program upgrade and the vault program deploy are solana CLI steps done before):
 //   1. migrate_pool       the perp pool grows to the new layout (admin). Until then the upgraded perp program cannot read it.
@@ -43,8 +51,10 @@ const say = (...a) => console.log(...a);
 const step = (n, name) => say(`\n[${n}] ${name}`);
 
 if (mode === "keys") {
-  for (const k of ["keeper-key", "desk-key"]) {
-    const f = opt(k); if (!f) throw new Error(`--${k} <file> is required`);
+  const given = ["keeper-key", "desk-key", "seed-key"].filter((k) => opt(k));
+  if (!given.length) throw new Error("--keeper-key <file> --desk-key <file> (and/or --seed-key <file>) are required");
+  for (const k of given) {
+    const f = opt(k);
     if (!fs.existsSync(f)) { fs.mkdirSync(path.dirname(f), { recursive: true, mode: 0o700 }); fs.writeFileSync(f, JSON.stringify(Array.from(Keypair.generate().secretKey)), { mode: 0o600 }); say(`${k}: created ${f}`); }
     say(`${k}: ${load(f).publicKey.toBase58()}`);
   }
@@ -82,7 +92,39 @@ if (mode === "retire-seed") {
   process.exit(0);
 }
 
-if (mode !== "setup") { say("usage: solana-vault-init.mjs keys|setup|retire-seed … (see the header)"); process.exit(2); }
+if (mode === "seed") {
+  if (!C.cfg.test) throw new Error("seed: test networks only (on a real network the platform deposits from its own funds, by hand)");
+  if (!VC.VAULTS_ON) throw new Error(`solana-perps.json ${C.NET} has no vaultProgramId / usdcMint yet (step 4 first)`);
+  const seedKey = load(opt("seed-key")), fk = load(opt("faucet-key")), me = seedKey.publicKey;
+  const amount = BigInt(Math.round(Number(opt("usdc", 1000)) * 1e6));
+  if (!(amount >= 1_000_000n)) throw new Error("--usdc must be at least 1");
+  const st = await C.readPool(pool), now = await C.chainNow();
+  // the member window open now (engine.rs request_day): the scheduled day with prev_cutoff − lead ≤ now < cutoff − lead
+  const days = await C.readDays(pool, Array.from({ length: Math.max(0, Math.min(st.lastScheduled, st.lastSettled + 12) - st.lastSettled) }, (_, i) => st.lastSettled + 1 + i));
+  const day = days.find((d) => d && d.state === C.State.Scheduled && d.prevCutoff - st.userLeadSecs <= now && now < d.cutoff - st.userLeadSecs);
+  say(JSON.stringify({ net: C.NET, pool: pool.address, seed: me.toBase58(), faucet: fk.publicKey.toBase58(), usdcEach: Number(amount) / 1e6, day: day?.day ?? null }, null, 1));
+  if (!day) { say("no member window open right now (between a user cutoff and the close, or the next day not scheduled): run it again after the close"); process.exit(1); }
+  let pending = 0;
+  for (const kind of [VC.STABLE, VC.STOCK]) {
+    const name = kind === VC.STABLE ? "stable" : "stock", v = await VC.readVault(pool, kind);
+    if (!v) { say(`${name} vault: does not exist yet`); continue; }
+    const m = await VC.readMember(v.address, me);
+    if (m && (m.shares > 0n || m.depDay)) { say(`${name} vault: done (the seed key holds ${m.shares} shares${m.depDay ? `, a deposit waits for day ${m.depDay}'s close` : ""})`); continue; }
+    const vix = await VC.vaultIxs(pool, v), ata = VC.usdcAta(me), bal = await VC.balanceOf(ata);
+    const ixs = [];
+    if ((await C.conn.getBalance(me)) < 20_000_000) ixs.push(SystemProgram.transfer({ fromPubkey: fk.publicKey, toPubkey: me, lamports: 50_000_000 }));
+    ixs.push(createAssociatedTokenAccountIdempotentInstruction(fk.publicKey, ata, me, VC.USDC_MINT, TOKEN_PROGRAM_ID));
+    if (bal < amount) ixs.push(createMintToInstruction(VC.USDC_MINT, ata, fk.publicKey, amount - bal, [], TOKEN_PROGRAM_ID));
+    ixs.push(await vix.deposit(me, day.day, amount, 0n, await VC.memberBookDays(v, me)));
+    pending++;
+    say(`${name} vault: ${YES ? "deposit" : "would deposit"} $${Number(amount) / 1e6} test USDC from ${me.toBase58()} for day ${day.day}'s close`);
+    if (YES) say(`  sent: ${await send(ixs, [fk, seedKey])}`);
+  }
+  if (!YES && pending) say("\ndry run: add --yes to send");
+  process.exit(0);
+}
+
+if (mode !== "setup") { say("usage: solana-vault-init.mjs keys|setup|retire-seed|seed … (see the header)"); process.exit(2); }
 
 const admin = load(opt("admin"));
 const pubOf = (k) => (opt(`${k}-key`) ? load(opt(`${k}-key`)).publicKey : opt(k) ? new PublicKey(opt(k)) : null);
