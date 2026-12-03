@@ -95,6 +95,12 @@ USDC/stock `approve` + `deposit`, `withdraw`, `claim`, `syncMember`, mock USDC m
   (the first live pool's, re-read every minute); `treasury` = the stable vault; `vaultKeeper` = one entry per live pool,
   the Solana fields with ETH for SOL: `{ symbol, pool, at, ageSecs, stale, ok, failingSince, failing, error, keeperEth,
   keeperEthLow, deskEth, deskEthLow, gap, lastGap }`; `ok` is false while the keeper is stale (600 s) or failing (30 min).
+  Since the audit of 2026-12-03 (R11, S6) each entry also has `keeperEthUnknown`, `deskEthUnknown` (the balance could not
+  be read: not counted as fine), `missed` (its last gap was missed in the last 24 h), `insolvent` (`["stable" | "stock
+  SYM"]`), `sessionsBlocked` (the stable vault's sessions wait on a late pool: 3 of its 4 slots open, or the oldest 12 h
+  past its cutoff), `stuckTx` (transactions of the keeper or the desk unmined past their expiry) and `bad` (any of those,
+  stale or failing); the top-level `ok` is false while any entry is `bad`. `error` is a KIND, never a message: one of
+  `settings keys code config timeout insolvent transaction rpc gap-action error`, or null.
 - **chains.json** (base-sepolia): a live pool not deployed yet is a placeholder (`"pool": ""`, left out everywhere);
   `usdc`, `stableVault`, `vaultsDeployBlock` and each live pool's `stockVault` (all empty = no vaults). The platform's
   seed wallet (its $1,000 in each vault) is in `perpDemoWallets` (labelled as ours).
