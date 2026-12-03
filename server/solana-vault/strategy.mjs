@@ -347,6 +347,9 @@ export function turnoverRoom(v, navNow, lastSettled) {
   const day = (maxB(big(navNow), 0n) * BigInt(v.turnoverBps)) / BPS;
   return maxB(day - used, 0n) + big(v.flowLeft ?? 0n);
 }
+/** The allowance a close leaves (engine.rs close_day, fix review R3-1): what deposits brought less what withdrawals
+ *  took, never below 0 and never above the NAV after the close — a deposit that leaves again leaves no allowance. */
+export const flowAfterClose = (flowLeft, depUsd, usdcOut, navAfter) => minB(maxB(big(flowLeft) + big(depUsd) - big(usdcOut), 0n), maxB(big(navAfter), 0n));
 /** engine.rs unit_tolerance: one raw stock unit's worth at the top of the price bound, rounded up — the rounding a sale
  *  covering exactly what is owed may carry without counting. */
 export const unitTolerance = (value, m, boundBps) => ceilDiv(usdOf(1n, value, m, true) * (BPS + BigInt(boundBps)), BPS);

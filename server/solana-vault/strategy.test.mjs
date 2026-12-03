@@ -323,6 +323,11 @@ test("the program's turnover cap (engine.rs turnover_room, round 2): value now Ã
   const s3 = K.fitTurnover(sell, 0n, usd(400), V100, M, 10_000n, tol);
   assert.ok(s3.capped && s3.q.usdc >= usd(400) && K.countedOf(s3.q, usd(400), tol) === 0n, "nothing left: still all that is owed, within the unit the program exempts");
   assert.deepEqual(K.fitTurnover(buy, 0n, 0n, V100, M), { q: null, capped: true });
+  // the allowance a close leaves (R3-1): deposits less withdrawals, floored at 0, at most the NAV after the close
+  assert.equal(K.flowAfterClose(usd(500), usd(10_000), 0n, usd(20_000)), usd(10_500));
+  assert.equal(K.flowAfterClose(usd(10_500), 0n, usd(10_000), usd(10_000)), usd(500), "a deposit that leaves again takes its allowance with it");
+  assert.equal(K.flowAfterClose(usd(100), 0n, usd(10_000), usd(5_000)), 0n);
+  assert.equal(K.flowAfterClose(usd(9_000), usd(9_000), 0n, usd(12_000)), usd(12_000), "never above the NAV after");
   // the virtual holder in a payout: red Ã— (nav + 1) / (ts + 1e6)
   assert.equal(K.payoutOf(5n * 10n ** 12n, usd(10_000), 10n ** 13n), (5n * 10n ** 12n * (usd(10_000) + 1n)) / (10n ** 13n + 1_000_000n));
   assert.equal(K.payoutOf(0n, usd(1), 10n), 0n);

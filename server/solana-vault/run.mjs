@@ -312,10 +312,10 @@ export async function closeVault(pool, S, V, keeper, b, { desk = null, price = n
       const after = { usdcOwn: V.b.usdcHeld - owedAfter - (v.pendingUsdc - sum("depUsdc")), loose: K.maxB(V.b.stockHeld - (v.pendingStock - sum("depStock")), 0n), inPool: posTokensOf(st, V) };
       const want = wantTrade(V, after, st.lastValue);
       if (want) t = await quote(want, V, st, S, price);
-      // the cap as it stands once this close is priced: its value after the close, and the allowance its deposits
-      // carry (engine.rs close_day: flow_left = min(flow_left + Σ dep_usd, NAV after the close))
+      // the cap as it stands once this close is priced: its value after the close, and the allowance its net deposits
+      // carry (engine.rs close_day, fix review R3-1: flow_left = min(max(flow_left + Σ dep_usd − Σ usdc_out, 0), NAV after))
       const navAfter = K.maxB(nav + depUsd - owedAdd, 0n);
-      if (t?.q) t = fitCap(pool, V, t, { ...v, flowLeft: K.minB(v.flowLeft + depUsd, navAfter) }, st, -after.usdcOwn, { navNow: navAfter });
+      if (t?.q) t = fitCap(pool, V, t, { ...v, flowLeft: K.flowAfterClose(v.flowLeft, depUsd, owedAdd, navAfter) }, st, -after.usdcOwn, { navNow: navAfter });
     } catch (e) { log(pool, `${KIND_NAMES[V.kind]}: no trade with the close (${noUrl(e)})`); }
     if (t?.q) {
       try { return `${what} and ${tradeLine(t.q, t.pv)} in the same transaction (${await sendTrade(pool, V, desk, keeper, t.q, b, [], [close])})`; }
