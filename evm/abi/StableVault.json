@@ -312,7 +312,7 @@
             "internalType": "uint256"
           },
           {
-            "name": "notBefore",
+            "name": "refunded",
             "type": "uint256",
             "internalType": "uint256"
           }
@@ -483,6 +483,11 @@
             "internalType": "uint256"
           },
           {
+            "name": "refDay",
+            "type": "uint256",
+            "internalType": "uint256"
+          },
+          {
             "name": "acked",
             "type": "uint256",
             "internalType": "uint256"
@@ -494,11 +499,6 @@
           },
           {
             "name": "enterDay",
-            "type": "uint256",
-            "internalType": "uint256"
-          },
-          {
-            "name": "exitDay",
             "type": "uint256",
             "internalType": "uint256"
           }
@@ -731,7 +731,7 @@
     "inputs": [],
     "outputs": [
       {
-        "name": "",
+        "name": "ks",
         "type": "uint256[]",
         "internalType": "uint256[]"
       }
@@ -930,6 +930,16 @@
             "name": "cursor",
             "type": "uint256",
             "internalType": "uint256"
+          },
+          {
+            "name": "recoverShares",
+            "type": "uint256",
+            "internalType": "uint256"
+          },
+          {
+            "name": "fillPending",
+            "type": "bool",
+            "internalType": "bool"
           }
         ]
       }
@@ -1013,6 +1023,19 @@
   },
   {
     "type": "function",
+    "name": "refundThrough",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
     "name": "rejectClose",
     "inputs": [
       {
@@ -1068,6 +1091,19 @@
       }
     ],
     "stateMutability": "view"
+  },
+  {
+    "type": "function",
+    "name": "syncGuard",
+    "inputs": [
+      {
+        "name": "pool",
+        "type": "address",
+        "internalType": "address"
+      }
+    ],
+    "outputs": [],
+    "stateMutability": "nonpayable"
   },
   {
     "type": "function",
@@ -1675,6 +1711,12 @@
         "type": "address",
         "indexed": true,
         "internalType": "address"
+      },
+      {
+        "name": "refundThrough",
+        "type": "uint256",
+        "indexed": false,
+        "internalType": "uint256"
       }
     ],
     "anonymous": false
@@ -1984,9 +2026,29 @@
     "inputs": []
   },
   {
-    "type": "error",
-    "name": "CalendarTooDense",
-    "inputs": []
+    "type": "event",
+    "name": "GuardRef",
+    "inputs": [
+      {
+        "name": "pool",
+        "type": "address",
+        "indexed": true,
+        "internalType": "address"
+      },
+      {
+        "name": "day",
+        "type": "uint256",
+        "indexed": true,
+        "internalType": "uint256"
+      },
+      {
+        "name": "value",
+        "type": "uint256",
+        "indexed": false,
+        "internalType": "uint256"
+      }
+    ],
+    "anonymous": false
   },
   {
     "type": "error",

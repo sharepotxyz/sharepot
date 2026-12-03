@@ -1,7 +1,8 @@
 # SharePot Vaults on Base — contract spec (evm/)
 
 Status: built 2026-12-03 on branch `base-vault`; hardened the same day after the pre-launch audit of the Base vaults
-(`/root/ops/audit/sharepot-base/20261203-1241`, §9: every finding, its fix and its test). This is the Base (EVM, Solidity/Foundry) port of the Solana vaults: read
+(`/root/ops/audit/sharepot-base/20261203-1241`, §9: every finding, its fix and its test) and after the second-round
+review of those fixes (`…/fix-review`, §9b). This is the Base (EVM, Solidity/Foundry) port of the Solana vaults: read
 `programs/sharepot-vault/SPEC.md` first — its design, its invariants and its "Deviations" 1–24 (three audits,
 `/root/ops/audit/sharepot-solana/20261202-2137`) all carry over unless this file says otherwise. Every attack found
 in those audits is ported as a test that fails on the naive version and passes here (`test/VaultAttacks.t.sol`,
@@ -12,12 +13,12 @@ mutation groups N01–N16 below).
 | `src/SharePotPerp.sol` | the pool, **version 2**: user lead + vault list, two-step admin, reschedule never later, days ≥ 6 h apart (§1) |
 | `src/VaultMath.sol` | 512-bit mulDiv, share pricing with the virtual holder, price bounds; every error of the vaults |
 | `src/VaultBase.sol` | what both vaults share: members, closes, books, turnover cap, EIP-712 keeper authorizations, the close guard |
-| `src/VaultPools.sol` | **external library** both vaults link: reading a pool, the exit record, bringing exits home, the close guard's check; the file-level structs `PerpExit`, `Guard` |
+| `src/VaultPools.sol` | **external library** both vaults link: reading a pool (the calendar's binary search), the exit record, bringing exits home, the close guard (its check and its reference); the file-level structs `PerpExit`, `Guard` |
 | `src/StockVault.sol` | one per pool: USDC and/or the stock, ≤ 1x, the pool's Long 2x tier |
 | `src/StableVault.sol` | ONE for all pools: USDC, 0x, the pools' hedge tiers, every pool's treasury |
 | `script/DeployVaults.s.sol` | Base Sepolia: 3 new v2 pools on the existing mock stocks, mock USDC, the vaults, roles (not run) |
-| `abi/{SharePotPerp,StockVault,StableVault,VaultPools}.json` | `forge inspect … abi`; the vault ABIs also list the errors the linked library raises (`CalendarTooDense`, `ClaimMismatch`, `ExitClaimedElsewhere`, `ExitUnclaimed`, `NotArrived`, `NotSettled`, `TooManyExits`, `UnknownExit`): they revert out of the vault's calls |
-| `foundry.toml` | default profile **via-IR** (what deploys and what the final runs use: StableVault 22,411 B, StockVault 19,635 B, VaultPools 6,408 B, SharePotPerp 16,031 B); `dev` and `mutation` profiles build the legacy way (faster; their vaults exceed 24 KB, so they lift the test EVM's size limit) |
+| `abi/{SharePotPerp,StockVault,StableVault,VaultPools}.json` | `forge inspect … abi`; the vault ABIs also list the errors the linked library raises (`ClaimMismatch`, `ExitClaimedElsewhere`, `ExitUnclaimed`, `NotArrived`, `NotSettled`, `TooManyExits`, `UnknownExit`): they revert out of the vault's calls; and its event `GuardRef`, emitted from the vault's address |
+| `foundry.toml` | default profile **via-IR** (what deploys and what the final runs use: StableVault 23,199 B, StockVault 20,031 B, VaultPools 7,687 B, SharePotPerp 16,031 B); `dev` and `mutation` profiles build the legacy way (faster; their vaults exceed 24 KB, so they lift the test EVM's size limit) |
 | `mutation/` | the mutation pass (`run.sh`) and its list (`mutations.py`) |
 
 ## 1. The pool, version 2 (`SharePotPerp.VERSION() == 2`)
@@ -64,9 +65,11 @@ official close with the virtual holder (VS = 1e6 shares, VA = 1 raw USDC) and NA
 (ledgers) instead of balances, own assets only, claims never use pending deposits' USDC, the 1x guard, the turnover
 cap with its flow allowance net of withdrawals and capped at the NAV, the exempt part of a sale that only raises what
 is owed plus one stock unit's tolerance, `EarlierDayOpen` only for days a close could price now, the admin-only
-cancel, the stable vault's desk-only loose-stock sale. On top of Solana (the Base audit, §9): the close guard, a
-full list of open keys never refuses a request, the turnover day runs on settled closes ≥ 20 h apart, the keeper alone
-enters / exits a pool once a day, pools are checked when listed, calendar walks are bounded.
+cancel, the stable vault's desk-only loose-stock sale. On top of Solana (the Base audit and its fix
+review, §9, §9b): the close guard with a reference that follows the pool, open keys in a queue that never refuses a
+request nor moves another key's close, the turnover day runs on settled closes ≥ 20 h apart, the keeper alone enters
+a pool once a day, pools are checked when listed, the calendar is binary-searched, a removed pool's pending deposits
+are paid back.
 
 ## 3. The stable vault across pools
 
@@ -77,12 +80,15 @@ enters / exits a pool once a day, pools are checked when listed, calendar walks 
   **session keyed by its cutoff time**: the earliest scheduled cutoff C over the listed pools with
   `C − L > now`, L = the largest `userLeadSecs` of the listed pools (`memberLead()`, `requestSession()`). `day(key)`,
   `openKeys()`, `member(a).depKey/redKey` are cutoff times for this vault (perp day numbers for a stock vault).
-- **Open keys never fill up** (both vaults; reliability #1): at most 4 keys wait for a price. When a pool is late for
-  days and the four are taken, a new request joins the latest open key, which is then priced no earlier than the close
-  of the key the request would have had (`day(key).notBefore`; event `RequestJoined(key, requestedKey)`): no request
-  is refused, none is priced at a close known when it was made. The keeper alerts on `waiting()` = (sessions waiting,
-  the listed pool holding them up, why: 1-3 its close is held by the guard, 4 its last processed day is not a
-  settlement, 5 it is behind the others).
+- **Open keys are a queue** (both vaults; reliability #1, fix review C1): every member window with a request opens its
+  own key at the end of the queue (keys strictly increase; `openKeys()` oldest first). No limit, no joining: a request
+  never moves another key's close (the first fix joined a full list's latest key and pushed its close, so its members
+  could re-roll a close already public: +13 %). A close prices the keys ≤ its own (all at the same pre-flow NAV), at
+  most `MAX_PRICE` = 32 per call (4.2 M gas); a second call prices the rest at the same close. A request whose key is
+  earlier than the latest open key (a lead lowered, a pool listed) joins that later key (`RequestJoined(key,
+  requestedKey)`): priced later, never earlier. The keeper alerts on `waiting()` = (sessions waiting, the listed pool
+  holding them up, why: 1-4 its close is held by the guard (`CloseHeld` reasons), 5 its last processed day is not a
+  settlement, 6 it is behind the others).
 - **Common close.** `closeSession()` (anyone) prices every open session ≤ S once every listed pool's **last
   processed day is settled at the same cutoff S** (`commonClose()`), with every vault entry filled and every exit
   brought home in every listed pool. NAV = USDC books + Σ pools (stock books + hedge tokens) at that pool's last
@@ -93,15 +99,21 @@ enters / exits a pool once a day, pools are checked when listed, calendar walks 
     session rolls into the next common close (priced later, never earlier);
   - pools that leapfrog (one settles C+1 before another settled C) wait for the next cutoff they share.
 - **A pool stuck for good**: the admin's documented way out is `removePool(pool)` (one-way). The pool stops gating
-  sessions and the turnover day; its assets count **zero for members leaving** (the NAV used for exits: written off)
-  and **their last value for deposits still to be priced** (the NAV used for entries), so money that was pending
-  when it was removed pays for what may come back (whitebox other-1 / reliability #1: it used to buy the write-off
-  cheap). While it still holds anything of the vault (stock, a position, an entry or an exit) the vault takes **no
-  deposits** (`RecoveryPending`, view `recoveryPending()`); withdrawals and claims work. No new entries into it
-  (`PoolIsRemoved`); its hedge can still come apart (desk + keeper, or the admin alone), its exits still come home
-  (`perpClaim`), its loose stock is still sold by the desk at its last close's bound, and whatever comes back is
-  booked when it arrives. If nothing will ever come back, the admin `abandonPool(pool)`s it: deposits are taken again
-  and it counts zero for entries too. Removing every pool freezes pricing (no common close): list a new pool first.
+  sessions and the turnover day; its assets count **zero** from then on, for everyone (written off). If it holds any
+  of the vault's assets then (shares, an unfilled entry, an exit, stock), the **deposits pending at the removal are
+  paid back** when their session is priced (`refundThrough()` = the latest open key then; `day(key).refunded`; the
+  members are owed their USDC, `claim` pays it): they neither pay for the write-off nor buy it cheap (whitebox other-1
+  bought it cheap; the first fix priced them at the pool's last value, so the write-off took a quarter of a new
+  deposit: fix review C3). No new deposit joins such a session (`RecoveryPending`). While the pool is being recovered
+  the vault takes **no deposits** (`RecoveryPending`, view `recoveryPending()`); withdrawals and claims work. The
+  recovery is the vault's position **at the removal** (`poolAt(i).recoverShares`; entries unfilled then are counted in
+  at the first `hedgeExit` after they fill, `fillPending`), its exits until brought home (`perpClaim`) and its stock
+  until sold: fee shares the pool keeps paying the vault (its treasury) afterwards are not part of it (fix review C4:
+  they reopened the recovery for ever); a tier wiped out gives nothing back and ends it. No new entries into it
+  (`PoolIsRemoved`); its hedge can still come apart (desk + keeper, or the admin alone), its loose stock is still sold
+  by the desk within the bound of its latest trusted close, and whatever comes back is booked when it arrives. If
+  nothing will ever come back, the admin `abandonPool(pool)`s it: deposits are taken again. Removing every pool
+  freezes pricing (no common close): list a new pool first.
 - **Turnover.** The cap is on the vault's **total** value (`navNow()`, all listed pools at their last values);
   each hedge buy and desk sale is priced against **its own pool's** last settled value. The turnover day is the latest
   *settled* cutoff of the listed pools (skips do not count), and a new day starts only at one at least 20 h after the
@@ -109,22 +121,46 @@ enters / exits a pool once a day, pools are checked when listed, calendar walks 
   the daily part): it changes once per session however the pools' settlements interleave
   (`test_stableTurnoverDayResetsOncePerSession`, `test_aSkipDoesNotRefillTheTurnover`).
 
-## 3b. The close guard (whitebox #1, F006)
+## 3b. The close guard (whitebox #1, F006; fix review C2, C5-C7, FR-C1-C6)
 
 The vaults turn a pool's settled close into USDC paid out, so a fake close (a stolen operator key within its ±50 %
 cap and a guardian that does not reject within the dispute window; or the admin with any value and a window of 0)
-used to become real money leaving (the audit's PoC: $1,000 paid $1,250). Each vault now keeps, per pool, the value it
-last priced the pool at (`guard(pool).ref`; the first one is the pool's value at the vault's first deposit) and refuses
-to price — and to trade, and to size an entry — at a pool's close while it is held (`CloseHeld(pool, reason, value,
-until)`):
+used to become real money leaving (the audit's PoC: $1,000 paid $1,250). Each vault refuses to price — and to trade,
+and to size an entry — at a pool's last settled close while it is held (`CloseHeld(pool, reason, value, until)`):
 
-1. **too soon**: the pool's dispute window is below `minDisputeSecs` (1 h, configurable 1 h … 1 day, never below
-   1 h), or its proposal is younger than that (an admin's instant settlement is not priced at once);
-2. **moved**: more than `maxMoveBps` (2 500 = 25 %, configurable 1 … 10 000) from the reference, not acknowledged by
-   the admin (`ackClose`), and less than `closeDelaySecs` (24 h, configurable 1 h … 7 days) after its proposal: a
-   guardian or a human has a day to look; after that it is priced (a real big move does not freeze the vault);
-3. **rejected**: the admin or the pool's guardian called `rejectClose`: never priced at that close; the open keys wait
-   for the pool's next close (always fair: later). `ackClose` lifts a rejection.
+1. **too soon**: its proposal is younger than `minDisputeSecs` (1 h, configurable 1 h … 1 day, never below 1 h): an
+   admin's instant settlement is not used at once;
+2. **moved**: more than `maxMoveBps` (2 500 = 25 %, configurable 1 … 10 000) from the **reference**, not acknowledged
+   by the admin (`ackClose`), and less than `closeDelaySecs` (24 h, configurable 1 h … 7 days) after its proposal: a
+   guardian or a human has a day to look; after that it is used (a real big move does not freeze the vault);
+3. **rejected**: the admin or the pool's guardian called `rejectClose`: never used; the open keys wait for the pool's
+   next close (always fair: later). `ackClose` lifts a rejection; the guardian cannot reject a close the admin
+   acknowledged (fix review C7: only the admin may overturn his own ack);
+4. **window**: the pool's dispute window is now below `minDisputeSecs`: `until` = 0 (it does not end by itself);
+   raising the window releases it, and so does the admin's `ackClose` of that close (fix review FR-K4: it used to be
+   "too soon" for ever, with a past `until`, and the ack could not release it).
+
+**The reference follows the pool** (fix review FR-C1, FR-C2, C5, FR-C4): it is the newest **trusted** close before the
+one checked — trusted = settled, not rejected, and acknowledged by the admin or at least `closeDelaySecs` old under a
+dispute window ≥ the floor (a close is never the reference before it has been public and vetoable for a day). It is
+found in two ways: the pool's previous settled close (looking back over at most 8 skipped days) if it is trusted and
+newer than the stored reference, else the stored one (`guard(pool).ref` / `.refDay`). The stored reference is updated
+by every check that uses a close (closes, trades), by the admin's ack (the acknowledged close becomes it at once: an
+ack given after a gap carries to the close that will actually be priced), when a pool is listed or a vault takes its
+first deposit (the pool's last settled value, if it has none), and by **`syncGuard()` / `syncGuard(pool)`** — anyone,
+the keeper each run — which makes it the newest trusted close whatever the latest close's hold (event `GuardRef(pool,
+day, value)`). So a quiet vault (no requests priced for weeks) compares against yesterday's close, not the last price
+it acted on (it used to hold every gap's trades after a 25 % drift), a real ≥ 25 % move that persists is priced at the
+next close once released (it used to be held again against the old reference every weekday while other pools hedged),
+and a removed pool's recovered stock sells against its fresh close (still within the trade bound).
+
+What the guard does **not** stop: a stolen operator key walking the price ≤ `maxMoveBps` per day, each step becoming
+the reference only after a day of public veto (a fake −24 % is used within the bound at once; the next fake −24 % is
+measured from it once it is a day old). The defences stay the pool's guardian (6 h window), the vault-level
+`rejectClose` (also of a close the operator skipped past: the admin and the guardian act on the **last settled** close
+— the one trades use — not the last processed day, so a skip no longer shields a fake close: fix review C2, FR-C5),
+the trade bound and the turnover cap. A rejection does not change the stored reference: a close rejected after it
+became one (acknowledged, or a day old) stays the reference until a newer trusted close.
 
 A held close is not "priceable": it does not block the keeper's perp actions (`EarlierDayOpen`); trades and the 1x
 guard in that pool refuse (they would use the held value). `CloseAcked(pool, day, value)` / `CloseRejected(pool, day,
@@ -159,9 +195,10 @@ digest = `keccak256("\x19\x01" ‖ domainSeparator ‖ keccak256(abi.encode(TYPE
 | stable hedge buy (buy + enter the hedge) | keeper (or admin) + desk | `hedgeBuy` from the desk + `HedgeBuy` authorization |
 | stable hedge exit | keeper + desk, or the admin alone | `hedgeExit` from the desk + `HedgeExit` authorization, or from the admin (no authorization) |
 | stable loose-stock sale | desk alone | `deskSell` from the desk |
-| stock vault perp enter / exit | keeper (or admin) | `perpEnter` / `perpExit` from the keeper or admin; the keeper alone at most once each per perp day (`OncePerDay`: every entry and exit costs the pool's fee; whitebox other-5) |
+| stock vault perp enter / exit | keeper (or admin) | `perpEnter` / `perpExit` from the keeper or admin; the keeper alone enters at most once per perp day (`OncePerDay`: every entry costs the pool's fee; whitebox other-5); exits are not limited (a first exit too small for the withdrawals must not wait a day: fix review FR-C8) |
 | stable perp enter (loose stock back into the hedge) | keeper (or admin) | `perpEnter(pool, amount)` from the keeper or admin; the keeper once per perp day per pool |
-| ack / reject a close | — | `ackClose` admin; `rejectClose` admin or the pool's guardian |
+| ack / reject a close | — | `ackClose` admin; `rejectClose` admin or the pool's guardian (not of a close the admin acknowledged) |
+| sync the guard's reference | — | `syncGuard()` / `syncGuard(pool)`: anyone (the keeper each run) |
 | perp cancel | admin | `perpCancel` from the admin |
 | top-up, settings, pools | admin | `topUp`, `configure`, `addPool`, `removePool` from the admin |
 | close, perp claim, member claim, sync | anyone | `closeDay` / `closeSession`, `perpClaim`, `claim(member)`, `syncMember(member)` |
@@ -189,13 +226,15 @@ decimals: `valueScale` = 1e8). Shares are raw (an empty vault mints 1e6 per raw 
 | `configure(uint8 setting, uint256 value)` | admin | 0 keeper, 1 desk (address as uint256; non-zero, keeper ≠ desk), 2 propose admin, 4 paused (0/1), 5 capUsd, 6 tradeBoundBps ≤ 1000, 7 exposureSlackBps ≤ 2000, 8 turnoverBps ≤ 20000, **9 maxMoveBps 1…10000, 10 closeDelaySecs 3600…604800, 11 minDisputeSecs 3600…86400** |
 | `acceptAdmin()` | the proposed admin | |
 | `cancelAuth(uint256 nonce)` | keeper or admin | |
-| views | | `admin() keeper() desk() pendingAdmin() paused() capUsd() tradeBoundBps() exposureSlackBps() turnoverBps() maxMoveBps() closeDelaySecs() minDisputeSecs() usdc() usdcDecimals() totalShares() queuedShares() pendingUsdc() pendingStock() owedUsdc() usdcLedger() lastNav() lastPricedKey() flowLeft() turnoverKey() turnoverUsed() authUsed(nonce) member(a) day(key) guard(pool) openKeys() usdcHeld() ownUsdc() navNow() turnoverRoom() domainSeparator()` |
+| views | | `admin() keeper() desk() pendingAdmin() paused() capUsd() tradeBoundBps() exposureSlackBps() turnoverBps() maxMoveBps() closeDelaySecs() minDisputeSecs() usdc() usdcDecimals() totalShares() queuedShares() pendingUsdc() pendingStock() owedUsdc() usdcLedger() lastNav() lastPricedKey() flowLeft() turnoverKey() turnoverUsed() refundThrough() authUsed(nonce) member(a) day(key) guard(pool) openKeys() usdcHeld() ownUsdc() navNow() turnoverRoom() domainSeparator()` |
 
 `member(a)` = `Member{shares, depKey, depUsdc, depStock, redKey, redShares, owedUsdc}` (the pending fields are as
 of the last booking: call `syncMember` or compute with `day(key)`); `day(key)` = `Day{depUsdc, depStock, redShares,
-priced, value, depUsd, sharesOut, usdcOut, nav, navHi, totalShares, pricedAt, notBefore}` (`notBefore`: 0, or the key
-whose close it waits for at least, §3); `guard(pool)` = `Guard{ref, acked, rejected, enterDay, exitDay}`. Booking: shares += (depUsdc +
-usd(depStock, value)) × sharesOut / depUsd; owed += redShares × usdcOut / redShares(day) (rounded down).
+priced, value, depUsd, sharesOut, usdcOut, nav, navHi, totalShares, pricedAt, refunded}` (`refunded`: the key's
+deposits paid back instead of priced, StableVault §3; its members are owed their `depUsdc`); `guard(pool)` =
+`Guard{ref, refDay, acked, rejected, enterDay}` (§3b). Booking: a refunded key owes the deposit back; otherwise shares
++= (depUsdc + usd(depStock, value)) × sharesOut / depUsd; owed += redShares × usdcOut / redShares(day) (rounded down).
+`openKeys()` lists the queue oldest first; `refundThrough()` is 0 on a stock vault.
 
 ### StockVault
 
@@ -205,12 +244,13 @@ it, as the deploy script does; tier must be long with c = 1).
 
 | Function | Who | Notes |
 |---|---|---|
-| `closeDay()` | anyone | the pool's last processed day is settled and not held (`CloseHeld`); no vault entry for a later day; no exit outstanding |
-| `ackClose()` | admin | price at the pool's current close although it moved more than `maxMoveBps` |
-| `rejectClose()` | admin or the pool's guardian | never price at the pool's current close |
+| `closeDay()` | anyone | the pool's last processed day is settled and not held (`CloseHeld`); no vault entry for a later day; no exit outstanding; prices ≤ 32 open days (call again for the rest) |
+| `ackClose()` | admin | use the pool's last settled close whatever its move or the pool's window; it becomes the reference |
+| `rejectClose()` | admin or the pool's guardian | never use the pool's last settled close (skips after it or not) |
+| `syncGuard()` | anyone | the reference becomes the pool's newest trusted close (§3b) |
 | `perpClaim(uint256 day)` | anyone | brings the exit of `day` home (claims it, or books one claimed by someone) |
 | `perpEnter(uint256 amount)` | keeper/admin | own stock only; ≤ 1x after it; exits in sync; no priceable earlier day open; keeper once per perp day |
-| `perpExit(uint256 shares)` | keeper/admin | same preconditions (keeper once per perp day); recorded in `exits()` |
+| `perpExit(uint256 shares)` | keeper/admin | exits in sync; no priceable earlier day open (no daily limit); recorded in `exits()` |
 | `perpCancel(uint256 amount)` | admin | 0 = all of the current day's entry |
 | `trade(bool buyStock, uint256 amountIn, uint256 amountOut, uint256 nonce, uint256 deadline, bytes keeperSig)` | desk + `Trade` | buy: vault pays `amountIn` USDC, desk delivers `amountOut` stock (desk approves the vault); sell: the reverse. Own assets only, bound, cap, ≤ 1x after a buy |
 | views | | `perp() stock() tier() valueScale() stockLedger() stockHeld() ownStock() position() exits() usdOf(x, value, up) requestDay() TRADE_TYPEHASH()` |
@@ -221,17 +261,18 @@ it, as the deploy script does; tier must be long with c = 1).
 
 | Function | Who | Notes |
 |---|---|---|
-| `addPool(SharePotPerp pool, uint256 valueScale)` / `removePool(address pool)` / `abandonPool(address pool)` | admin | §3 |
+| `addPool(SharePotPerp pool, uint256 valueScale)` / `removePool(address pool)` / `abandonPool(address pool)` | admin | §3 (`addPool` records the pool's last settled value as its first reference) |
 | `ackClose(address pool)` | admin | §3b |
 | `rejectClose(address pool)` | admin or that pool's guardian | §3b |
+| `syncGuard(address pool)` | anyone | §3b; any listed pool, a removed one too (`UnknownPool` otherwise) |
 | `closeSession()` | anyone | §3; every listed pool's close not held |
 | `perpClaim(address pool, uint256 day)` | anyone | as the stock vault's, per pool |
 | `hedgeBuy(address pool, uint256 usdcIn, uint256 stockOut, uint256 nonce, uint256 deadline, bytes keeperSig)` | desk + `HedgeBuy` | own USDC, ≤ that pool's last close + bound, cap on the total; exactly what arrived enters the hedge for the current day |
-| `hedgeExit(address pool, uint256 shares, uint256 nonce, uint256 deadline, bytes keeperSig)` | desk + `HedgeExit`, or admin (any nonce/deadline/sig) | recorded in `exits(pool)` |
+| `hedgeExit(address pool, uint256 shares, uint256 nonce, uint256 deadline, bytes keeperSig)` | desk + `HedgeExit`, or admin (any nonce/deadline/sig) | recorded in `exits(pool)`; on a removed pool it counts toward `recoverShares` |
 | `deskSell(address pool, uint256 amountIn, uint256 amountOut)` | desk | the vault's loose stock of `pool` (≤ `stockHeld(pool)`) for ≥ last close − bound; cap (exempt when it pays what is owed) |
 | `perpEnter(address pool, uint256 amount)` | keeper/admin | loose stock back into the hedge; keeper once per perp day per pool |
 | `perpCancel(address pool, uint256 amount)` | admin | |
-| views | | `poolCount() poolAt(i)` → `PoolInfo{perp, stock, tier, removed, abandoned, valueScale, den, stockLedger, cursor}`, `exits(pool) position(pool) stockHeld(pool) commonClose() requestSession() memberLead() waiting()` → `(uint256 sessions, address pool, uint8 why)`, `recoveryPending()`, `HEDGE_BUY_TYPEHASH() HEDGE_EXIT_TYPEHASH()` |
+| views | | `poolCount() poolAt(i)` → `PoolInfo{perp, stock, tier, removed, abandoned, valueScale, den, stockLedger, cursor, recoverShares, fillPending}`, `exits(pool) position(pool) stockHeld(pool) commonClose() requestSession() memberLead() waiting()` → `(uint256 sessions, address pool, uint8 why)` (why: 1-4 `CloseHeld` reasons, 5 not settled, 6 behind), `recoveryPending()`, `HEDGE_BUY_TYPEHASH() HEDGE_EXIT_TYPEHASH()` |
 
 `position(pool)` / `position()` = `Pos{tokLo, tokHi, unfilled}`: the vault's tokens in its tier at the current tier
 state (rounded down/up) and its entries no settlement has filled yet. `exits()` = `PerpExit{day, red, redGen, exempt}`.
@@ -250,9 +291,11 @@ pool, uint256 indexed day, uint256 amount)`, `PerpExitRequested(address indexed 
 shares)`, `PerpCancelled(address indexed pool, uint256 indexed day, uint256 refund)`, `PerpClaimed(address indexed
 pool, uint256 indexed day, uint256 tokens)` (emitted from the vault by the linked library), `RequestJoined(uint256
 indexed key, uint256 requestedKey)`, `CloseAcked(address indexed pool, uint256 indexed day, uint256 value)`,
-`CloseRejected(address indexed pool, uint256 indexed day, uint256 value)`. StableVault: `PoolAdded(address indexed
-pool, address indexed token, uint8 tier, uint256 valueScale)`, `PoolRemoved(address indexed pool)`,
-`PoolAbandoned(address indexed pool)`. A `hedgeBuy` emits `Traded` then `PerpEntered`.
+`CloseRejected(address indexed pool, uint256 indexed day, uint256 value)`, `GuardRef(address indexed pool, uint256
+indexed day, uint256 value)` (the guard's stored reference moved; emitted from the vault by the linked library).
+StableVault: `PoolAdded(address indexed pool, address indexed token, uint8 tier, uint256 valueScale)`,
+`PoolRemoved(address indexed pool, uint256 refundThrough)`, `PoolAbandoned(address indexed pool)`. A `hedgeBuy` emits
+`Traded` then `PerpEntered`.
 
 ### Errors (`src/VaultMath.sol`, file level, shared)
 
@@ -261,8 +304,10 @@ DayAlreadyPriced InsufficientShares NothingToClaim NotYetLiquid NotLatestClose E
 ExitClaimedElsewhere NothingToClose Insolvent EarlierDayOpen ExposureTooHigh PriceOutOfBound SpendsOwed NoPrice
 UnknownExit NotSettled NotArrived MathOverflow ZeroShares NotOwnStock ClaimMismatch TurnoverCap TransferFailed
 Reentrancy TooManyExits AuthExpired AuthUsed BadSignature UnknownPool PoolIsRemoved TooManyPools
-CloseHeld(address pool, uint8 reason, uint256 value, uint256 until) OncePerDay CalendarTooDense RecoveryPending
-NotGuardian` (`TooManyOpenDays` is gone: a full list of keys no longer refuses). Pool errors (`UserWindowClosed`,
+CloseHeld(address pool, uint8 reason, uint256 value, uint256 until) OncePerDay RecoveryPending NotGuardian`
+(`TooManyOpenDays` and `CalendarTooDense` are gone: open keys and long calendars no longer refuse; `CloseHeld` reasons
+1 too soon, 2 moved, 3 rejected, 4 window below the floor; `RecoveryPending` also for a deposit into a session a
+removal pays back). Pool errors (`UserWindowClosed`,
 `IsPaused`, `NothingToClaim`, …) bubble up unchanged.
 
 ## 6. Invariants and tests
@@ -270,7 +315,8 @@ NotGuardian` (`TooManyOpenDays` is gone: a full list of keys no longer refuses).
 The Solana SPEC's invariants, as Foundry invariant campaigns (`test/VaultInvariants.t.sol`: a handler per vault with
 one weighted random `step` — members, pool users, settlements with ±40 % moves, skips and late pools, a leaked keeper
 and desk trading anywhere within ±1 % beyond the bound, outsiders claiming the vault's exits, gifts, an attacker
-trying every privileged call, the admin acknowledging and the guardian rejecting closes; **with the deployed
+trying every privileged call, the admin acknowledging and the guardian rejecting closes, the keeper syncing the
+guard's references, the stable vault's admin removing pools (one stays listed) and abandoning them; **with the deployed
 parameters**: fee 10 bps, funding 10 bps, dispute window 6 h with the operator proposing and anyone settling after it,
 stable turnover 10 000, stock turnover 2 500; 32 runs × 200 steps each in the default profile):
 
@@ -279,20 +325,22 @@ stable turnover 10 000, stock turnover 2 500; 32 runs × 200 steps each in the d
 2. owed USDC is never spent (checked after every buy / hedge buy) and Σ members' owed ≤ `owedUsdc`;
 3. Σ member shares + priced unbooked shares + queued ≤ `totalShares`; queued = Σ unpriced exits; pending = Σ
    unpriced deposits; the books never exceed the balances;
-4. pricing only at a close after the request (and, stable, only once every pool settled that close);
+4. pricing only at a close after the request (and, stable, only once every pool settled that close); no deposit
+   taken while a removed pool is recovered; deposits paid back only in sessions opened before a removal;
 5. the stock vault ≤ 1x + slack after every entry and buy; the stable vault never keeps bought stock outside its hedge;
 6. leaked keeper + desk: the desk gains at most bound / (1 − bound) of what it trades; the per-day and ten-day drain
    bounds are measured in `VaultAttacksTest` (`test_r2_fr2_*`, `test_fr02_*`, `test_r3_*`).
 
 Unit tests: `StockVault.t.sol`, `StableVault.t.sol`, `SharePotPerpV2.t.sol`, `DeployVaults.t.sol`; the Solana audits'
-attacks: `VaultAttacks.t.sol`; the Base audit's findings: `VaultAudit2.t.sol`; the seeded wind-down (everyone leaves
+attacks: `VaultAttacks.t.sol`; the Base audit's findings: `VaultAudit2.t.sol`; its fix review's PoCs and the new
+mechanics: `VaultFixReview.t.sol`; the seeded wind-down (everyone leaves
 and is paid in full, deployed parameters): `VaultFuzz.t.sol`.
 
 ### Mutation pass (`mutation/run.sh`, list in `mutation/mutations.py`)
 
 Each mutation breaks one money or guard line; each must make a test fail. Each N-group puts back the naive version
 of a defence an audit broke and requires the named attack test(s) to fail (they pass on the real code). Result at
-commit time: see the commit message (45 single mutations, 26 naive groups; about an hour with `MUTATION_JOBS=3`).
+commit time: see the commit message (54 single mutations, 36 naive groups; over an hour with `MUTATION_JOBS=3`).
 
 | | Mutation | | Naive version (attack test that must fail) |
 |---|---|---|---|
@@ -321,16 +369,26 @@ commit time: see the commit message (45 single mutations, 26 naive groups; about
 | M29 / M30 / M31 | authorization replayable / any signer / any sender | | |
 | M32 | pending stock converted separately (empty-vault rounding) | | |
 | M33 / M34 | negative NAV priced as zero / a claim pays the caller | | |
-| M35 / M36 | a member's withdrawal share rounded up / NAV rounding swapped | N17 | a full key list refuses requests (late pool, stock + stable; full keys) |
-| M37 | a joined key priced at its own close | N18 | the vault prices whatever the pool settled (fake close, ack/delay, floor, stable hold) |
-| M38 / M39 / M40 | the guard ignores moves / the dispute floor / a rejection | N19 | the pool's admin changes in one step |
-| M41 / M42 | the ack is not recorded / the reference never moves | N20 | a cutoff may move later |
-| M43 / M44 | desk trades at a held close / anyone rejects | N21 | deposits during recovery, the write-off sold cheap |
-| M45 | a removed pool written off for entries too | N22 | a skip starts a new turnover day |
-| | | N23 | the keeper enters / exits at will |
-| | | N24 | any pool listed / any pool vaulted |
-| | | N25 | a dense calendar walked to the end |
-| | | N26 | days any distance apart |
+| M35 / M36 | a member's withdrawal share rounded up / NAV rounding swapped | N17 | a key list of 4 refuses requests (late pool, stock + stable; the queue; 40 keys) |
+| M37 | a close prices every due key at once (no gas bound) | N18 | the vault prices whatever the pool settled (fake close, ack/delay, floor, stable hold) |
+| M38 / M39 / M40 | the guard ignores moves / the window floor / a rejection | N19 | the pool's admin changes in one step |
+| M41 / M42 | the ack is not recorded / the stored reference never moves | N20 | a cutoff may move later |
+| M43 / M44 | desk trades at a held close / anyone rejects | N21 | deposits during recovery, no refund at a removal |
+| M45 | the latest session pending at a removal is priced | N22 | a skip starts a new turnover day |
+| M46 | no wait after a proposal | N23 | the keeper enters at will |
+| M47 | a close prices keys later than itself | N24 | any pool listed / any pool vaulted |
+| M48 | the calendar search skips a day | N25 | the calendar walked, refused past 32 days (C8) |
+| M49 | a close within the bound is the reference at once (a 25 %-a-day walk) | N26 | days any distance apart |
+| M50 | a rejected close can become the reference | N27 | a request joins the latest open key (C1) |
+| M51 | a deposit paid back is owed nothing | N28 | ack/reject only on the last processed day (C2, FR-C5) |
+| M52 | a deposit joins a session a removal pays back | N29 | a deposit pending at a removal pays for the write-off (C3) |
+| M53 | a removed pool's recovery never completes | N30 | any share of a removed pool keeps the recovery open, fees too (C4, FR-C3) |
+| M54 | entries unfilled at the removal left out of the recovery | N31 | the reference is the last priced value (C5, FR-C1, FR-C2, FR-C4) |
+| | | N32 | the ack covers its own day only (FR-C1b) |
+| | | N33 | a window below the floor is "too soon", the ack does not release it (FR-K4) |
+| | | N34 | a pool listed later has no reference (C6) |
+| | | N35 | the guardian rejects an acknowledged close (C7) |
+| | | N36 | one exit a day (FR-C8) |
 
 ## 7. Deployment (Base Sepolia, `script/DeployVaults.s.sol`, not run on Base Sepolia)
 
@@ -365,21 +423,53 @@ addresses. `test/DeployVaults.t.sol` runs the script in the local test EVM; it w
   stable vault at turnover 10 000 loses at most ~3.09 % of its value a day (`test_stableDrainBoundAtTheDeployedTurnover`:
   ≥ 70.7 % after ten days; the audit measured 80.9 %) — the desk belongs on a second host, or the stable turnover
   lower. Value that reaches an empty vault (fee shares after the last member left) stays with the virtual holder (the
-  platform's seed deposit keeps the vault from being empty). The close guard's first reference is the pool's value at
-  the vault's first deposit (before that the vault holds nothing whose value matters).
+  platform's seed deposit keeps the vault from being empty). The close guard's first stored reference is the pool's
+  value when the pool is listed (stable) or at the vault's first deposit; the very first close of a brand-new pool
+  (no earlier close at all) is checked only for the floor, the window and a rejection.
+- **Base only, the close guard** (§3b): a stolen operator key can walk the price ≤ 25 % a day, each step a day old
+  before it is the reference; a rejection after a close became the reference does not undo it; the guard reads the
+  pool's dispute window as it is now (an admin could lower it, settle at once, raise it: the admin is trusted anyway).
+- **Base only, a removal** (§3): members who leave while a removed pool is being recovered get the written-off NAV;
+  what comes back later goes to those still in (as on Solana's write-off). After `abandonPool` whatever still comes
+  back is a windfall for those in then. Deposits made in a removal's own session are refused until the next session.
+- **Base only, a long queue**: a close prices at most 32 keys; after a pool late for more than 32 member windows the
+  keeper calls the close again (same close, the next keys; trades between the two calls change the NAV only within the
+  bound).
 
 ## 9. The pre-launch audit of the Base vaults (2026-12-03) and what changed
 
 | Finding | Fix | Test (fails on the audited code; mutation group) |
 |---|---|---|
-| reliability #1 (high): a late pool filled the 4 open keys; every deposit/withdrawal of the stable vault reverted `TooManyOpenDays`, only `removePool` got out | a request joins the latest open key, priced no earlier than its own key (`notBefore`); `RequestJoined`; StableVault `waiting()` (also the StockVault) | `test_aLatePoolNeverFreezesTheStableVault`, `…StockVault`, `test_fullOpenKeys_joinTheLatest_pricedNoEarlierThanTheRequest` (N17, M37) |
+| reliability #1 (high): a late pool filled the 4 open keys; every deposit/withdrawal of the stable vault reverted `TooManyOpenDays`, only `removePool` got out | (8dfe567: a request joined the latest open key and pushed its close — redone in §9b C1) open keys in an unbounded queue, ≤ 32 priced per close; StableVault `waiting()` | `test_aLatePoolNeverFreezesTheStableVault`, `…StockVault`, `test_openKeysQueue_eachDayKeepsItsOwnClose`, `test_aCloseBatchesALongQueue` (N17, M37) |
 | whitebox #1 (high, mainnet) + F006: the vaults priced whatever the pool settled; ±50 % (or the admin's any value, window 0) became USDC paid out | the close guard (§3b): held beyond 25 % for 24 h after the proposal unless acked; guardian/admin reject; no pricing under a 1 h dispute floor or sooner than 1 h after the proposal; trades and the 1x guard refuse a held close | `test_aFakeCloseWithinTheOperatorsCapIsHeldAndRejected` (the audit's PoC: mallory now paid ≤ $1,000), `test_aBigRealMoveIsPricedAfterTheAdminsAckOrTheDelay`, `test_noCloseIsPricedUnderADisputeWindowFloor`, `test_theStableVaultHoldsASessionOnOnePoolsBigMove` (N18, M38-M44) |
 | whitebox #3: the pool's admin hand-over in one step; `reschedule` could move a cutoff after the close | two-step admin on the pool; reschedule ≤ the scheduled cutoff | `test_adminHandOverTakesTwoSteps`, `test_rescheduleNeverLaterThanScheduled` (N19, N20) |
-| whitebox other-1 / reliability #1: after `removePool` new money bought the write-off cheap and took the recovery (alice $1,000 → $777.78) | deposits refused while a removed pool holds anything (`RecoveryPending`, `recoveryPending()`); pending deposits priced with the removed pool at its last value (navHi); `abandonPool` | `test_removePoolDoesNotSellTheWriteOffCheap` (alice keeps $1,000), `test_abandonPoolOpensDepositsAgain`, `test_removePool_isTheWayOutOfAStuckPool` (N21, M45) |
+| whitebox other-1 / reliability #1: after `removePool` new money bought the write-off cheap and took the recovery (alice $1,000 → $777.78) | deposits refused while a removed pool is recovered (`RecoveryPending`, `recoveryPending()`); `abandonPool`; (8dfe567 priced pending deposits at the pool's last value — redone in §9b C3) deposits pending at the removal paid back | `test_removePoolDoesNotSellTheWriteOffCheap` (alice keeps $1,000), `test_abandonPoolOpensDepositsAgain`, `test_removePool_isTheWayOutOfAStuckPool` (N21, M45) |
 | whitebox other-3: a skip (operator) started a new turnover day | the day runs on settled cutoffs, ≥ 20 h apart | `test_aSkipDoesNotRefillTheTurnover` (N22) |
 | whitebox other-4: `addPool` / the StockVault took any pool | v2, treasury (stable), listed in its vaults | `test_addPool_needsAV2PoolThatMadeTheVaultItsTreasuryAndListsIt`, `test_theStockVaultNeedsAV2PoolThatListsIt` (N24) |
-| whitebox other-5: the keeper alone could churn entries/exits (each pays the fee) | once a day each per pool (the admin exempt) | `test_theKeeperAloneEntersAndExitsOnceADay`, `test_theStableKeeperAloneEntersOnceADay` (N23) |
-| F030: fake dense calendars push vault loops past the gas limit | the pool takes no cutoffs < 6 h apart; vault walks ≤ 32 days (`CalendarTooDense`) | `test_scheduledDaysAreAtLeastSixHoursApart`, `test_aDenseCalendarIsRefusedNotWalked` (N25, N26) |
+| whitebox other-5: the keeper alone could churn entries/exits (each pays the fee) | entries once a day per pool (the admin exempt); (8dfe567 limited exits too — dropped in §9b FR-C8) | `test_theKeeperAloneEntersOnceADayButExitsAsNeeded`, `test_theStableKeeperAloneEntersOnceADay` (N23) |
+| F030: fake dense calendars push vault loops past the gas limit | the pool takes no cutoffs < 6 h apart; (8dfe567: walks ≤ 32 days, `CalendarTooDense` — redone in §9b C8) the calendar is binary-searched | `test_scheduledDaysAreAtLeastSixHoursApart`, `test_aDenseOrLongStuckCalendarIsSearchedNotRefused` (N25, N26) |
 | whitebox other-6: StableVault 759 B under EIP-170 | pool reading, the exit record and the guard's check in the linked library `VaultPools`; via-IR | sizes in the file table; local anvil deployment |
 | M7-15: tests not at the deployed parameters; stable turnover 10 000 untested | invariants + wind-down fuzz at fee/funding 10, window 6 h, turnovers 10 000 / 2 500; the stable drain bound at 10 000 | `VaultInvariants.t.sol`, `VaultFuzz.t.sol`, `test_stableDrainBoundAtTheDeployedTurnover` |
 | whitebox other-2 (keeper and desk on one host) | operational (deploy/base-vault.md): not a contract change | — |
+
+## 9b. The second-round review of those fixes (2026-12-03, `…/20261203-1241/fix-review`) and what changed
+
+Each reviewer's PoC is a test in `test/VaultFixReview.t.sol` (behaviour only, so it also builds against 8dfe567: all
+fail there, all pass here), and a naive group puts the reviewed line back.
+
+| Finding | Fix | Test (mutation group) |
+|---|---|---|
+| FR-C1 (high): after a real ≥ 25 % move the 24 h release came after the next gap (other pools' entries: `EntryUnbooked`) and the next close was held again against the old reference: no pricing all week; an ack after the gap was wasted | the reference follows the pool: the newest trusted close (acked, or a day old and not rejected), found from the pool's previous close or the stored one; `syncGuard`; the ack sets it | `test_FRC1_aRealMoveIsPricedTheNextDayWhileOtherPoolsHedge`, `test_FRC1b_anAckAfterTheGapCarriesToTheNextClose` (N31, N32, M42, M49, M50) |
+| FR-C2, C5: a quiet vault's reference (last priced value) went stale: after a 25 % drift every weekday gap's trade, hedge and entry was held | same | `test_C5_aQuietStockVaultTradesAfterADrift`, `test_FRC2_aQuietDriftDoesNotHoldTheGapsTrades` (N31) |
+| C6: a pool listed later had no reference until a deposit | `addPool` records its last settled value | `test_C6_aPoolListedLaterStartsFromItsSettledValue` (N34) |
+| C2, FR-C5: a skip after a fake close made it unrejectable (and a rejection unliftable) while trades used it ($300 of stock sold for $174.60) | ack/reject act on the last settled close (`lastSettled − skipRun`), the one trades use | `test_C2_aSkipDoesNotShieldAFakeCloseFromRejection`, `test_FRC5_theAdminLiftsARejectionAfterASkip` (N28) |
+| C1: joining a full list's latest key moved its close: its members re-rolled a public close (+13 %) | open keys in a queue, one per member window, never joined or moved; ≤ 32 priced per close, the rest at the same close by the next call | `test_C1_aRequestCannotMoveAKnownCloseOfOthers` (same payout with or without the other request), `test_openKeysQueue_eachDayKeepsItsOwnClose`, `test_aCloseBatchesALongQueue` (N27, N17, M37, M47) |
+| C3: a deposit pending at `removePool` paid the pool's last value and left at the written-off NAV ($1,000 → $750, for good after `abandonPool`) | removed pools count zero for everyone; deposits pending at a removal of a pool holding the vault's assets are paid back (`refundThrough`, `Day.refunded`); none joins such a session | `test_C3_aDepositPendingAtTheRemovalIsPaidBack`, `test_removePool_noDepositJoinsASessionPaidBack` (N29, M45, M51, M52) |
+| C4, FR-C3: fee shares a removed pool keeps paying its treasury (the stable vault) reopened the recovery: deposits refused for ever | the recovery is the position at the removal (`recoverShares`, entries unfilled then counted in once filled: `fillPending`), exits until home, stock until sold | `test_C4_feeSharesAfterTheRemovalDoNotRefuseDeposits`, `test_FRC3_afterTheRecoveryFeeSharesDoNotCloseDepositsAgain`, `test_removePool_anEntryUnfilledAtTheRemovalIsRecoveredToo` (N30, M53, M54) |
+| FR-C4: a removed pool's frozen reference held its recovered stock's sales | the reference follows the pool for removed pools too (`syncGuard(pool)`); still within the trade bound of the fresh close | `test_FRC4_aRemovedPoolsRecoveredStockSellsAfterADrift` (N31) |
+| FR-K4 / FR-C6: a pool window below 1 h held every close "too soon" for ever, with a past `until`; the ack could not release it | own reason 4 (`until` = 0); the admin's ack releases it; `waiting()` reasons now 1-4 guard, 5 not settled, 6 behind | `test_FRK4_aWindowBelowTheFloorHasItsOwnReasonAndTheAckReleasesIt`, `test_noCloseIsPricedUnderADisputeWindowFloor`, `test_waitingReasons` (N33, M39, M46) |
+| FR-C8: once a day blocked a second stock-vault exit when the first was too small | once a day for entries only | `test_theKeeperAloneEntersOnceADayButExitsAsNeeded` (N36) |
+| C8: a pool stuck ≥ 32 scheduled days refused every request (`CalendarTooDense`) | binary search over the strictly increasing cutoffs (O(log n)); the error is gone | `test_aDenseOrLongStuckCalendarIsSearchedNotRefused` (N25, M48) |
+| C7: the guardian's reject overruled the admin's ack | only the admin may reject a close he acknowledged | `test_C7_theGuardianCannotRejectAnAcknowledgedClose` (N35) |
+| FR-C9: no invariant run with an admin `removePool` / `abandonPool` | the stable handler removes (one pool stays listed) and abandons; refund-aware checks; no deposit taken during a recovery; refunds only for sessions opened before a removal | `VaultInvariants.t.sol` (`invariant_recoveryTarget` and the five others), `VaultFuzz.t.sol` |
+| C13 (info): the guard reads the pool's window as it is now | documented (§8) | — |

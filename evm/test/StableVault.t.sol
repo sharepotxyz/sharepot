@@ -185,8 +185,8 @@ contract StableVaultTest is VaultFixture {
     }
 
     /// The admin's way out when one pool is stuck for good: remove it. It stops gating sessions; its assets count
-    /// zero for those leaving (written off) and their last value for deposits still to be priced; what comes back from
-    /// it later is booked when it arrives; one-way.
+    /// zero (written off); deposits pending at the removal are paid back; what comes back from it later is booked
+    /// when it arrives; one-way.
     function test_removePool_isTheWayOutOfAStuckPool() public {
         opened();
         atMember(2);
@@ -209,10 +209,13 @@ contract StableVaultTest is VaultFixture {
         st.removePool(address(pools[2]));
         vm.expectRevert(BadConfig.selector);
         st.addPool(pools[2], SCALE); // one-way
+        assertEq(st.refundThrough(), cutoff(4)); // bob's pending deposit is paid back, not priced
         st.closeSession();
-        assertEq(st.day(cutoff(4)).nav, 500 * USD); // pool 2's $500 written off for those leaving
-        assertEq(st.day(cutoff(4)).navHi, 1_000 * USD); // still worth its last value for those entering
-        assertApproxEqRel(sharesOf(st, bob), sharesOf(st, alice), 1e10); // bob's $1,000 buys what alice's $1,000 is
+        assertEq(st.day(cutoff(4)).nav, 500 * USD); // pool 2's $500 written off
+        assertEq(st.day(cutoff(4)).navHi, 500 * USD); // the same for everyone
+        assertEq(st.day(cutoff(4)).refunded, 1_000 * USD);
+        assertEq(sharesOf(st, bob), 0);
+        assertEq(st.claim(bob), 1_000 * USD);
         // no new entries into it; its hedge can still come apart (admin alone) and come home
         atGap(5);
         vm.prank(keeper);

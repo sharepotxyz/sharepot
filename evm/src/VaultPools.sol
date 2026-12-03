@@ -13,15 +13,16 @@ struct PerpExit {
     bool exempt;
 }
 
-/// A vault's own view of one pool: the value it last priced the pool at (the close guard's reference; 0 = none
-/// yet), the pool day whose close the admin acknowledged / the admin or the pool's guardian rejected, and the perp
-/// days of the keeper's last entry / exit there (once a day each).
+/// A vault's own view of one pool: the close guard's stored reference (the newest trusted close it has seen — one
+/// the admin acknowledged, or at least `closeDelaySecs` old and not rejected — and its pool day; 0 = none yet), the
+/// pool day whose close the admin acknowledged / the admin or the pool's guardian rejected, and the perp day of the
+/// keeper's last entry there (once a day).
 struct Guard {
     uint256 ref;
+    uint256 refDay;
     uint256 acked;
     uint256 rejected;
     uint256 enterDay;
-    uint256 exitDay;
 }
 
 interface IBalance {
@@ -32,9 +33,8 @@ interface IBalance {
 /// guard. An external library both vaults link (it keeps the pool's return decoders and this logic out of their
 /// bytecode — EIP-170); called by DELEGATECALL, so `address(this)` and the storage are the calling vault's.
 library VaultPools {
-    /// Most days a walk over a pool's calendar looks at: a denser calendar is refused (CalendarTooDense), never
-    /// walked to the end (a stolen operator key cannot push a request past the block gas limit).
-    uint256 internal constant MAX_WALK = 32;
+    /// Skipped days the close guard looks back over for the pool's previous settled close.
+    uint256 internal constant MAX_BACK = 8;
     /// How far a perp claim follows skipped days (the pool's MAX_ROLL).
     uint256 internal constant MAX_ROLL = 64;
     /// Exits a vault keeps track of in one pool.
@@ -44,8 +44,11 @@ library VaultPools {
     uint8 internal constant HELD_TOO_SOON = 1;
     uint8 internal constant HELD_MOVED = 2;
     uint8 internal constant HELD_REJECTED = 3;
+    uint8 internal constant HELD_WINDOW = 4;
 
     event PerpClaimed(address indexed pool, uint256 indexed day, uint256 tokens);
+    /// The close guard's stored reference of `pool` became its close of `day`.
+    event GuardRef(address indexed pool, uint256 indexed day, uint256 value);
 
     /// Day `d`: cutoff, state (SharePotPerp.EpochState as uint8), proposal time, value, the day a skip rolled it to.
     function epoch(SharePotPerp p, uint256 d)
@@ -66,19 +69,31 @@ library VaultPools {
     }
 
     /// The first day ≥ max(from, last processed + 1) whose cutoff − lead is still ahead, and its cutoff (0: none
-    /// scheduled). Such a day is Scheduled: proposing and skipping need its cutoff to be past.
+    /// scheduled). Such a day is Scheduled: proposing and skipping need its cutoff to be past. A binary search (the
+    /// pool's cutoffs strictly increase with the day): O(log n) reads however many days a pool is behind.
     function firstOpen(SharePotPerp p, uint256 from, uint256 lead) public view returns (uint256 d, uint256 c) {
-        uint256 last = p.lastScheduled();
-        d = from;
-        uint256 ls1 = p.lastSettled() + 1;
-        if (d < ls1) d = ls1;
-        uint256 end = d + MAX_WALK;
-        while (d <= last) {
-            if (d == end) revert CalendarTooDense();
-            (uint64 cc,,,,,) = p.epochs(d);
-            if (cc > block.timestamp + lead) return (d, cc);
-            d++;
+        uint256 hi = p.lastScheduled();
+        uint256 lo = p.lastSettled() + 1;
+        if (lo < from) lo = from;
+        if (lo > hi) return (lo, 0);
+        uint256 t = block.timestamp + lead;
+        c = _cutoffOf(p, lo);
+        if (c > t) return (lo, c);
+        c = _cutoffOf(p, hi);
+        if (c <= t) return (hi + 1, 0);
+        // cutoff(lo) <= t < cutoff(hi) = c
+        while (hi - lo > 1) {
+            uint256 mid = (lo + hi) / 2;
+            uint256 cm = _cutoffOf(p, mid);
+            if (cm > t) (hi, c) = (mid, cm);
+            else lo = mid;
         }
+        d = hi;
+    }
+
+    function _cutoffOf(SharePotPerp p, uint256 d) private view returns (uint256) {
+        (uint64 c,,,,,) = p.epochs(d);
+        return c;
     }
 
     /// The perp day a request made now goes into.
@@ -210,26 +225,91 @@ library VaultPools {
 
     // ------------------------------------------------------------------------------------------ close guard
 
-    /// Why the close of `p`'s settled day `ls` may not be priced now (0: it may), with its value and until when:
-    /// HELD_REJECTED (the admin or the pool's guardian rejected it: wait for the next close), HELD_TOO_SOON (the pool's
-    /// dispute window is below `minDispute`, or its proposal is younger than that), HELD_MOVED (more than `maxMove`
-    /// bps from `g.ref`, the value the vault last priced the pool at, not acknowledged, less than `delay` after its
-    /// proposal).
-    function closeHold(SharePotPerp p, uint256 ls, Guard storage g, uint256 maxMove, uint256 delay, uint256 minDispute)
+    /// Why the close of `p`'s settled day `d` may not be priced or traded at now (0: it may), with its value and
+    /// until when: HELD_REJECTED (the admin or the pool's guardian rejected it: wait for the next close),
+    /// HELD_TOO_SOON (its proposal is younger than `minDispute`), HELD_WINDOW (the pool's dispute window is below
+    /// `minDispute`: until the window is raised or the admin acknowledges it; until = 0), HELD_MOVED (more than
+    /// `maxMove` bps from the reference, not acknowledged, less than `delay` after its proposal). The reference is
+    /// the newest trusted close before `d`: the pool's previous settled close if it is trusted, else the stored one.
+    function closeHold(SharePotPerp p, uint256 d, Guard storage g, uint256 maxMove, uint256 delay, uint256 minDispute)
         external
         view
         returns (uint8 why, uint256 v, uint256 until)
     {
+        return _hold(p, d, g, maxMove, delay, minDispute);
+    }
+
+    /// `closeHold`, and the stored reference follows the pool: it becomes the newest trusted close up to `d` (`d`
+    /// itself once it is trusted) if that is newer than the stored one.
+    function guard(SharePotPerp p, uint256 d, Guard storage g, uint256 maxMove, uint256 delay, uint256 minDispute)
+        external
+        returns (uint8 why, uint256 v, uint256 until)
+    {
+        (why, v, until) = _hold(p, d, g, maxMove, delay, minDispute);
+        bool w = p.disputeWindowSecs() >= minDispute;
+        (, SharePotPerp.EpochState st, uint64 at, uint256 dv,,) = p.epochs(d);
+        uint256 rd;
+        if (d > g.refDay && _trusted(d, st, at, g, w, delay, minDispute)) rd = d;
+        else (dv, rd) = _ref(p, d, g, w, delay, minDispute);
+        if (rd > g.refDay) {
+            g.ref = dv;
+            g.refDay = rd;
+            emit GuardRef(address(p), rd, dv);
+        }
+    }
+
+    function _hold(SharePotPerp p, uint256 d, Guard storage g, uint256 maxMove, uint256 delay, uint256 minDispute)
+        private
+        view
+        returns (uint8 why, uint256 v, uint256 until)
+    {
         uint64 at;
-        (,, at, v,,) = p.epochs(ls);
-        if (g.rejected == ls) return (HELD_REJECTED, v, 0);
+        (,, at, v,,) = p.epochs(d);
+        if (g.rejected == d) return (HELD_REJECTED, v, 0);
         until = uint256(at) + minDispute;
-        if (p.disputeWindowSecs() < minDispute || block.timestamp < until) return (HELD_TOO_SOON, v, until);
-        uint256 ref = g.ref;
-        if (g.acked != ls && ref != 0 && (v > ref ? v - ref : ref - v) * BPS > ref * maxMove) {
+        if (block.timestamp < until) return (HELD_TOO_SOON, v, until);
+        if (g.acked == d) return (0, v, 0);
+        if (p.disputeWindowSecs() < minDispute) return (HELD_WINDOW, v, 0);
+        (uint256 ref,) = _ref(p, d, g, true, delay, minDispute);
+        if (ref != 0 && (v > ref ? v - ref : ref - v) * BPS > ref * maxMove) {
             until = uint256(at) + delay;
             if (block.timestamp < until) return (HELD_MOVED, v, until);
         }
         return (0, v, 0);
+    }
+
+    /// The reference for the close of day `d`: the pool's previous settled close (over at most MAX_BACK skipped
+    /// days) if it is newer than the stored reference and trusted, else the stored reference.
+    function _ref(SharePotPerp p, uint256 d, Guard storage g, bool w, uint256 delay, uint256 minDispute)
+        private
+        view
+        returns (uint256 ref, uint256 day)
+    {
+        (ref, day) = (g.ref, g.refDay);
+        uint256 e = d;
+        for (uint256 i = 0; i < MAX_BACK && e > day + 1; i++) {
+            e--;
+            (, SharePotPerp.EpochState st, uint64 at, uint256 v,,) = p.epochs(e);
+            if (st == SharePotPerp.EpochState.Skipped) continue;
+            if (_trusted(e, st, at, g, w, delay, minDispute)) return (v, e);
+            break;
+        }
+    }
+
+    /// A settled close the vault may take as its reference: not rejected, and acknowledged by the admin or at least
+    /// `delay` (and `minDispute`) old under a dispute window of at least `minDispute` (`w`).
+    function _trusted(
+        uint256 e,
+        SharePotPerp.EpochState st,
+        uint64 at,
+        Guard storage g,
+        bool w,
+        uint256 delay,
+        uint256 minDispute
+    ) private view returns (bool) {
+        if (st != SharePotPerp.EpochState.Settled || g.rejected == e) return false;
+        if (g.acked == e) return true;
+        uint256 wait = delay > minDispute ? delay : minDispute;
+        return w && block.timestamp >= uint256(at) + wait;
     }
 }

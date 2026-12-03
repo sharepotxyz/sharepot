@@ -18,7 +18,7 @@ import "./VaultBase.sol";
 /// at one same cutoff S ≥ the session's: a pool that is late makes the session wait; a skipped day in any pool
 /// rolls the session into the next common close. If one pool is stuck for good, the admin removes it
 /// (`removePool`): it stops gating sessions and its assets count zero from then on (written off; whatever is later
-/// recovered from it — claimed exits, desk sales — is booked when it arrives).
+/// recovered from it — claimed exits, desk sales — is booked when it arrives); deposits pending then are paid back.
 ///
 /// The turnover cap is on the vault's total value; hedge buys and desk sales are per pool, each priced against that
 /// pool's last settled value. Roles: `hedgeBuy` and `hedgeExit` are sent by the desk with the keeper's EIP-712
@@ -48,6 +48,11 @@ contract StableVault is VaultBase {
         uint256 stockLedger;
         /// First perp day of the pool whose member window may still be open (advanced lazily).
         uint256 cursor;
+        /// Removed pool: hedge shares of the vault still to exit for its recovery (its position at the removal; fee
+        /// shares that arrive later are not part of it), and whether entries unfilled at the removal still have to
+        /// be counted in (at the first `hedgeExit` after they filled).
+        uint256 recoverShares;
+        bool fillPending;
     }
 
     PoolInfo[] internal _pools;
@@ -56,7 +61,8 @@ contract StableVault is VaultBase {
     mapping(address => PerpExit[]) internal _pexits;
 
     event PoolAdded(address indexed pool, address indexed token, uint8 tier, uint256 valueScale);
-    event PoolRemoved(address indexed pool);
+    /// `refundThrough`: open sessions up to it pay their deposits back (0: none).
+    event PoolRemoved(address indexed pool, uint256 refundThrough);
     event PoolAbandoned(address indexed pool);
 
     constructor(IERC20V usdc_, address admin_, address keeper_, address desk_) VaultBase(usdc_, admin_, keeper_, desk_) {}
@@ -89,22 +95,32 @@ contract StableVault is VaultBase {
                 valueScale: valueScale,
                 den: valueScale * 10 ** sd,
                 stockLedger: 0,
-                cursor: 0
+                cursor: 0,
+                recoverShares: 0,
+                fillPending: false
             })
         );
         _poolIdx[address(perp)] = n + 1;
+        _captureRef(perp);
         emit PoolAdded(address(perp), address(s), t, valueScale);
     }
 
     /// The way out when a pool is stuck for good (never settles again): it stops gating sessions and the turnover
-    /// day. One-way. Its assets count zero for members leaving (written off) and their last value for deposits still
-    /// to be priced; no new deposits are taken while it holds any (`RecoveryPending`). Its exits can still be
-    /// requested (keeper + desk / admin) and brought home, and its loose stock sold by the desk: whatever comes back
-    /// is booked when it arrives. If nothing will come back, `abandonPool`.
+    /// day. One-way. Its assets count zero from then on (written off). If it holds any of the vault's assets, the
+    /// deposits pending now are paid back when their session is priced (they never pay for, or get, the write-off)
+    /// and no new deposits are taken until it is recovered (`RecoveryPending`): its position now (and entries not
+    /// filled yet) is exited (keeper + desk / admin), brought home and sold by the desk; whatever comes back is booked
+    /// when it arrives. Fee shares it pays the vault later are not part of it. If nothing will come back,
+    /// `abandonPool`.
     function removePool(address pool) external onlyAdmin {
         PoolInfo storage P = _activePool(pool);
         P.removed = true;
-        emit PoolRemoved(pool);
+        Pos memory p = _positionOf(P.perp, P.tier);
+        P.recoverShares = P.perp.sharesOf(address(this), P.tier);
+        P.fillPending = p.unfilled != 0;
+        uint256 n = _keys.length;
+        if (_poolRecovering(P) && n > _head) refundThrough = _keys[n - 1];
+        emit PoolRemoved(pool, refundThrough);
     }
 
     /// Admin, for a removed pool that will never give anything back: deposits are taken again (they would otherwise
@@ -116,14 +132,21 @@ contract StableVault is VaultBase {
         emit PoolAbandoned(pool);
     }
 
-    /// Admin: price at `pool`'s current close although it moved more than `maxMoveBps` (see `CloseHeld`).
+    /// Admin: price and trade at `pool`'s last settled close whatever its move or the pool's dispute window (see
+    /// `CloseHeld`); it becomes the guard's reference.
     function ackClose(address pool) external {
         _ackClose(_pool(pool).perp);
     }
 
-    /// The admin or `pool`'s guardian: never price at `pool`'s current close; sessions wait for the next common close.
+    /// The admin or `pool`'s guardian: never price or trade at `pool`'s last settled close; sessions wait for the
+    /// next common close.
     function rejectClose(address pool) external {
         _rejectClose(_pool(pool).perp);
+    }
+
+    /// Anyone (the keeper each run): `pool`'s close guard reference follows the pool (its newest trusted close).
+    function syncGuard(address pool) external {
+        _syncGuard(_pool(pool).perp);
     }
 
     /// Admin only (emergencies): takes back `amount` (0 = all) of the vault's entry into `pool` waiting for the
@@ -148,12 +171,7 @@ contract StableVault is VaultBase {
         uint256 n = _pools.length;
         for (uint256 i = 0; i < n; i++) {
             PoolInfo storage P = _pools[i];
-            if (P.removed) {
-                // written off for exits (nav), still worth its last value for entries (navHi): deposits pending when
-                // it was removed pay for what may come back
-                if (!P.abandoned) aHi += _removedValue(P);
-                continue;
-            }
+            if (P.removed) continue; // written off (deposits pending at the removal are paid back)
             (uint256 lo, uint256 hi) = _closeValue(P);
             aLo += lo;
             aHi += hi;
@@ -220,6 +238,7 @@ contract StableVault is VaultBase {
         PoolInfo storage P = _pool(pool);
         if (shares == 0) revert Zero();
         _checkPerpAction(pool, P);
+        if (P.removed) _recovered(P, shares);
         uint256 d = P.perp.requestRedeem(P.tier, shares);
         _mirror(P.perp, P.tier, _pexits[pool], d);
         emit PerpExitRequested(pool, d, shares);
@@ -254,7 +273,7 @@ contract StableVault is VaultBase {
     function perpEnter(address pool, uint256 amount) external nonReentrant onlyKeeper {
         PoolInfo storage P = _activePool(pool);
         if (amount == 0) revert Zero();
-        _onceADay(P.perp, _checkPerpAction(pool, P), true);
+        _onceADay(P.perp, _checkPerpAction(pool, P));
         if (amount > _stockHeld(P)) revert NotOwnStock();
         _enter(P, amount);
     }
@@ -299,12 +318,12 @@ contract StableVault is VaultBase {
     }
 
     /// For the keeper's alerts: how many sessions wait for a price, and the listed pool holding them up with the
-    /// reason (address(0), 0: none). Reasons: 1-3 its close is held by the guard (`CloseHeld`: too soon / moved /
-    /// rejected), 4 its last processed day is not a settlement (skipped, or proposed and not settled), 5 it is behind
-    /// the other pools' close.
+    /// reason (address(0), 0: none). Reasons: 1-4 its close is held by the guard (`CloseHeld`: too soon / moved /
+    /// rejected / dispute window below the floor), 5 its last processed day is not a settlement (skipped, or
+    /// proposed and not settled), 6 it is behind the other pools' close.
     function waiting() external view returns (uint256 sessions, address pool, uint8 why) {
         (pool, why) = _blockerWhy();
-        sessions = _open.length;
+        sessions = _keys.length - _head;
     }
 
     /// True while a removed pool still holds assets of the vault: deposits are refused (`RecoveryPending`).
@@ -357,16 +376,35 @@ contract StableVault is VaultBase {
         for (uint256 i = 0; i < n; i++) _captureRef(_pools[i].perp);
     }
 
-    /// A removed (not abandoned) pool where the vault still has stock, a position, an entry or an exit.
+    /// A removed (not abandoned) pool still being recovered.
     function _recovering() internal view returns (bool) {
         uint256 n = _pools.length;
         for (uint256 i = 0; i < n; i++) {
             PoolInfo storage P = _pools[i];
-            if (!P.removed || P.abandoned) continue;
-            Pos memory p = _positionOf(P.perp, P.tier);
-            if (P.stockLedger != 0 || p.tokHi != 0 || p.unfilled != 0 || _pexits[address(P.perp)].length != 0) return true;
+            if (P.removed && !P.abandoned && _poolRecovering(P)) return true;
         }
         return false;
+    }
+
+    /// The vault's own assets of a removed pool are not all home: stock not sold, an exit not brought home, an entry
+    /// unfilled at the removal still unfilled, or shares of its position at the removal (all its shares once such an
+    /// entry filled) not exited yet — while it holds any (a wiped tier gives nothing back).
+    function _poolRecovering(PoolInfo storage P) internal view returns (bool) {
+        if (P.stockLedger != 0 || _pexits[address(P.perp)].length != 0) return true;
+        if (P.recoverShares == 0 && !P.fillPending) return false;
+        if (P.fillPending && _positionOf(P.perp, P.tier).unfilled != 0) return true;
+        return P.perp.sharesOf(address(this), P.tier) != 0;
+    }
+
+    /// A hedge exit of `shares` from a removed pool counts toward its recovery (first counting in the shares of
+    /// entries that were unfilled at the removal, once they filled).
+    function _recovered(PoolInfo storage P, uint256 shares) internal {
+        if (P.fillPending && _positionOf(P.perp, P.tier).unfilled == 0) {
+            P.recoverShares = P.perp.sharesOf(address(this), P.tier);
+            P.fillPending = false;
+        }
+        uint256 r = P.recoverShares;
+        P.recoverShares = r > shares ? r - shares : 0;
     }
 
     /// USDC + Σ over listed pools (loose stock + hedge position + entries not filled yet, at the pool's last close)
@@ -451,16 +489,9 @@ contract StableVault is VaultBase {
         if (p.unfilled != 0) revert EntryUnbooked();
         _requireNoExits(perp, P.tier, _pexits[address(perp)]);
         uint256 lv = _guarded(perp, _lastSettled(perp));
-        _guards[address(perp)].ref = lv;
         uint256 s = _stockHeld(P);
         lo = VaultMath.usd(s + p.tokLo, lv, _oneUsdc, P.den, false);
         hi = VaultMath.usd(s + p.tokHi, lv, _oneUsdc, P.den, true);
-    }
-
-    /// A removed pool's assets of the vault at its last value, rounded up (only ever makes entries dearer).
-    function _removedValue(PoolInfo storage P) internal view returns (uint256) {
-        Pos memory p = _positionOf(P.perp, P.tier);
-        return VaultMath.usd(_stockHeld(P) + p.tokHi + p.unfilled, _lastValue(P.perp), _oneUsdc, P.den, true);
     }
 
     function _stockHeld(PoolInfo storage P) internal view returns (uint256) {
@@ -486,8 +517,8 @@ contract StableVault is VaultBase {
         _noEarlierOpen(_cutoff(P.perp, cur), ok, S);
     }
 
-    /// The first listed pool a close waits for, and why (0: none): 1-3 its close is held by the guard
-    /// (`CloseHeld` reasons), 4 its last processed day is not a settlement, 5 it is behind the others' close.
+    /// The first listed pool a close waits for, and why (0: none): 1-4 its close is held by the guard
+    /// (`CloseHeld` reasons), 5 its last processed day is not a settlement, 6 it is behind the others' close.
     /// `clear` = no pool blocks.
     function _blocker() internal view returns (address pool, bool clear) {
         (pool,) = _blockerWhy();
@@ -509,8 +540,8 @@ contract StableVault is VaultBase {
             SharePotPerp perp = P.perp;
             uint256 ls = _lastSettled(perp);
             (SharePotPerp.EpochState st,) = _state(perp, ls);
-            if (ls == 0 || st != SharePotPerp.EpochState.Settled) return (address(perp), 4);
-            if (_cutoff(perp, ls) < top) return (address(perp), 5);
+            if (ls == 0 || st != SharePotPerp.EpochState.Settled) return (address(perp), 5);
+            if (_cutoff(perp, ls) < top) return (address(perp), 6);
             (uint8 why,,) = _closeHold(perp, ls);
             if (why != 0) return (address(perp), why);
         }

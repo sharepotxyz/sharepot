@@ -47,7 +47,6 @@ error PoolIsRemoved();
 error TooManyPools();
 error CloseHeld(address pool, uint8 reason, uint256 value, uint256 until);
 error OncePerDay();
-error CalendarTooDense();
 error RecoveryPending();
 error NotGuardian();
 

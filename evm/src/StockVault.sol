@@ -87,17 +87,23 @@ contract StockVault is VaultBase {
         if (s + p.tokHi >= ps) c.aHi += _usd(s + p.tokHi - ps, v, true);
         else c.lLo += _usd(ps - s - p.tokHi, v, false);
         _close(c);
-        _guards[address(perp)].ref = v;
     }
 
-    /// Admin: price at the pool's current close although it moved more than `maxMoveBps` (see `CloseHeld`).
+    /// Admin: price and trade at the pool's last settled close whatever its move or the pool's dispute window (see
+    /// `CloseHeld`); it becomes the guard's reference.
     function ackClose() external {
         _ackClose(perp);
     }
 
-    /// The admin or the pool's guardian: never price at the pool's current close; the vault waits for the next.
+    /// The admin or the pool's guardian: never price or trade at the pool's last settled close; the vault waits for
+    /// the next.
     function rejectClose() external {
         _rejectClose(perp);
+    }
+
+    /// Anyone (the keeper each run): the close guard's reference follows the pool (its newest trusted close).
+    function syncGuard() external {
+        _syncGuard(perp);
     }
 
     /// Brings the vault's filled perp exit of `day_` home and books its tokens: claims it if it is still in the pool
@@ -114,17 +120,18 @@ contract StockVault is VaultBase {
     /// pending stock; the vault's exposure after it stays ≤ 1x (+ slack).
     function perpEnter(uint256 amount) external nonReentrant onlyKeeper {
         if (amount == 0) revert Zero();
-        _onceADay(perp, _checkPerpAction(), true);
+        _onceADay(perp, _checkPerpAction());
         if (amount > _ownStock()) revert NotOwnStock();
-        _exposureGuard(amount);
+        _exposureGuard(amount, _tradeValue(perp));
         (, uint256 sent) = _perpDeposit(perp, tier, stock, amount);
         _ledgerOut(sent);
     }
 
-    /// Keeper: queues `shares` of the vault's position to exit at the current perp day's close.
+    /// Keeper: queues `shares` of the vault's position to exit at the current perp day's close (as often as needed:
+    /// withdrawals may need a second exit the same day).
     function perpExit(uint256 shares) external nonReentrant onlyKeeper {
         if (shares == 0) revert Zero();
-        _onceADay(perp, _checkPerpAction(), false);
+        _checkPerpAction();
         uint256 d = perp.requestRedeem(tier, shares);
         _mirror(perp, tier, _pexits, d);
         emit PerpExitRequested(address(perp), d, shares);
@@ -169,7 +176,7 @@ contract StockVault is VaultBase {
             _useTurnover(nav, paid);
             usdcLedger -= paid;
             stockLedger += got;
-            _exposureGuard(0);
+            _exposureGuard(0, lv);
             emit Traded(address(perp), true, paid, got);
         } else {
             if (amountIn > _ownStock()) revert NotOwnStock();
@@ -289,8 +296,7 @@ contract StockVault is VaultBase {
     /// 1x: the vault's tokens in Long 2x after this entry (booked, rounded up, + entries not filled + `amount`) are
     /// worth at most its own USDC (held − owed − pending) × (1 + slack), at the last close. Holding X in Long 2x and
     /// X in USDC is exactly 1x.
-    function _exposureGuard(uint256 amount) internal view {
-        uint256 lv = _tradeValue(perp);
+    function _exposureGuard(uint256 amount, uint256 lv) internal view {
         if (lv == 0) revert NoPrice();
         Pos memory p = _positionOf(perp, tier);
         uint256 exposure = _usd(p.tokHi + p.unfilled + amount, lv, true);

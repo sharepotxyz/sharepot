@@ -6,7 +6,7 @@ import "./VaultFixture.sol";
 /// The pre-launch audit of the Base vaults (2026-12-03, /root/ops/audit/sharepot-base/20261203-1241): its findings
 /// as tests that fail on the code it audited and pass now (the mutation runner's "naive-*" groups put each old line
 /// back: evm/mutation/mutations.py N17-N26).
-contract VaultAudit2Test is VaultFixture {
+abstract contract AuditBase is VaultFixture {
     address guardian = makeAddr("guardian");
 
     function setUp() public override {
@@ -36,12 +36,16 @@ contract VaultAudit2Test is VaultFixture {
     function extHedgeBuy(uint256 i, uint256 u, uint256 g) external {
         hedgeBuy(i, u, g);
     }
+}
+
+contract VaultAudit2Test is AuditBase {
 
     // =========================================================== reliability #1: one late pool froze everyone
 
     /// A pool settling late made every session open a key; at 4 the stable vault refused every deposit and
-    /// withdrawal (TooManyOpenDays) with removePool as the only way out. Now requests join the latest key (priced no
-    /// earlier than their own session) and `waiting()` names the pool holding them up.
+    /// withdrawal (TooManyOpenDays) with removePool as the only way out. Now open sessions form a queue (no limit, no
+    /// joining: each is priced at its own close or the first common close after it) and `waiting()` names the pool
+    /// holding them up.
     function test_aLatePoolNeverFreezesTheStableVault() public {
         opened();
         atMember(2);
@@ -53,25 +57,24 @@ contract VaultAudit2Test is VaultFixture {
         address[5] memory late = [bob, carol, mallory, p1, p2];
         for (uint256 i = 0; i < 5; i++) {
             atMember(4 + i);
-            dep(st, late[i], 100 * USD, 0); // the fifth joins the fourth key
+            assertEq(dep(st, late[i], 100 * USD, 0), cutoff(4 + i));
             settle(0, 4 + i, val(100));
             settle(1, 4 + i, val(100)); // pool 2 does not settle
         }
-        assertEq(st.openKeys().length, 4);
+        assertEq(st.openKeys().length, 5);
         (uint256 sessions, address pool, uint8 why) = st.waiting();
-        assertEq(sessions, 4);
+        assertEq(sessions, 5);
         assertEq(pool, address(pools[2]));
-        assertEq(why, 5); // behind the other pools' close
+        assertEq(why, 6); // behind the other pools' close
         atMember(9);
-        assertEq(wd(st, alice, 1), cutoff(7)); // alice can still leave (joins the latest key, priced at day 9 or later)
-        assertEq(st.day(cutoff(7)).notBefore, cutoff(9));
+        assertEq(wd(st, alice, 1), cutoff(9)); // alice can still leave
         // pool 2 catches up: everything is priced, each request at a close after it was made
         for (uint256 d = 4; d <= 8; d++) settle(2, d, val(100));
-        st.closeSession(); // sessions 4-6 at the common close of day 8; session 7 waits for day 9
-        assertTrue(st.day(cutoff(6)).priced);
-        assertFalse(st.day(cutoff(7)).priced);
+        st.closeSession(); // sessions 4-8 at the common close of day 8; session 9 waits for day 9
+        assertEq(st.day(cutoff(8)).pricedAt, cutoff(8));
+        assertFalse(st.day(cutoff(9)).priced);
         closeAll(9, val(100));
-        assertEq(st.day(cutoff(7)).pricedAt, cutoff(9));
+        assertEq(st.day(cutoff(9)).pricedAt, cutoff(9));
         assertApproxEqAbs(sharesOf(st, p2), 100 * USD * 1e6, 1e6);
     }
 
@@ -84,9 +87,8 @@ contract VaultAudit2Test is VaultFixture {
             dep(sv, who[d - 2], 10 * USD, 0); // the pool settles none of these days
         }
         atMember(7);
-        assertEq(dep(sv, p2, 10 * USD, 0), 5);
-        assertEq(sv.openKeys().length, 4);
-        assertEq(sv.day(5).notBefore, 7);
+        assertEq(dep(sv, p2, 10 * USD, 0), 7);
+        assertEq(sv.openKeys().length, 6);
         for (uint256 d = 2; d <= 7; d++) settle(0, d, val(100));
         sv.closeDay();
         assertEq(sv.openKeys().length, 0);
@@ -177,8 +179,8 @@ contract VaultAudit2Test is VaultFixture {
         vm.expectRevert(abi.encodeWithSelector(CloseHeld.selector, address(pools[0]), uint8(1), val(110), cutoff(2) + 1 hours));
         sv.closeDay();
         at(cutoff(2) + 2 hours);
-        vm.expectRevert(abi.encodeWithSelector(CloseHeld.selector, address(pools[0]), uint8(1), val(110), cutoff(2) + 1 hours));
-        sv.closeDay(); // the window is still below the floor
+        vm.expectRevert(abi.encodeWithSelector(CloseHeld.selector, address(pools[0]), uint8(4), val(110), 0));
+        sv.closeDay(); // the window is still below the floor (its own reason, no time it ends by itself)
         pools[0].setDisputeWindow(6 hours);
         sv.closeDay();
         // settings: bounded, admin only
@@ -226,7 +228,11 @@ contract VaultAudit2Test is VaultFixture {
         st.ackClose(address(pools[2]));
         vm.expectRevert(EntryUnbooked.selector); // the day-4 hedge entry: priced with day 4
         st.closeSession();
-        closeAll(4, val(100));
+        // the acknowledged close is the reference now: day 4 at the same value is not held again
+        settle(0, 4, val(100));
+        settle(1, 4, val(100));
+        settle(2, 4, val(60));
+        st.closeSession();
         assertEq(st.day(cutoff(3)).pricedAt, cutoff(4));
     }
 
@@ -235,8 +241,9 @@ contract VaultAudit2Test is VaultFixture {
     // ======================================== whitebox other-1 / reliability: removePool sold the write-off cheap
 
     /// The reliability audit's PoC: pool 2 stuck, removed; members who joined meanwhile were priced at the written-off
-    /// NAV and took 2/3 of what was recovered. Now: deposits pending at the removal pay the removed pool's last value
-    /// (it is written off only for those leaving), and no deposit is taken while it is being recovered.
+    /// NAV and took 2/3 of what was recovered. The first fix priced them at the pool's last value, which the write-off
+    /// then took from them (fix review C3). Now deposits pending at the removal are paid back, and no deposit is
+    /// taken while the pool is being recovered.
     function test_removePoolDoesNotSellTheWriteOffCheap() public {
         st.configure(8, 20_000);
         opened();
@@ -256,6 +263,7 @@ contract VaultAudit2Test is VaultFixture {
         atMember(8);
         st.removePool(address(pools[2]));
         assertTrue(st.recoveryPending());
+        assertEq(st.refundThrough(), cutoff(7));
         vm.prank(p2);
         vm.expectRevert(RecoveryPending.selector);
         st.deposit(100 * USD, 0); // no new money while it is being recovered
@@ -263,14 +271,18 @@ contract VaultAudit2Test is VaultFixture {
         settle(0, 8, val(100));
         settle(1, 8, val(100));
         st.closeSession();
+        for (uint256 i = 0; i < 4; i++) {
+            assertEq(sharesOf(st, late[i]), 0);
+            assertEq(owedOf(st, late[i]), 100 * USD); // paid back in full
+        }
         uint256 aliceSh = sharesOf(st, alice);
-        uint256 bobSh = sharesOf(st, bob);
-        assertApproxEqRel(bobSh * 10, aliceSh, 1e15); // bob paid $100 for a tenth of alice's $1,000 (write-off included)
         // pool 2 comes back; the hedge comes home and is sold; deposits open again
         uint256 sh = pools[2].sharesOf(address(st), HEDGE);
+        assertEq(st.poolAt(2).recoverShares, sh);
         for (uint256 d = 4; d <= 8; d++) settle(2, d, val(100));
         atGap(9);
         st.hedgeExit(address(pools[2]), sh, 0, 0, "");
+        assertEq(st.poolAt(2).recoverShares, 0);
         settleAll(9, val(100));
         st.perpClaim(address(pools[2]), 9);
         deskSell(2, st.stockHeld(address(pools[2])), 500 * USD);
@@ -278,7 +290,6 @@ contract VaultAudit2Test is VaultFixture {
         uint256 nav = st.navNow();
         uint256 ts = st.totalShares();
         assertApproxEqRel(nav * aliceSh / ts, 1_000 * USD, 1e15); // alice keeps her $1,000
-        assertApproxEqRel(nav * bobSh / ts, 100 * USD, 1e15);
         atMember(10);
         dep(st, p2, 100 * USD, 0);
     }
@@ -332,8 +343,9 @@ contract VaultAudit2Test is VaultFixture {
         assertGt(sv.turnoverRoom(), left); // the next settled day does
     }
 
-    /// whitebox other-5: the keeper alone enters and exits a pool at most once a day each (each costs the pool's fee).
-    function test_theKeeperAloneEntersAndExitsOnceADay() public {
+    /// whitebox other-5: the keeper alone enters a pool at most once a day (each entry costs the pool's fee); exits
+    /// are not limited (fix review FR-C8: a first exit too small to pay the withdrawals must not wait a day).
+    function test_theKeeperAloneEntersOnceADayButExitsAsNeeded() public {
         setRates(10, 0);
         opened();
         atMember(2);
@@ -349,11 +361,14 @@ contract VaultAudit2Test is VaultFixture {
         atGap(4);
         enter(TOK); // a new perp day
         uint256 sh = pools[0].sharesOf(address(sv), LONG2);
-        exitPerp(sh / 2);
+        exitPerp(sh / 4);
+        exitPerp(sh / 4); // a second exit the same perp day
+        PerpExit[] memory xs = sv.exits();
+        assertEq(xs.length, 1);
+        assertEq(xs[0].red, sh / 4 * 2);
         vm.prank(keeper);
         vm.expectRevert(OncePerDay.selector);
-        sv.perpExit(sh / 4);
-        sv.perpExit(sh / 4); // the admin is not limited
+        sv.perpEnter(TOK); // entries stay once a day
     }
 
     /// The stable vault's keeper-alone entry (loose stock back into the hedge) too.
@@ -438,9 +453,10 @@ contract VaultAudit2Test is VaultFixture {
         assertEq(address(ok), next);
     }
 
-    /// F030: a calendar the vault would have to walk more than 32 days through is refused (bounded gas), and the
-    /// pool v2 does not take days closer than 6 h apart.
-    function test_aDenseCalendarIsRefusedNotWalked() public {
+    /// F030 / fix review C8: the pool v2 does not take days closer than 6 h apart, and a pool many scheduled days
+    /// behind is searched (binary search, bounded gas), never refused: a member can still ask (the 32-day walk used
+    /// to refuse every request with CalendarTooDense).
+    function test_aDenseOrLongStuckCalendarIsSearchedNotRefused() public {
         MockStock m = new MockStock("D", "D", 8);
         uint8[] memory cs = new uint8[](2);
         bool[] memory longs = new bool[](2);
@@ -454,8 +470,8 @@ contract VaultAudit2Test is VaultFixture {
         vm.prank(operator);
         vm.expectRevert(SharePotPerp.BadCutoff.selector);
         pd.schedule(tight);
-        uint64[] memory c6 = new uint64[](40);
-        for (uint256 i = 0; i < 40; i++) c6[i] = uint64(vm.getBlockTimestamp() + 1 hours + i * 6 hours);
+        uint64[] memory c6 = new uint64[](100);
+        for (uint256 i = 0; i < 100; i++) c6[i] = uint64(vm.getBlockTimestamp() + 1 hours + i * 6 hours);
         vm.prank(operator);
         pd.schedule(c6);
         address next = vm.computeCreateAddress(address(this), vm.getNonce(address(this)));
@@ -467,10 +483,15 @@ contract VaultAudit2Test is VaultFixture {
         vm.prank(alice);
         usdc.approve(address(vd), type(uint256).max);
         vm.warp(vm.getBlockTimestamp() + 9 days); // 36 days closed, none processed
-        vm.expectRevert(CalendarTooDense.selector);
-        vd.requestDay();
+        assertEq(vd.requestDay(), 37);
         vm.prank(alice);
-        vm.expectRevert(CalendarTooDense.selector);
-        vd.deposit(10 * USD, 0);
+        uint256 g0 = gasleft();
+        assertEq(vd.deposit(10 * USD, 0), 37);
+        assertLt(g0 - gasleft(), 400_000);
+        vm.warp(vm.getBlockTimestamp() + 15 days); // 96 closed
+        assertEq(vd.requestDay(), 97);
+        vm.warp(vm.getBlockTimestamp() + 2 days); // none left: nothing scheduled
+        vm.expectRevert(NoDayScheduled.selector);
+        vd.requestDay();
     }
 }

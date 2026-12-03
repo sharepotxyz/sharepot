@@ -20,11 +20,13 @@ interface IERC20V {
 /// with the flow allowance, and the keeper's EIP-712 authorizations that the desk submits.
 ///
 /// A request belongs to a "key": the perp day number for the StockVault, the session's cutoff time for the
-/// StableVault (its pools share the NYSE calendar but not their day numbers). A close prices every open key up to
-/// the close's own key at once, from the same pre-flow NAV.
+/// StableVault (its pools share the NYSE calendar but not their day numbers). Open keys form a queue in increasing
+/// order (a request never moves another key's close); a close prices the open keys up to the close's own key at
+/// once (at most MAX_PRICE per call), from the same pre-flow NAV.
 abstract contract VaultBase {
     uint256 internal constant BPS = 10_000;
-    uint256 internal constant MAX_OPEN = 4;
+    /// Open keys one close prices at most (gas); the rest are priced by the next call at the same close.
+    uint256 internal constant MAX_PRICE = 32;
     uint16 internal constant MAX_TRADE_BOUND_BPS = 1_000;
     uint16 internal constant MAX_EXPOSURE_SLACK_BPS = 2_000;
     uint16 internal constant MAX_TURNOVER_BPS = 20_000;
@@ -68,9 +70,9 @@ abstract contract VaultBase {
         uint256 navHi;
         uint256 totalShares;
         uint256 pricedAt;
-        /// When the open keys were full, later requests joined this key: it is priced no earlier than the close
-        /// of `notBefore` (the key those requests would have had), so every request is priced after it was made.
-        uint256 notBefore;
+        /// USDC of this key's deposits paid back instead of priced (StableVault: deposits pending when a pool
+        /// holding the vault's assets was removed; see `refundThrough`). Its members are owed their deposit.
+        uint256 refunded;
     }
 
     /// One pending deposit and one pending withdrawal at a time (key 0 = none), booked lazily.
@@ -108,6 +110,7 @@ abstract contract VaultBase {
         uint256 depUsd;
         uint256 depUsdc;
         uint256 depStock;
+        uint256 refund;
         uint256 n;
     }
 
@@ -154,8 +157,12 @@ abstract contract VaultBase {
     /// the daily part.
     uint256 public turnoverKey;
     uint256 public turnoverUsed;
+    /// Open keys ≤ this one pay their deposits back instead of pricing them (0: none; set by StableVault.removePool).
+    uint256 public refundThrough;
 
-    uint256[] internal _open;
+    /// The queue of open keys: `_keys[_head..]`, strictly increasing.
+    uint256[] internal _keys;
+    uint256 internal _head;
     mapping(uint256 => Day) internal _days;
     mapping(address => Member) internal _members;
     mapping(address => Guard) internal _guards;
@@ -188,7 +195,7 @@ abstract contract VaultBase {
     event PerpExitRequested(address indexed pool, uint256 indexed day, uint256 shares);
     event PerpCancelled(address indexed pool, uint256 indexed day, uint256 refund);
     event PerpClaimed(address indexed pool, uint256 indexed day, uint256 tokens);
-    /// The open keys were full: a request for `requestedKey` joined `key` (priced no earlier than requestedKey).
+    /// A request for `requestedKey`, earlier than the latest open key (a lead or a pool list changed), joined `key`.
     event RequestJoined(uint256 indexed key, uint256 requestedKey);
     event CloseAcked(address indexed pool, uint256 indexed day, uint256 value);
     event CloseRejected(address indexed pool, uint256 indexed day, uint256 value);
@@ -272,6 +279,8 @@ abstract contract VaultBase {
         uint256 gotStock = stockAmount == 0 ? 0 : _pullStockDeposit(msg.sender, stockAmount);
         uint256 gotUsdc = usdcAmount == 0 ? 0 : _pull(usdc, msg.sender, usdcAmount);
         key = _openKey(_requestKey());
+        // a session whose deposits a pool's removal pays back takes no new one (only those made before are)
+        if (key <= refundThrough) revert RecoveryPending();
         Member storage m = _members[msg.sender];
         _book(m);
         if (m.depKey != 0 && m.depKey != key) revert PendingOtherDay();
@@ -414,8 +423,11 @@ abstract contract VaultBase {
         return _days[key];
     }
 
-    function openKeys() external view returns (uint256[] memory) {
-        return _open;
+    /// The open keys, oldest first.
+    function openKeys() external view returns (uint256[] memory ks) {
+        uint256 h = _head;
+        ks = new uint256[](_keys.length - h);
+        for (uint256 i = 0; i < ks.length; i++) ks[i] = _keys[h + i];
     }
 
     /// USDC the vault's books explain: min(ledger, balance).
@@ -463,9 +475,13 @@ abstract contract VaultBase {
         if (dk != 0) {
             Day storage d = _days[dk];
             if (d.priced) {
-                uint256 mu = m.depUsdc + _stockUsd(m.depStock, d.value, false);
-                sh = d.depUsd == 0 ? 0 : VaultMath.mulDiv(mu, d.sharesOut, d.depUsd);
-                m.shares += sh;
+                if (d.refunded != 0) {
+                    owed = m.depUsdc;
+                } else {
+                    uint256 mu = m.depUsdc + _stockUsd(m.depStock, d.value, false);
+                    sh = d.depUsd == 0 ? 0 : VaultMath.mulDiv(mu, d.sharesOut, d.depUsd);
+                    m.shares += sh;
+                }
                 m.depKey = 0;
                 m.depUsdc = 0;
                 m.depStock = 0;
@@ -475,74 +491,59 @@ abstract contract VaultBase {
         if (rk != 0) {
             Day storage d = _days[rk];
             if (d.priced) {
-                owed = d.redShares == 0 ? 0 : VaultMath.mulDiv(m.redShares, d.usdcOut, d.redShares);
-                m.owedUsdc += owed;
+                owed += d.redShares == 0 ? 0 : VaultMath.mulDiv(m.redShares, d.usdcOut, d.redShares);
                 m.redKey = 0;
                 m.redShares = 0;
             }
         }
+        m.owedUsdc += owed;
     }
 
-    /// The key a request for `key` is recorded under: `key` itself, or — when MAX_OPEN keys are already open (a
-    /// pool late or held for days) — the latest open key, which is then priced no earlier than `key`'s close.
-    /// A request is never refused for that, and is always priced at a close after it was made.
+    /// The key a request for `key` is recorded under: `key` itself (a new key at the end of the queue), or — if the
+    /// latest open key is later (a lead or the pool list changed) — that one, priced at a later close. Never another
+    /// key's close changes because of a request, and a request is never refused for the number of open keys.
     function _openKey(uint256 key) internal returns (uint256) {
         if (_days[key].priced) revert DayAlreadyPriced();
-        uint256 n = _open.length;
-        uint256 last;
-        for (uint256 i = 0; i < n; i++) {
-            uint256 k = _open[i];
-            if (k == key) return key;
-            if (k > last) last = k;
+        uint256 n = _keys.length;
+        if (n > _head) {
+            uint256 last = _keys[n - 1];
+            if (key == last) return key;
+            if (key < last) {
+                emit RequestJoined(last, key);
+                return last;
+            }
         }
-        if (n < MAX_OPEN) {
-            _open.push(key);
-            return key;
-        }
-        Day storage d = _days[last];
-        if (d.notBefore < key) d.notBefore = key;
-        emit RequestJoined(last, key);
-        return last;
+        _keys.push(key);
+        return key;
     }
 
-    /// The close an open key may be priced at, at the earliest: its own, or later if requests joined it.
-    function _due(uint256 k) internal view returns (uint256) {
-        uint256 nb = _days[k].notBefore;
-        return nb > k ? nb : k;
-    }
-
-    /// At least one open key priceable at the close of `key` (else NothingToClose): checked before a close reads
+    /// The oldest open key is priceable at the close of `key` (else NothingToClose): checked before a close reads
     /// anything else.
     function _requireDue(uint256 key) internal view {
-        uint256 n = _open.length;
-        for (uint256 i = 0; i < n; i++) {
-            if (_due(_open[i]) <= key) return;
-        }
-        revert NothingToClose();
+        uint256 h = _head;
+        if (h == _keys.length || _keys[h] > key) revert NothingToClose();
     }
 
-    /// Prices every open key ≤ c.key at once from the same pre-flow NAV (assets/liabilities rounded both ways).
+    /// Prices the open keys ≤ c.key (at most MAX_PRICE) at once from the same pre-flow NAV (assets/liabilities
+    /// rounded both ways).
     function _close(CloseIn memory c) internal {
         uint256 ts = totalShares;
         (uint256 nav, uint256 navHi) = VaultMath.navOf(c.aLo, c.aHi, c.lLo, c.lHi, ts);
         Sums memory s;
-        uint256 n = _open.length;
-        uint256 i = 0;
-        while (i < n) {
-            uint256 k = _open[i];
-            if (_due(k) > c.key) {
-                i++;
-                continue;
-            }
+        uint256 n = _keys.length;
+        uint256 h = _head;
+        while (h < n && s.n < MAX_PRICE) {
+            uint256 k = _keys[h];
+            if (k > c.key) break;
             _priceDay(k, c, nav, navHi, ts, s);
-            _open[i] = _open[n - 1];
-            _open.pop();
-            n--;
+            delete _keys[h];
+            h++;
         }
         if (s.n == 0) revert NothingToClose();
+        _head = h;
         totalShares = ts + s.minted - s.burned;
         queuedShares -= s.burned;
-        owedUsdc += s.owedAdd;
+        owedUsdc += s.owedAdd + s.refund;
         pendingUsdc -= s.depUsdc;
         pendingStock -= s.depStock;
         uint256 after_ = nav + s.depUsd - s.owedAdd;
@@ -558,7 +559,14 @@ abstract contract VaultBase {
 
     function _priceDay(uint256 k, CloseIn memory c, uint256 nav, uint256 navHi, uint256 ts, Sums memory s) internal {
         Day storage d = _days[k];
-        uint256 depUsd = d.depUsdc + _stockUsd(d.depStock, c.value, false);
+        uint256 depUsd;
+        if (k <= refundThrough) {
+            // pending when a pool holding the vault's assets was removed: paid back (StableVault: USDC only)
+            d.refunded = d.depUsdc;
+            s.refund += d.depUsdc;
+        } else {
+            depUsd = d.depUsdc + _stockUsd(d.depStock, c.value, false);
+        }
         uint256 so = VaultMath.sharesFor(depUsd, ts, navHi, _oneUsdc);
         uint256 uo = VaultMath.usdcFor(d.redShares, ts, nav);
         d.priced = true;
@@ -584,11 +592,10 @@ abstract contract VaultBase {
     /// (its pricing would otherwise slip to that day's close because of the request).
     function _noEarlierOpen(uint256 curKey, bool priceableNow, uint256 closeKey) internal view {
         if (!priceableNow) return;
-        uint256 n = _open.length;
-        for (uint256 i = 0; i < n; i++) {
-            uint256 k = _open[i];
-            if (k < curKey && _due(k) <= closeKey) revert EarlierDayOpen();
-        }
+        uint256 h = _head;
+        if (h == _keys.length) return;
+        uint256 k = _keys[h];
+        if (k < curKey && k <= closeKey) revert EarlierDayOpen();
     }
 
     /// A new turnover day starts at a settled close at least MIN_TURNOVER_GAP after the one the current day started
@@ -759,72 +766,101 @@ abstract contract VaultBase {
 
     // ----------------------------------------------------------------------------------------- close guard
 
-    /// Why the close of `p`'s settled day `ls` may not be priced now (0: it may), with its value and until when:
-    /// HELD_REJECTED (the admin or the pool's guardian rejected it: wait for the next close), HELD_TOO_SOON (the pool's
-    /// dispute window is below `minDisputeSecs`, or its proposal is younger than that), HELD_MOVED (more than
-    /// `maxMoveBps` from the value the vault last priced the pool at, not acknowledged, less than `closeDelaySecs`
-    /// after its proposal).
-    function _closeHold(SharePotPerp p, uint256 ls) internal view returns (uint8 why, uint256 v, uint256 until) {
-        return VaultPools.closeHold(p, ls, _guards[address(p)], maxMoveBps, closeDelaySecs, minDisputeSecs);
+    /// Why the close of `p`'s settled day `d` may not be priced or traded at now (0: it may), with its value and until
+    /// when (VaultPools.closeHold): 1 too soon after its proposal, 2 moved more than `maxMoveBps` from the reference
+    /// (the newest trusted close before it), 3 rejected, 4 the pool's dispute window is below `minDisputeSecs`.
+    function _closeHold(SharePotPerp p, uint256 d) internal view returns (uint8 why, uint256 v, uint256 until) {
+        return VaultPools.closeHold(p, d, _guards[address(p)], maxMoveBps, closeDelaySecs, minDisputeSecs);
     }
 
-    /// The value of `p`'s settled day `ls`, if the guard lets it be priced (else CloseHeld).
-    function _guarded(SharePotPerp p, uint256 ls) internal view returns (uint256) {
-        (uint8 why, uint256 v, uint256 until) = _closeHold(p, ls);
+    /// The value of `p`'s settled day `d`, if the guard lets it be used (else CloseHeld); the guard's stored
+    /// reference follows the pool on the way.
+    function _guarded(SharePotPerp p, uint256 d) internal returns (uint256 v) {
+        uint8 why;
+        uint256 until;
+        (why, v, until) = VaultPools.guard(p, d, _guards[address(p)], maxMoveBps, closeDelaySecs, minDisputeSecs);
         if (why != 0) revert CloseHeld(address(p), why, v, until);
-        return v;
+    }
+
+    /// Anyone (the keeper each run): the guard's stored reference of `p` becomes its newest trusted close (an
+    /// acknowledged one, or one at least `closeDelaySecs` old and not rejected), whatever the latest close's hold.
+    function _syncGuard(SharePotPerp p) internal {
+        uint256 d = _settledDay(p);
+        if (d != 0) VaultPools.guard(p, d, _guards[address(p)], maxMoveBps, closeDelaySecs, minDisputeSecs);
     }
 
     /// The pool's last settled value for a desk trade: 0 before any close; refused while that close is held.
-    function _tradeValue(SharePotPerp p) internal view returns (uint256) {
-        uint256 d = _lastSettled(p) - _skipRun(p);
+    function _tradeValue(SharePotPerp p) internal returns (uint256) {
+        uint256 d = _settledDay(p);
         return d == 0 ? 0 : _guarded(p, d);
     }
 
-    /// The admin accepts the pool's current close whatever its move (and lifts a rejection of it).
+    /// The admin accepts the pool's last settled close whatever its move or its dispute window (and lifts a
+    /// rejection of it): it is priced and traded at, and it becomes the guard's reference.
     function _ackClose(SharePotPerp p) internal {
         _onlyAdmin();
-        uint256 ls = _lastSettledDay(p);
+        uint256 d = _lastSettledClose(p);
         Guard storage g = _guards[address(p)];
-        g.acked = ls;
-        if (g.rejected == ls) g.rejected = 0;
-        emit CloseAcked(address(p), ls, _lastValue(p));
+        uint256 v = _lastValue(p);
+        g.acked = d;
+        if (g.rejected == d) g.rejected = 0;
+        g.ref = v;
+        g.refDay = d;
+        emit CloseAcked(address(p), d, v);
     }
 
-    /// The admin or the pool's guardian refuses to price at the pool's current close: the vault waits for the next.
+    /// The admin or the pool's guardian (not of a close the admin acknowledged) refuses the pool's last settled
+    /// close: nothing is priced or traded at it; the vault waits for the next.
     function _rejectClose(SharePotPerp p) internal {
-        if (msg.sender != admin && (msg.sender != p.guardian() || msg.sender == address(0))) revert NotGuardian();
-        uint256 ls = _lastSettledDay(p);
-        _guards[address(p)].rejected = ls;
-        emit CloseRejected(address(p), ls, _lastValue(p));
+        uint256 d = _lastSettledClose(p);
+        Guard storage g = _guards[address(p)];
+        if (msg.sender != admin && (msg.sender != p.guardian() || msg.sender == address(0) || g.acked == d)) {
+            revert NotGuardian();
+        }
+        g.rejected = d;
+        emit CloseRejected(address(p), d, _lastValue(p));
     }
 
-    /// The pool's last processed day, which must be a settlement.
+    /// The pool's last processed day, which must be a settlement (what a close prices at).
     function _lastSettledDay(SharePotPerp p) internal view returns (uint256 ls) {
         ls = _lastSettled(p);
         (SharePotPerp.EpochState st,) = _state(p, ls);
         if (ls == 0 || st != SharePotPerp.EpochState.Settled) revert NotLatestClose();
     }
 
-    /// The first reference of the close guard: the pool's last value when the vault takes its first deposit.
-    function _captureRef(SharePotPerp p) internal {
-        Guard storage g = _guards[address(p)];
-        if (g.ref == 0) g.ref = _lastValue(p);
+    /// The pool's last settled day, skips after it or not (what trades use, and what the admin and the guardian act
+    /// on); 0 before the first.
+    function _settledDay(SharePotPerp p) internal view returns (uint256) {
+        return _lastSettled(p) - _skipRun(p);
     }
 
-    /// The keeper alone enters (or exits) a pool at most once per perp day (each costs the pool's fee); the admin
-    /// is not limited.
-    function _onceADay(SharePotPerp p, uint256 day_, bool enter) internal {
+    function _lastSettledClose(SharePotPerp p) internal view returns (uint256 d) {
+        d = _settledDay(p);
+        if (d == 0) revert NotLatestClose();
+    }
+
+    /// A first reference of the close guard where it has none: the pool's last settled value (a pool's first
+    /// deposit or listing).
+    function _captureRef(SharePotPerp p) internal {
+        Guard storage g = _guards[address(p)];
+        if (g.ref == 0) {
+            g.ref = _lastValue(p);
+            g.refDay = _settledDay(p);
+        }
+    }
+
+    /// The keeper alone enters a pool at most once per perp day (each entry costs the pool's fee); the admin is not
+    /// limited. Exits are not limited (withdrawals may need a second one).
+    function _onceADay(SharePotPerp p, uint256 day_) internal {
         if (msg.sender == admin) return;
         Guard storage g = _guards[address(p)];
-        if ((enter ? g.enterDay : g.exitDay) == day_) revert OncePerDay();
-        if (enter) g.enterDay = day_;
-        else g.exitDay = day_;
+        if (g.enterDay == day_) revert OncePerDay();
+        g.enterDay = day_;
     }
 
     /// The cutoff of the pool's last settled day (skips do not count): the turnover day's clock.
     function _settledCutoff(SharePotPerp p) internal view returns (uint256) {
-        return _cutoff(p, _lastSettled(p) - _skipRun(p));
+        return _cutoff(p, _settledDay(p));
     }
 
     /// A SharePotPerp of version 2 or later (user lead, vault list).

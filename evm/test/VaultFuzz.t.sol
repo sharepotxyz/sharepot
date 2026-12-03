@@ -311,6 +311,13 @@ contract StableVaultFuzz is StableInvBase {
         uint256 own = st.stockHeld(address(pools[p]));
         if (need > own) need = own;
         if (need == 0) return;
-        deskSell(p, need, (need * v * USD + SCALE * TOK - 1) / (SCALE * TOK));
+        uint256 out = (need * v * USD + SCALE * TOK - 1) / (SCALE * TOK);
+        vm.prank(desk);
+        try st.deskSell(address(pools[p]), need, out) {} catch (bytes memory e) {
+            // a removed pool's close the guard holds (closeSession does not wait for it): the admin acknowledges it
+            assertEq(bytes4(e), CloseHeld.selector);
+            st.ackClose(address(pools[p]));
+            deskSell(p, need, out);
+        }
     }
 }

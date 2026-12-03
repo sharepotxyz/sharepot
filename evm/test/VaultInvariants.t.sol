@@ -197,6 +197,7 @@ contract StockHandler is HandlerBase {
             PerpExit[] memory xs = sv.exits();
             for (uint256 i = 0; i < xs.length; i++) try sv.perpClaim(xs[i].day) { _count("perpClaim"); } catch {}
         }
+        if (r % 4 != 0) sv.syncGuard(); // the keeper's run (never refused)
         _noOutflow(b0, "housekeeping moved vault tokens out");
         if (r % 3 != 0) this.closeDay();
     }
@@ -534,6 +535,7 @@ contract StableHandler is HandlerBase {
                 PerpExit[] memory xs = st.exits(address(pools[i]));
                 for (uint256 j = 0; j < xs.length; j++) try st.perpClaim(address(pools[i]), xs[j].day) { _count("perpClaim"); } catch {}
             }
+            if (ri % 4 != 0) st.syncGuard(address(pools[i])); // the keeper's run (never refused)
         }
         _noOutflow(b0, "housekeeping moved vault tokens out");
         if (r % 3 != 0) this.closeSession();
@@ -551,10 +553,12 @@ contract StableHandler is HandlerBase {
         address a = actors[who % 4];
         u = bound(u, 0, 50_000 * USD);
         uint256[4] memory b0 = _bal();
+        bool recovering = st.recoveryPending();
         vm.prank(a);
         try st.deposit(u, 0) returns (uint256 key) {
             _count("deposit");
             lastRequestAt[key] = vm.getBlockTimestamp();
+            if (recovering) _fail("a deposit taken while a removed pool is recovered");
         } catch (bytes memory e) {
             _checkRevert(e);
         }
@@ -683,10 +687,56 @@ contract StableHandler is HandlerBase {
         else if (op < 83) this.perpClaim(a, b);
         else if (op < 86) this.outsiderClaim(a, b);
         else if (op < 88) this.gift(a, b, c);
-        else if (op < 94) this.poolUser(a, b, c, op);
-        else if (op < 95) _guardAct(st, address(pools[a % 3]), b, true);
+        else if (op < 93) this.poolUser(a, b, c, op);
+        else if (op < 94) {
+            if (c % 2 == 0) this.adminRemove(a);
+            else this.poolUser(a, b, c, op);
+        } else if (op < 95) {
+            if (c % 3 == 0) this.adminAbandon(a);
+            else _guardAct(st, address(pools[a % 3]), b, true);
+        }
         else if (op < 98) this.settleOne(a, b);
         else this.attacker(a, b);
+    }
+
+    /// The latest open session when the admin last removed a pool (refunds never reach beyond it).
+    uint256 public lastRemovalKey;
+
+    /// The admin removes a pool (one stays listed): it is written off, deposits pending then are paid back, deposits
+    /// wait for its recovery; the keeper + desk keep recovering it (hedgeExit, deskSell accept a removed pool).
+    function adminRemove(uint256 i) external {
+        uint256 listed;
+        for (uint256 k = 0; k < 3; k++) if (!st.poolAt(k).removed) listed++;
+        if (listed < 2) return;
+        uint256[4] memory b0 = _bal();
+        uint256[] memory ks = st.openKeys();
+        vm.prank(vaultAdmin);
+        try st.removePool(address(pools[i % 3])) {
+            _count("removePool");
+            if (ks.length != 0) lastRemovalKey = ks[ks.length - 1];
+        } catch (bytes memory e) {
+            _checkRevert(e);
+        }
+        _noOutflow(b0, "removePool moved vault tokens");
+    }
+
+    /// The admin gives a removed pool up (deposits are taken again).
+    function adminAbandon(uint256 i) external {
+        for (uint256 k = 0; k < 3; k++) {
+            StableVault.PoolInfo memory pi = st.poolAt((i + k) % 3);
+            if (pi.removed && !pi.abandoned) {
+                i = (i + k) % 3;
+                break;
+            }
+        }
+        uint256[4] memory b0 = _bal();
+        vm.prank(vaultAdmin);
+        try st.abandonPool(address(pools[i % 3])) {
+            _count("abandonPool");
+        } catch (bytes memory e) {
+            _checkRevert(e);
+        }
+        _noOutflow(b0, "abandonPool moved vault tokens");
     }
 
     function _hedgeBuy(uint256 i, uint256 u, uint256 g, uint256 lv) internal {
@@ -950,6 +1000,8 @@ abstract contract StableInvBase is VaultFixture {
                 VaultBase.Day memory d = st.day(m.redKey);
                 if (d.priced && d.redShares != 0) s += m.redShares * d.usdcOut / d.redShares;
             }
+            // a deposit paid back (pending when a pool holding the vault's assets was removed)
+            if (m.depKey != 0 && st.day(m.depKey).refunded != 0) s += m.depUsdc;
         }
         assertLe(s, st.owedUsdc());
     }
@@ -964,7 +1016,7 @@ abstract contract StableInvBase is VaultFixture {
             if (m.depKey != 0) {
                 VaultBase.Day memory d = st.day(m.depKey);
                 if (d.priced && d.depUsd != 0) s += m.depUsdc * d.sharesOut / d.depUsd;
-                else pu += m.depUsdc;
+                else if (!d.priced) pu += m.depUsdc;
             }
             if (m.redKey != 0 && !st.day(m.redKey).priced) q += m.redShares;
         }
@@ -977,6 +1029,19 @@ abstract contract StableInvBase is VaultFixture {
     function check_drainBound() public view {
         uint256 b = st.tradeBoundBps();
         assertLe(h.deskGain(), int256(h.notional() * b / (10_000 - b) + h.trades() * 2 + 1));
+    }
+
+    /// Only a removed pool has a recovery target; while one is being recovered no deposit is taken, and the sessions
+    /// a removal pays back are ones opened before it (no later deposit is paid back instead of priced).
+    function check_recoveryTarget() public view {
+        for (uint256 i = 0; i < 3; i++) {
+            StableVault.PoolInfo memory pi = st.poolAt(i);
+            if (!pi.removed) {
+                assertEq(pi.recoverShares, 0);
+                assertFalse(pi.fillPending);
+            }
+        }
+        assertLe(st.refundThrough(), h.lastRemovalKey());
     }
 }
 
@@ -1021,5 +1086,9 @@ contract StableVaultInvariants is StableInvBase {
 
     function invariant_drainBound() public view {
         check_drainBound();
+    }
+
+    function invariant_recoveryTarget() public view {
+        check_recoveryTarget();
     }
 }

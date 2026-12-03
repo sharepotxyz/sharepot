@@ -280,30 +280,28 @@ contract StockVaultTest is VaultFixture {
         assertEq(sv.day(2).pricedAt, 3);
     }
 
-    /// Audit (Base, reliability #1): a pool late for days used to fill the four open keys and refuse every request
-    /// (TooManyOpenDays). Now a request joins the latest open key, which is then priced no earlier than the request's
-    /// own day: never refused, never priced at a close known when it was made.
-    function test_fullOpenKeys_joinTheLatest_pricedNoEarlierThanTheRequest() public {
+    /// Audit (Base, reliability #1) and fix review C1: a pool late for days used to fill the four open keys and
+    /// refuse every request (TooManyOpenDays); then requests joined the latest key and pushed its close (a free
+    /// re-roll of a known close). Now every day keeps its own key in a queue: never refused, each priced at its own
+    /// close at the earliest.
+    function test_openKeysQueue_eachDayKeepsItsOwnClose() public {
         opened();
-        address[4] memory us = [alice, bob, carol, mallory];
-        for (uint256 d = 2; d <= 5; d++) {
+        address[5] memory us = [alice, bob, carol, mallory, p1];
+        for (uint256 d = 2; d <= 6; d++) {
             atMember(d);
-            dep(sv, us[d - 2], 10 * USD, 0); // the pool settles none of these days in time
+            assertEq(dep(sv, us[d - 2], 10 * USD, 0), d); // the pool settles none of these days in time
         }
-        atMember(6);
-        vm.expectEmit(true, false, false, true, address(sv));
-        emit VaultBase.RequestJoined(5, 6);
-        assertEq(dep(sv, p1, 10 * USD, 0), 5); // joins day 5, priced no earlier than day 6
-        assertEq(sv.day(5).notBefore, 6);
-        // the late days settle: day 5's close was already known when p1 asked, so day 5 is not priced at it
-        for (uint256 d = 2; d <= 5; d++) settle(0, d, val(100));
-        sv.closeDay();
-        assertTrue(sv.day(4).priced);
-        assertFalse(sv.day(5).priced);
+        assertEq(sv.openKeys().length, 5);
+        // the late days settle one by one; each close prices its own day
+        for (uint256 d = 2; d <= 5; d++) {
+            settle(0, d, val(100));
+            sv.closeDay();
+            assertEq(sv.day(d).pricedAt, d);
+        }
         assertEq(sv.openKeys().length, 1);
         settle(0, 6, val(100));
         sv.closeDay();
-        assertEq(sv.day(5).pricedAt, 6);
+        assertEq(sv.day(6).pricedAt, 6);
         assertEq(sharesOf(sv, p1), 10 * USD * 1e6);
         assertEq(sharesOf(sv, mallory), 10 * USD * 1e6);
     }
