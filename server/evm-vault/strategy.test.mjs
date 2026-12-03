@@ -71,3 +71,17 @@ test("settings: the Solana keeper's names and defaults, ETH instead of SOL, the 
   assert.ok(bad.errors.some((e) => /VAULT_STREEK is not a setting/.test(e)) && bad.errors.some((e) => /VAULT_CU_PRICE is not a setting/.test(e)));
   assert.ok(parseConfig({ EVM_CHAIN: "base-sepolia" }).errors.some((e) => /CLUSTER=\(unset\)/.test(e)), "an unset CLUSTER would label Base alerts as devnet");
 });
+
+test("the close guard, mirrored (VaultPools.closeHold): rejected, too soon, moved until acked or the delay, else priced", () => {
+  const base = { day: 7, epoch: { proposedAt: 1000, value: 13_000_000_000n }, disputeWindowSecs: 21_600, maxMoveBps: 2500, closeDelaySecs: 86_400, minDisputeSecs: 3600 };
+  const g = (o = {}) => ({ ref: 10_000_000_000n, acked: 0, rejected: 0, enterDay: 0, exitDay: 0, ...o });
+  assert.deepEqual(K.closeHold({ ...base, guard: g({ rejected: 7 }), now: 99_999 }), { why: 3, value: 13_000_000_000n, until: 0 });
+  assert.equal(K.closeHold({ ...base, guard: g(), now: 1000 + 3599 }).why, 1, "a proposal younger than the floor");
+  assert.equal(K.closeHold({ ...base, guard: g(), disputeWindowSecs: 60, now: 50_000 }).why, 1, "a pool whose dispute window is under the floor");
+  assert.deepEqual(K.closeHold({ ...base, guard: g(), now: 5000 }), { why: 2, value: 13_000_000_000n, until: 87_400 }, "+30 % from the reference: held for a day");
+  assert.equal(K.closeHold({ ...base, guard: g(), now: 87_400 }).why, 0, "priced after the delay");
+  assert.equal(K.closeHold({ ...base, guard: g({ acked: 7 }), now: 5000 }).why, 0, "or once acked");
+  assert.equal(K.closeHold({ ...base, guard: g({ ref: 12_000_000_000n }), now: 5000 }).why, 0, "within 25 %");
+  assert.equal(K.closeHold({ ...base, guard: g({ ref: 0n }), now: 5000 }).why, 0, "no reference yet");
+  assert.equal(K.dueOf(5, { notBefore: 9 }), 9); assert.equal(K.dueOf(5, { notBefore: 0 }), 5);
+});

@@ -333,6 +333,13 @@ function keeperHealth() {
   const kind = typeof s?.error === "string" ? (KINDS.has(s.error) ? s.error : "error") : null;
   const insolvent = Array.isArray(s?.insolvent) ? s.insolvent.filter((x) => typeof x === "string" && /^(stable|stock [A-Z]{1,6})$/.test(x)) : [];
   const sessionsBlocked = s?.sessions?.blocked === true, stuckTx = Array.isArray(s?.stuckTx) ? s.stuckTx.length : 0;
+  // closes the vaults' guard holds (evm/VAULT-SPEC.md §3b), the stable vault's waiting sessions, a removed pool's recovery
+  const num = (x) => (Number.isFinite(Number(x)) ? Number(x) : null);
+  const held = (Array.isArray(s?.held) ? s.held : []).filter((h) => h && /^(stable|stock)$/.test(h.vault) && /^[A-Za-z0-9 .x-]{1,20}$/.test(String(h.symbol ?? ""))).slice(0, 20)
+    .map((h) => ({ vault: h.vault, symbol: String(h.symbol), day: num(h.day), reason: ["too soon", "moved", "rejected"].includes(h.reason) ? h.reason : "held", until: num(h.until) }));
+  const w = s?.sessions && typeof s.sessions === "object" ? s.sessions : null;
+  const waiting = w ? { open: num(w.open), pool: /^0x[0-9a-fA-F]{40}$/.test(w.pool ?? "") ? w.pool : null, symbol: typeof w.symbol === "string" ? w.symbol.slice(0, 20) : null, why: num(w.why), oldestKey: num(w.oldestKey), lateSecs: num(w.lateSecs) } : null;
+  const recoveryPending = s?.recovery?.pending === true;
   return LIVE.filter((S) => S.pool.stockVault).map((S) => {
     const p = s?.pools?.[S.pool.address.toLowerCase()], last = gap(p?.lastGap);
     const missed = last?.result === "missed" && Number(last.cutoff) > now - 86_400;
@@ -340,10 +347,10 @@ function keeperHealth() {
       failingSince: Number(s?.failingSince) || null, failing: !!s?.failingSince && now - Number(s.failingSince) >= 1800, error: kind,
       keeperEth: eth(s?.keeper), keeperEthLow: !!s?.keeper?.low, keeperEthUnknown: !s?.keeper || s.keeper.unknown === true || eth(s?.keeper) == null,
       deskEth: eth(s?.desk), deskEthLow: !!s?.desk?.low, deskEthUnknown: !s?.desk || s.desk.unknown === true || eth(s?.desk) == null,
-      missed, insolvent, sessionsBlocked, stuckTx, gap: gap(p?.gap), lastGap: last };
+      missed, insolvent, sessionsBlocked, stuckTx, heldCloses: held, waiting, recoveryPending, gap: gap(p?.gap), lastGap: last };
     // what makes the site's `ok` false (audit 2026-12-03 R11): stale, failing, a gap missed in the last day, the keeper's or
     // the desk's ETH low or unknown, an insolvent vault, the stable vault's sessions blocked by a late pool, a stuck transaction
-    h.bad = h.stale || h.failing || missed || h.keeperEthLow || h.deskEthLow || h.keeperEthUnknown || h.deskEthUnknown || insolvent.length > 0 || sessionsBlocked || stuckTx > 0;
+    h.bad = h.stale || h.failing || missed || h.keeperEthLow || h.deskEthLow || h.keeperEthUnknown || h.deskEthUnknown || insolvent.length > 0 || sessionsBlocked || stuckTx > 0 || held.length > 0;
     return h;
   });
 }

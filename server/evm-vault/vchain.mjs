@@ -45,11 +45,11 @@ const all = (label, fns) => withRetry(() => Promise.all(fns.map((f) => f())), 4,
 /** A version 2 pool as the keeper needs it (one batched read). */
 export async function readPool(pool) {
   const a = pool.address, r = (fn, args) => () => read(a, perpAbi, fn, args);
-  const [lastScheduled, lastSettled, lastValue, skipRun, userLeadSecs, feeBps, fundingBps, hedgeTier, treasury, openEpoch, n, vaults] = await all(`${pool.label} state`,
-    ["lastScheduled", "lastSettled", "lastValue", "skipRun", "userLeadSecs", "feeBps", "fundingBps", "hedgeTier", "treasury", "openEpoch", "tierCount", "vaults"].map((f) => r(f)));
+  const [lastScheduled, lastSettled, lastValue, skipRun, userLeadSecs, feeBps, fundingBps, hedgeTier, treasury, openEpoch, n, vaults, disputeWindowSecs, guardian] = await all(`${pool.label} state`,
+    ["lastScheduled", "lastSettled", "lastValue", "skipRun", "userLeadSecs", "feeBps", "fundingBps", "hedgeTier", "treasury", "openEpoch", "tierCount", "vaults", "disputeWindowSecs", "guardian"].map((f) => r(f)));
   const tiers = await all(`${pool.label} tiers`, [...Array(Number(n)).keys()].map((i) => r("tierInfo", [i])));
   return { address: a, symbol: pool.symbol, lastScheduled: Number(lastScheduled), lastSettled: Number(lastSettled), lastValue, skipRun: Number(skipRun), userLeadSecs: Number(userLeadSecs),
-    feeBps: Number(feeBps), fundingBps: Number(fundingBps), hedgeTier: Number(hedgeTier), treasury, openEpoch: Number(openEpoch), vaults,
+    feeBps: Number(feeBps), fundingBps: Number(fundingBps), hedgeTier: Number(hedgeTier), treasury, openEpoch: Number(openEpoch), vaults, disputeWindowSecs: Number(disputeWindowSecs), guardian,
     tiers: tiers.map((t) => ({ c: Number(t.c), isLong: t.isLong, gen: Number(t.gen), held: t.held, shares: t.shares })) };
 }
 /** Epochs of `days` (one batch): Map(day → { day, cutoff, state, proposedAt, value, rolledTo }). */
@@ -82,9 +82,14 @@ export async function filledOn(day, epoch) {
 
 // ---------------------------------------------------------------- the vaults
 const COMMON = ["admin", "keeper", "desk", "paused", "tradeBoundBps", "exposureSlackBps", "turnoverBps", "totalShares", "queuedShares", "pendingUsdc", "pendingStock", "owedUsdc",
-  "usdcLedger", "lastNav", "lastPricedKey", "flowLeft", "turnoverKey", "turnoverUsed", "usdcHeld", "ownUsdc", "navNow", "turnoverRoom", "openKeys", "usdcDecimals"];
-const N = new Set(["tradeBoundBps", "exposureSlackBps", "turnoverBps", "usdcDecimals"]);
-const normDay = (d) => ({ depUsdc: d.depUsdc, depStock: d.depStock, redShares: d.redShares, priced: d.priced, value: d.value, depUsd: d.depUsd, sharesOut: d.sharesOut, usdcOut: d.usdcOut, nav: d.nav, navHi: d.navHi, totalShares: d.totalShares, pricedAt: d.pricedAt });
+  "usdcLedger", "lastNav", "lastPricedKey", "flowLeft", "turnoverKey", "turnoverUsed", "usdcHeld", "ownUsdc", "navNow", "turnoverRoom", "openKeys", "usdcDecimals",
+  "maxMoveBps", "closeDelaySecs", "minDisputeSecs"];
+const N = new Set(["tradeBoundBps", "exposureSlackBps", "turnoverBps", "usdcDecimals", "maxMoveBps", "closeDelaySecs", "minDisputeSecs"]);
+// notBefore: a key a later request joined is priced no earlier than that request's own key (evm/VAULT-SPEC.md §3)
+const normDay = (d) => ({ depUsdc: d.depUsdc, depStock: d.depStock, redShares: d.redShares, priced: d.priced, value: d.value, depUsd: d.depUsd, sharesOut: d.sharesOut, usdcOut: d.usdcOut, nav: d.nav, navHi: d.navHi, totalShares: d.totalShares, pricedAt: d.pricedAt, notBefore: Number(d.notBefore ?? 0) });
+/** The close guard's state of a vault in one pool (§3b): its reference value, the pool day acked / rejected, the perp
+ *  days of the keeper's last entry / exit there (once a day each). */
+const normGuard = (g) => ({ ref: g.ref, acked: Number(g.acked), rejected: Number(g.rejected), enterDay: Number(g.enterDay), exitDay: Number(g.exitDay) });
 const normExit = (x) => ({ day: Number(x.day), red: x.red, redGen: Number(x.redGen), exempt: x.exempt });
 const normPos = (p) => ({ tokLo: p.tokLo, tokHi: p.tokHi, unfilled: p.unfilled });
 async function common(address, abi, label) {
@@ -99,23 +104,27 @@ async function common(address, abi, label) {
 /** A pool's StockVault: every view the keeper uses, plus its open days. */
 export async function readStockVault(address, pool) {
   const v = await common(address, stockVaultAbi, `${pool.symbol} stock`);
-  const [tier, valueScale, stockLedger, stockHeld, ownStock, position, exits] = await all(`${pool.symbol} stock vault`,
-    ["tier", "valueScale", "stockLedger", "stockHeld", "ownStock", "position", "exits"].map((f) => () => read(address, stockVaultAbi, f)));
+  const [tier, valueScale, stockLedger, stockHeld, ownStock, position, exits, guard] = await all(`${pool.symbol} stock vault`,
+    [...["tier", "valueScale", "stockLedger", "stockHeld", "ownStock", "position", "exits"].map((f) => () => read(address, stockVaultAbi, f)), () => read(address, stockVaultAbi, "guard", [pool.address])]);
   const stockDecimals = Number(await withRetry(() => read(pool.token, tokenAbi, "decimals"), 4, "stock decimals"));
-  return { ...v, kind: STOCK, symbol: pool.symbol, pool: pool.address, token: pool.token, tier: Number(tier), valueScale, stockDecimals, stockLedger, stockHeld, ownStock, position: normPos(position), exits: exits.map(normExit) };
+  return { ...v, kind: STOCK, symbol: pool.symbol, pool: pool.address, token: pool.token, tier: Number(tier), valueScale, stockDecimals, stockLedger, stockHeld, ownStock, position: normPos(position), exits: exits.map(normExit), guard: normGuard(guard) };
 }
 /** The StableVault: every view the keeper uses, its listed pools (each with its hedge position, exits and loose stock). */
 export async function readStableVault(address = STABLE_VAULT) {
   const v = await common(address, stableVaultAbi, "stable");
-  const [n, cc, memberLead] = await all("stable vault", ["poolCount", "commonClose", "memberLead"].map((f) => () => read(address, stableVaultAbi, f)));
+  const [n, cc, memberLead, waiting, recoveryPending] = await all("stable vault", ["poolCount", "commonClose", "memberLead", "waiting", "recoveryPending"].map((f) => () => read(address, stableVaultAbi, f)));
   const infos = await all("stable pools", [...Array(Number(n)).keys()].map((i) => () => read(address, stableVaultAbi, "poolAt", [BigInt(i)])));
   const pools = await Promise.all(infos.map(async (pi) => {
-    const [position, exits, stockHeld, dec] = await all("stable pool", [() => read(address, stableVaultAbi, "position", [pi.perp]), () => read(address, stableVaultAbi, "exits", [pi.perp]),
-      () => read(address, stableVaultAbi, "stockHeld", [pi.perp]), () => read(pi.stock, tokenAbi, "decimals")]);
-    return { perp: pi.perp, stock: pi.stock, tier: Number(pi.tier), removed: pi.removed, valueScale: pi.valueScale, stockDecimals: Number(dec), stockLedger: pi.stockLedger,
-      stockHeld, position: normPos(position), exits: exits.map(normExit) };
+    const [position, exits, stockHeld, dec, guard] = await all("stable pool", [() => read(address, stableVaultAbi, "position", [pi.perp]), () => read(address, stableVaultAbi, "exits", [pi.perp]),
+      () => read(address, stableVaultAbi, "stockHeld", [pi.perp]), () => read(pi.stock, tokenAbi, "decimals"), () => read(address, stableVaultAbi, "guard", [pi.perp])]);
+    return { perp: pi.perp, stock: pi.stock, tier: Number(pi.tier), removed: pi.removed, abandoned: pi.abandoned, valueScale: pi.valueScale, stockDecimals: Number(dec), stockLedger: pi.stockLedger,
+      stockHeld, position: normPos(position), exits: exits.map(normExit), guard: normGuard(guard) };
   }));
-  return { ...v, kind: STABLE, pools, commonClose: { ok: cc[0], S: Number(cc[1]) }, memberLead: Number(memberLead) };
+  const ZERO = "0x0000000000000000000000000000000000000000";
+  return { ...v, kind: STABLE, pools, commonClose: { ok: cc[0], S: Number(cc[1]) }, memberLead: Number(memberLead),
+    // what holds its sessions up (why: 1–3 that pool's close is held by the guard, 4 its last day is not a settlement,
+    // 5 it is behind the others), and whether a removed pool still holds anything (deposits refused meanwhile)
+    waiting: { sessions: Number(waiting[0]), pool: waiting[1] === ZERO ? null : waiting[1], why: Number(waiting[2]) }, recoveryPending };
 }
 /** The member record of `who` in a vault, as stored (pending fields as of the last booking). */
 export async function readMember(vault, who, kind = STOCK) {

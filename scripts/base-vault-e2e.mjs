@@ -15,7 +15,8 @@ const DIR = process.env.E2E_DIR, RPC = process.env.E2E_RPC, PORT = Number(proces
 const SITE = `http://127.0.0.1:${PORT}`;
 // the contracts' Foundry project (E2E_EVM_DIR: another checkout of evm/, e.g. a commit's, while evm/ is being changed)
 const EVM = process.env.E2E_EVM_DIR ?? path.join(REPO, "evm");
-const DAY = 6 * 3600, LEAD = 1200, MARGIN = 120, DISPUTE = 60, PROPOSE_DELAY = 60;
+// the vaults price no close under a 1 h dispute window or younger than 1 h (the close guard): the pools use 1 h here
+const DAY = 6 * 3600, LEAD = 1200, MARGIN = 120, DISPUTE = 3600, PROPOSE_DELAY = 60;
 const ONE = 100_000_000n, USD = 1_000_000n;
 const MN = "test test test test test test test test test test test junk";
 const t0 = Date.now(), log = (...a) => console.log(`[e2e +${Math.round((Date.now() - t0) / 1000)}s]`, ...a);
@@ -81,6 +82,7 @@ const keeper = (mode = "run") => runOnce("keeper", ["server/evm-vault/keeper.mjs
 const restock = () => runOnce("restock", ["server/evm-vault/desk-restock.mjs"], { RESTOCK_KEY_FILE: keyFile("seed"), VAULT_DESK_KEY_FILE: keyFile("desk"), RESTOCK_STATE: path.join(DIR, "restock.json") });
 const init = (args) => runOnce("init", ["scripts/base-vault-init.mjs", ...args]);
 const keeperAlerts = () => { try { return fs.readFileSync(alertsFile, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; } };
+let alertsMark = 0;
 const api = async (p) => { const r = await fetch(SITE + p); return { status: r.status, headers: r.headers, body: await r.json().catch(() => null), text: null }; };
 
 // the deploy as on Base Sepolia: the deployer's key reaches forge as an encrypted keystore (init keystore), never on its
@@ -315,10 +317,54 @@ async function main() {
   check("API answers: default-src 'none'", /default-src 'none'/.test(ah ?? ""), ah);
   check("the retired pool's days are still served by address", (await api(`/api/days?pool=${v1}`)).body?.retired === true);
 
+  // ---------------------------------------------------------------- day 6: a close the guard holds, a pool behind the others
+  // carol joins the stable vault, bob adds to META's stock vault; then the pool's guardian rejects TSLA's day-6 proposal
+  // (the pool proposes again) and, once META's day 6 has settled, rejects that close for META's stock vault
+  await member(A.carol, STABLE, stableAbi, 500n * USD);
+  await member(A.bob, sv("META"), stockAbi, 500n * USD);
+  await warp(C(6) + PROPOSE_DELAY + 1); job();
+  await tx(A.guardian, pools.TSLA.pool, perpAbi, "reject", [6n]);
+  await warp(C(6) + PROPOSE_DELAY + DISPUTE + 120); const b6 = job();
+  check("day 6: NVDA and META settle; TSLA's rejected proposal is proposed again", /META\][^\n]*day 6 \(2030-01-07\) settled/.test(b6.text) && /TSLA\][^\n]*day 6 \(2030-01-07\) proposed/.test(b6.text), b6.text.slice(-700));
+  await tx(A.guardian, sv("META"), stockAbi, "rejectClose", []);
+  alertsMark = keeperAlerts().length;
+  let k6 = keeper(); restock();
+  const heldA = keeperAlerts().slice(alertsMark).find((a) => /the stock vault's close of day 6 is held \(rejected\)/.test(a.title));
+  check("a rejected close is held, not priced: META's stock vault does not price bob's day-6 deposit, and the keeper alerts with the admin's ack command (not a failure)",
+    !(await read(sv("META"), stockAbi, "day", [6n])).priced && heldA && /close ack META --vault stock/.test(heldA.body) && /close held/.test(k6.text) && k6.code === 0, `${heldA?.body?.slice(0, 300)} | ${k6.text.split("\n").filter((l) => /META|FAILED/.test(l)).slice(-4).join(" | ").slice(0, 500)}`);
+  check("the stable vault's session waits on TSLA (behind the others): carol's deposit is not priced yet", !(await read(STABLE, stableAbi, "day", [BigInt(C(6))])).priced && /sessions wait: TSLA/.test(k6.text), k6.text.split("\n").filter((l) => /stable/.test(l)).slice(-3).join(" | ").slice(0, 400));
+  const h6 = await (async () => { for (let i = 0; i < 40; i++) { const x = (await api("/api/health")).body; if (x?.vaultKeeper?.[0]?.heldCloses?.length) return x; await sleep(250); } return (await api("/api/health")).body; })();
+  check("health: the held close and the waiting session show, and ok is false", h6.ok === false && h6.vaultKeeper[0].heldCloses.some((x) => x.vault === "stock" && x.symbol === "META" && x.reason === "rejected") && h6.vaultKeeper[0].waiting?.symbol === "TSLA",
+    JSON.stringify(h6.vaultKeeper?.[0]).slice(0, 600));
+  const ack = init(["close", "ack", "META", "--vault", "stock", "--admin-key", keyFile("poolAdmin"), "--yes"]);
+  k6 = keeper(); restock();
+  check("the admin acks it (base-vault-init.mjs close ack): the keeper prices bob's day-6 deposit at that close", ack.code === 0 && /sent: ackClose/.test(ack.text) && (await read(sv("META"), stockAbi, "day", [6n])).priced, ack.text.slice(-400));
+  const tslaProposed = Number((await read(pools.TSLA.pool, perpAbi, "epochs", [6n]))[2]);
+  await warp(tslaProposed + DISPUTE + 60); job();
+  k6 = keeper(); restock();
+  check("once TSLA settles day 6 the stable vault prices carol's session", (await read(STABLE, stableAbi, "day", [BigInt(C(6))])).priced && /priced session/.test(k6.text), k6.text.slice(-500));
+
+  // ---------------------------------------------------------------- day 7: the admin removes NVDA from the stable vault
+  await tx(A.poolAdmin, STABLE, stableAbi, "removePool", [pools.NVDA.pool]);
+  const nvdaShares = await read(pools.NVDA.pool, perpAbi, "sharesOf", [STABLE, 1]);
+  check("removePool: deposits into the stable vault are refused while NVDA still holds its hedge shares (RecoveryPending)", nvdaShares > 0n && (await read(STABLE, stableAbi, "recoveryPending")) === true &&
+    (await refused(A.carol, STABLE, stableAbi, "deposit", [1_000_000n, 0n])) === "RecoveryPending", `${nvdaShares} shares`);
+  let k7 = keeper(); restock();
+  check("the keeper recovers the removed pool: asks every share out (the desk sending the keeper's HedgeExit) and says deposits are refused meanwhile",
+    (await read(STABLE, stableAbi, "exits", [pools.NVDA.pool])).length === 1 && /asked to exit all its \d+ shares of the removed pool/.test(k7.text) && keeperAlerts().some((a) => /deposits into the stable vault are refused/.test(a.title)), k7.text.split("\n").filter((l) => /removed|NVDA/.test(l)).slice(-4).join(" | ").slice(0, 600));
+  const d7 = await settleDay(7);
+  k7 = keeper(); restock();
+  await tx(A.carol, USDC, mockAbi, "mint", [A.carol.address, USD]); await tx(A.carol, USDC, mockAbi, "approve", [STABLE, USD]);
+  check("after the close: its exit claimed, its stock sold back to USDC by the desk; nothing left, deposits reopen", (await read(STABLE, stableAbi, "recoveryPending")) === false && (await read(STABLE, stableAbi, "stockHeld", [pools.NVDA.pool])) === 0n &&
+    /recovered: nothing of the vault is left in NVDA/.test(d7.k.text + k7.text) && (await refused(A.carol, STABLE, stableAbi, "deposit", [1_000_000n, 0n])) === "accepted", (d7.k.text + k7.text).split("\n").filter((l) => /NVDA|removed/.test(l)).slice(-6).join(" | ").slice(0, 700));
+  const h7 = await (async () => { for (let i = 0; i < 40; i++) { const x = (await api("/api/health")).body; if (x?.ok) return x; await sleep(250); } return (await api("/api/health")).body; })();
+  check("health is ok again: nothing held, no session waiting, no recovery pending", h7.ok === true && !h7.vaultKeeper[0].heldCloses.length && !h7.vaultKeeper[0].recoveryPending, JSON.stringify(h7.vaultKeeper?.[0]).slice(0, 500));
+
   // ---------------------------------------------------------------- the keeper's own record
   const klog = fs.readFileSync(path.join(DIR, "keeper.log"), "utf8");
-  const bad = keeperAlerts().filter((a) => !/does not fit the day's limit/.test(a.title));
-  check("the keeper raised no alert (no failure, no missed gap, no stale publish, nothing stuck)", bad.length === 0, bad.map((a) => a.title).join(" | ").slice(0, 600));
+  // the alerts this scenario called for: a held close, the removed pool's recovery and its end, a trade over the cap
+  const bad = keeperAlerts().filter((a) => !/does not fit the day's limit|close of day 6 is held|deposits into the stable vault are refused|removed pool NVDA is recovered/.test(a.title));
+  check("the keeper raised no other alert (no failure, no missed gap, no stale publish, nothing stuck)", bad.length === 0, bad.map((a) => a.title).join(" | ").slice(0, 600));
   check("no keeper run failed", !/FAILED/.test(klog), klog.split("\n").filter((l) => /FAILED/.test(l)).slice(0, 3).join(" | "));
 }
 

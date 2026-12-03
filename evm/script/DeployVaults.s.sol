@@ -12,7 +12,8 @@ import {IERC20V} from "../src/VaultBase.sol";
 /// one StockVault per pool, ONE StableVault for all three (every pool's treasury), roles and the user lead
 /// (evm/VAULT-SPEC.md "Deployment"). The old pools are not touched (the site shows them as retired). NOT RUN here.
 ///
-///   forge script script/DeployVaults.s.sol --rpc-url https://sepolia.base.org --broadcast --private-key …
+///   forge script script/DeployVaults.s.sol --rpc-url https://sepolia.base.org --broadcast --keystore <file> --password-file <file> --sender <deployer>
+///   (never a private key on a command line: every local user can read it; deploy/base-vault.md step 2 makes the keystore)
 ///
 /// Environment:
 ///   OPERATOR, KEEPER, DESK   addresses (required; KEEPER ≠ DESK: two keys, two hosts)

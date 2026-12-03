@@ -124,3 +124,28 @@ export function stableCapOf({ hold, keepUsd, heldUsd, room, value, m }) {
   if (room >= 0n) return hold + tokensOfUsd(room, value, m, false);
   return heldUsd > 0n ? (hold * keepUsd) / heldUsd : 0n;
 }
+
+// ---------------------------------------------------------------- the close guard (evm/VAULT-SPEC.md §3b)
+export const HELD_REASONS = Object.freeze({ 1: "too soon", 2: "moved", 3: "rejected" });
+/**
+ * VaultPools.closeHold, mirrored: why a vault may not price (or trade, or size an entry at) the pool's settled day
+ * `day` now — 0: it may; 3 rejected (by the admin or the pool's guardian: the vault waits for the next close; an ack
+ * lifts it); 1 too soon (the pool's dispute window is below `minDisputeSecs`, or the proposal is younger than that);
+ * 2 moved (more than `maxMoveBps` from `guard.ref`, not acked, less than `closeDelaySecs` after the proposal). `epoch`
+ * = { proposedAt, value } of that day, `now` = the chain's time. Returns { why, value, until } (until: when it is
+ * released by itself; 0 for a rejection, which waits for the next close or an ack).
+ */
+export function closeHold({ guard, day, epoch, disputeWindowSecs, now, maxMoveBps, closeDelaySecs, minDisputeSecs }) {
+  const v = BigInt(epoch.value);
+  if (guard.rejected === day) return { why: 3, value: v, until: 0 };
+  let until = epoch.proposedAt + minDisputeSecs;
+  if (disputeWindowSecs < minDisputeSecs || now < until) return { why: 1, value: v, until };
+  const ref = BigInt(guard.ref);
+  if (guard.acked !== day && ref !== 0n && (v > ref ? v - ref : ref - v) * BPS > ref * BigInt(maxMoveBps)) {
+    until = epoch.proposedAt + closeDelaySecs;
+    if (now < until) return { why: 2, value: v, until };
+  }
+  return { why: 0, value: v, until: 0 };
+}
+/** The close a key is priced at no earlier than: its own, or the later key a request that joined it would have had. */
+export const dueOf = (key, day) => Math.max(key, Number(day?.notBefore ?? 0));

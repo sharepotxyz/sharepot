@@ -27,6 +27,9 @@
 //           the old pools' treasury (the deployer) leaves the retired pools: asks to exit every share it holds there
 //           (its fee shares), and on a later run (after the close) withdraws the exits that filled. Last, after the
 //           users: their exit fees become new treasury shares (deploy/base-vault.md)
+//   close ack|reject SYM --vault stable|stock --admin-key F [--yes]
+//           a close the vaults' guard holds (evm/VAULT-SPEC.md §3b; the keeper's alert names it): `ack` = the admin prices
+//           it anyway (a real move over 25 %), `reject` = never at this close (the admin, or the pool's guardian's key)
 //   seed    --seed-key F [--usdc 1000] [--yes]
 //           the platform's seed deposit: $1,000 of test USDC (minted, public) in the stable vault and in each stock
 //           vault, never withdrawn (a vault whose members all leave keeps a NAV, and a fall before its exits fill is
@@ -185,6 +188,9 @@ if (cmd === "setup") {
     await step(`${v.label}: desk ${desk.address}`, async () => low(await read(v.address, v.abi, "desk")) === low(desk.address), () => send(admin, v.address, v.abi, "configure", [1, BigInt(desk.address)]));
     const bps = v.kind === "stable" ? 10_000 : 2_500;
     await step(`${v.label}: turnover ${bps} bps`, async () => Number(await read(v.address, v.abi, "turnoverBps")) === bps, () => send(admin, v.address, v.abi, "configure", [8, BigInt(bps)]));
+    // the close guard's settings (§3b): 25 % move, held a day after the proposal, a dispute floor of an hour
+    for (const [setting, name, want] of [[9, "maxMoveBps", 2_500], [10, "closeDelaySecs", 86_400], [11, "minDisputeSecs", 3_600]])
+      await step(`${v.label}: ${name} ${want}`, async () => Number(await read(v.address, v.abi, name)) === want, () => send(admin, v.address, v.abi, "configure", [setting, BigInt(want)]));
   }
   const listed = await Promise.all([...Array(Number(await read(STABLE_VAULT, stableVaultAbi, "poolCount"))).keys()].map((i) => read(STABLE_VAULT, stableVaultAbi, "poolAt", [BigInt(i)])));
   for (const p of VAULT_POOLS) {
@@ -219,6 +225,17 @@ if (cmd === "setup") {
   const deskUsdc = BigInt(process.env.DESK_USDC ?? 1_000_000) * 10n ** 6n, deskStock = BigInt(process.env.DESK_STOCK ?? 1_000) * 10n ** 8n;
   await step(`desk: ${deskUsdc / 10n ** 6n} test USDC`, async () => (await read(USDC, tokenAbi, "balanceOf", [desk.address])) >= deskUsdc / 2n, async () => mintTo(USDC, desk.address, deskUsdc - (await read(USDC, tokenAbi, "balanceOf", [desk.address]))));
   for (const p of VAULT_POOLS) await step(`desk: ${deskStock / 10n ** 8n} ${p.tokenSymbol}`, async () => (await read(p.token, tokenAbi, "balanceOf", [desk.address])) >= deskStock / 2n, async () => mintTo(p.token, desk.address, deskStock - (await read(p.token, tokenAbi, "balanceOf", [desk.address]))));
+} else if (cmd === "close") {
+  const action = args[1], sym = String(args[2] ?? "").toUpperCase(), which = opt("vault");
+  if (!["ack", "reject"].includes(action) || !sym || !["stable", "stock"].includes(which)) { say("usage: close ack|reject SYM --vault stable|stock --admin-key F [--yes]"); process.exit(2); }
+  const me = keyOf("admin-key"), pool = VAULT_POOLS.find((p) => p.symbol === sym) ?? POOLS.find((p) => p.symbol === sym && !p.retired);
+  if (!pool) { say(`no live pool ${sym} in chains.json ${CHAIN_KEY}`); process.exit(2); }
+  const vault = which === "stable" ? STABLE_VAULT : pool.stockVault, abi = which === "stable" ? stableVaultAbi : stockVaultAbi;
+  const [ls, g] = await Promise.all([publicClient.readContract({ address: pool.address, abi: perpAbi, functionName: "lastSettled" }), read(vault, abi, "guard", [pool.address])]);
+  const e = await publicClient.readContract({ address: pool.address, abi: perpAbi, functionName: "epochs", args: [ls] });
+  say(`${which} vault ${vault}, pool ${sym} ${pool.address}: day ${ls} settled at ${Number(e[3]) / 1e8} (proposed ${new Date(Number(e[2]) * 1000).toISOString()}); the vault's reference ${Number(g.ref) / 1e8}, acked day ${g.acked}, rejected day ${g.rejected}`);
+  await step(`${action === "ack" ? "ackClose: price" : "rejectClose: never price"} day ${ls}'s close in the ${which} vault`, async () => (action === "ack" ? g.acked === ls && g.rejected !== ls : g.rejected === ls),
+    () => send(me, vault, abi, action === "ack" ? "ackClose" : "rejectClose", which === "stable" ? [pool.address] : []));
 } else if (cmd === "seed") {
   const seed = keyOf("seed-key"), usd = BigInt(opt("usdc", "1000")) * 10n ** 6n;
   say(`${YES ? "seed" : "dry run (nothing is sent; add --yes)"} on ${CHAIN_KEY}: ${usd / 10n ** 6n} test USDC from ${seed.address} into each vault`);
@@ -230,6 +247,6 @@ if (cmd === "setup") {
       return send(seed, v.address, v.abi, "deposit", [usd, 0n]);
     });
   }
-} else { say("usage: base-vault-init.mjs keys|config|setup|seed … (see the header)"); process.exit(2); }
+} else { say("usage: base-vault-init.mjs keys|keystore|config|setup|close|seed|retire-treasury … (see the header)"); process.exit(2); }
 say(JSON.stringify({ result: failed ? "failed" : sent ? "sent" : would ? "dry-run" : "nothing-to-do", sent, would, failed }));
 process.exit(failed ? 1 : 0);

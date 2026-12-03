@@ -44,7 +44,7 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { publicClient, CHAIN_KEY, chainCfg } from "../evm/chain.mjs";
-import { State, CAL, perpAbi } from "../evm/perp.mjs";
+import { State, CAL, perpAbi, POOLS } from "../evm/perp.mjs";
 import { firstLine, withRetry } from "../retry.mjs";
 import { notify, notifyFlush } from "../notify.mjs";
 import * as V from "./vchain.mjs";
@@ -79,7 +79,7 @@ const chainNow = async () => Number((await withRetry(() => publicClient.getBlock
 export const dataDir = (dataRoot) => { const d = path.join(dataRoot, "perp", CHAIN_KEY, low(STABLE_VAULT)); fs.mkdirSync(d, { recursive: true }); return d; };
 
 // ---------------------------------------------------------------- time budgets (as the Solana keeper's)
-const RUN = { startedAt: Date.now(), deadlineSecs: 100, dataRoot: null, gap: false, gapPools: [], step: "starting", inflight: null, sends: 0, stuck: [], inflightError: null, insolvent: new Set(), sessions: null, statusWritten: false };
+const RUN = { startedAt: Date.now(), deadlineSecs: 100, dataRoot: null, gap: false, gapPools: [], step: "starting", inflight: null, sends: 0, stuck: [], inflightError: null, insolvent: new Set(), sessions: null, statusWritten: false, held: [], recovery: null };
 export const runState = RUN;
 /** Runs `fn(b)` for at most `secs` (and never past the run's own deadline, less 5 s); b.check() — called before every
  *  send — refuses to start a send once the budget is spent. */
@@ -198,8 +198,42 @@ export async function snapshot() {
     const strange = stable.pools.filter((p) => !p.removed && !known.has(low(p.perp)));
     if (strange.length) throw new Error(`the stable vault lists pool(s) ${strange.map((p) => p.perp).join(", ")} that chains.json does not have as a live pool with a stock vault: fix the config (its sessions wait on every listed pool)`);
   }
-  return { now, pools, stable, failed };
+  // the pools the admin removed from the stable vault and has not abandoned: the keeper recovers what is left there
+  const removed = [];
+  if (ok(stable)) for (const sp of stable.pools.filter((x) => x.removed && !x.abandoned)) {
+    const cfgPool = POOLS.find((p) => low(p.address) === low(sp.perp));
+    const pool = cfgPool ?? { address: sp.perp, symbol: `pool ${sp.perp.slice(0, 8)}`, label: `pool-${sp.perp.slice(2, 8)}`, token: sp.stock, deployBlock: 0, noPrice: true };
+    const P = { pool, ep: epochCache(pool), removed: true };
+    try { P.st = await V.readPool(pool); await P.ep.many(range(Math.max(1, P.st.lastSettled - 3), Math.min(P.st.lastScheduled, P.st.lastSettled + 6))); }
+    catch (e) { P.error = noUrl(e); failed.push(`removed ${pool.symbol} read: ${P.error}`); }
+    removed.push(P);
+  }
+  return { now, pools, stable, failed, removed };
 }
+// ---------------------------------------------------------------- the close guard (evm/VAULT-SPEC.md §3b)
+const guardOf = (v, P) => (v.kind === V.STOCK ? v.guard : v.pools.find((sp) => low(sp.perp) === low(P.pool.address))?.guard) ?? { ref: 0n, acked: 0, rejected: 0, enterDay: 0, exitDay: 0 };
+/** Whether vault `v` may use pool P's settled day `day` (strategy.closeHold, the contract's rule): { why, value, until }. */
+async function holdOf(S, v, P, day) {
+  if (!day || !P.st) return { why: 0 };
+  const e = await P.ep(day);
+  if (!e || e.state !== State.Settled) return { why: 0 };
+  return K.closeHold({ guard: guardOf(v, P), day, epoch: e, disputeWindowSecs: P.st.disputeWindowSecs, now: S.now, maxMoveBps: v.maxMoveBps, closeDelaySecs: v.closeDelaySecs, minDisputeSecs: v.minDisputeSecs });
+}
+/** The day whose value a desk trade or the 1x guard uses: the pool's last settled day (skips do not count). */
+const tradeDayOf = (P) => P.st.lastSettled - P.st.skipRun;
+const holdText = (h) => `${K.HELD_REASONS[h.why] ?? "held"}${h.until ? `, released by itself at ${new Date(h.until * 1000).toISOString()}` : ""}`;
+/** A held close: recorded for the status and alerted once (per vault, pool, day and reason) with what a human can do —
+ *  the admin's ackClose (price it anyway) or rejectClose (never at this close), base-vault-init.mjs close …. */
+function heldAlert(v, P, day, h) {
+  const vault = v.kind === V.STOCK ? "stock" : "stable", sym = P.pool.symbol;
+  if (RUN.held.some((x) => x.vault === vault && x.symbol === sym && x.day === day)) return;
+  RUN.held.push({ vault, symbol: sym, pool: P.pool.address, day, why: h.why, reason: K.HELD_REASONS[h.why] ?? "held", value: String(h.value), until: h.until || null });
+  const why = h.why === 3 ? `the admin or the pool's guardian rejected it: the vault waits for the pool's next close` : h.why === 2 ? `it moved more than ${v.maxMoveBps / 100} % from the value the vault last priced (${fmtTok(guardOf(v, P).ref)} → ${fmtTok(h.value)}): it is priced by itself at ${new Date(h.until * 1000).toISOString()} (${Math.round(v.closeDelaySecs / 3600)} h after the proposal) unless rejected before`
+    : `its proposal is younger than ${v.minDisputeSecs / 60} min or the pool's dispute window is below that: priced from ${new Date(h.until * 1000).toISOString()}`;
+  const cmd = (a) => `EVM_CHAIN=${CHAIN_KEY} node scripts/base-vault-init.mjs close ${a} ${sym} --vault ${vault} --admin-key <the admin's key file> --yes`;
+  notify(`${title(sym)}: the ${vault} vault's close of day ${day} is held (${K.HELD_REASONS[h.why]})`, `Value ${fmtTok(h.value)}: ${why}. Until then the vault neither prices its members' requests at it nor trades or enters there. If the close is real: ${cmd("ack")}. If it is wrong: ${cmd("reject")} (the pool's guardian may reject too). ${LOG_HINT}`, `vault-held-${CHAIN_KEY}-${vault}-${sym}-${day}-${h.why}`, 360);
+}
+
 /** The (vault, pool) pairs: a stock vault's one pool, and each pool the stable vault lists. */
 function slotsOf(S, P) {
   const out = [null, null];
@@ -213,6 +247,16 @@ function slotsOf(S, P) {
     m: { usdcDecimals: sv.usdcDecimals, stockDecimals: sv.stockDecimals, valueScale: sv.valueScale, tradeBoundBps: sv.tradeBoundBps }, name: `stock ${P.pool.symbol}` };
   else if (sv) out[STOCK] = { kind: STOCK, error: sv.error, P, name: `stock ${P.pool.symbol}` };
   return out;
+}
+/** The stable vault's slots in the pools the admin removed and did not abandon: what is left there is recovered. */
+function removedSlots(S) {
+  const st = S.stable;
+  if (!ok(st)) return [];
+  return (S.removed ?? []).filter((P) => !P.error).map((P) => {
+    const sp = st.pools.find((x) => low(x.perp) === low(P.pool.address));
+    return { kind: STABLE, V: st, P, sp, removed: true, tierIdx: sp.tier, pos: sp.position, exits: sp.exits, stockHeld: sp.stockHeld, loose: sp.stockHeld, pendingStock: 0n,
+      m: { usdcDecimals: st.usdcDecimals, stockDecimals: sp.stockDecimals, valueScale: sp.valueScale, tradeBoundBps: st.tradeBoundBps }, name: `stable ${P.pool.symbol} (removed)` };
+  });
 }
 const usdcOwnOf = (v) => v.usdcHeld - v.owedUsdc - v.pendingUsdc;   // signed
 
@@ -284,10 +328,13 @@ export async function housekeep(S, slot, keeper, b) {
 export async function closeStock(S, slot, keeper, b) {
   const { P, V: v } = slot, st = P.st;
   if (!st.lastSettled) return null;
-  const due = v.openKeys.filter((k) => k <= st.lastSettled);
+  // a key a later request joined (the vault had 4 open) is priced no earlier than that request's own day
+  const due = v.openKeys.filter((k) => K.dueOf(k, v.days[k]) <= st.lastSettled);
   if (!due.length) return null;
   const e = await P.ep(st.lastSettled);
   if (e.state !== State.Settled) return `${due.length} day(s) wait for the next settled close (day ${st.lastSettled} was skipped)`;
+  const h = await holdOf(S, v, P, st.lastSettled);
+  if (h.why) { heldAlert(v, P, st.lastSettled, h); return `close held: day ${st.lastSettled}'s close is ${holdText(h)}`; }
   if (v.position.unfilled !== 0n) return "close waits: an entry is not filled yet";
   if (v.exits.length) return `close waits: ${v.exits.length} exit(s) to bring home`;
   const n = K.navAtCloseStock({ usdcHeld: v.usdcHeld, stockHeld: v.stockHeld, tokLo: v.position.tokLo, tokHi: v.position.tokHi, pendingUsdc: v.pendingUsdc, pendingStock: v.pendingStock, owedUsdc: v.owedUsdc, value: st.lastValue, m: slot.m, totalShares: v.totalShares });
@@ -297,12 +344,25 @@ export async function closeStock(S, slot, keeper, b) {
     return `insolvent (${n.insolvent}): close refused, alert sent`;
   }
   const sum = (f) => due.reduce((a, k) => a + (v.days[k]?.[f] ?? 0n), 0n);
-  return `priced day(s) ${due.join(",")} at day ${st.lastSettled}'s close (NAV ${fmtUsd(n.nav)}, ${fmtUsd(sum("depUsdc"))} + ${fmtTok(sum("depStock"))} in, ${sum("redShares")} shares out) (${await ksend(b, keeper, v.address, stockVaultAbi, "closeDay", [])})`;
+  return `priced day(s) ${due.join(",")} at day ${st.lastSettled}'s close (NAV ${fmtUsd(n.nav)}, ${fmtUsd(sum("depUsdc"))} + ${fmtTok(sum("depStock"))} in, ${sum("redShares")} shares out) (${await closeSend(b, keeper, v, P, stockVaultAbi, "closeDay", [], st.lastSettled)})`;
 }
+/** A close sent; a CloseHeld the chain answers (the guard's state moved since the snapshot) is a held close, not a
+ *  failure: alerted the same way. */
+async function closeSend(b, keeper, v, P, abi, fn, args, day) {
+  try { return await ksend(b, keeper, v.kind === V.STOCK ? v.address : STABLE_VAULT, abi, fn, args); }
+  catch (e) {
+    const m = String(e?.reason ?? "").match(/^CloseHeld\((0x[0-9a-fA-F]{40}), (\d+), (\d+), (\d+)\)/);
+    if (!m) throw e;
+    const HP = P ?? S_POOL(m[1]);
+    if (HP) heldAlert(v, HP, day ?? HP.st?.lastSettled, { why: Number(m[2]), value: BigInt(m[3]), until: Number(m[4]) });
+    return `not sent: the close is held (${K.HELD_REASONS[Number(m[2])] ?? m[2]})`;
+  }
+}
+let S_POOL = () => null;
 export async function closeStable(S, keeper, b) {
   const v = S.stable, cc = v.commonClose;
-  if (!cc.ok) return v.openKeys.length ? "sessions wait for every pool to settle the same close" : null;
-  const due = v.openKeys.filter((k) => k <= cc.S);
+  if (!cc.ok || v.waiting.pool) return v.openKeys.length ? `sessions wait: ${waitText(S)}` : null;
+  const due = v.openKeys.filter((k) => K.dueOf(k, v.days[k]) <= cc.S);
   if (!due.length) return null;
   const parts = [];
   for (const sp of v.pools) {
@@ -319,7 +379,8 @@ export async function closeStable(S, keeper, b) {
     notify(`${title()}: the stable vault is INSOLVENT at the ${new Date(cc.S * 1000).toISOString()} close`, `${n.insolvent}: closeSession refuses; members' requests wait. The admin's way out is the vault's topUp (admin key, Tokyo).`, `vault-insolvent-${CHAIN_KEY}-stable`, 360);
     return `insolvent (${n.insolvent}): close refused, alert sent`;
   }
-  return `priced session(s) ${due.map((k) => new Date(k * 1000).toISOString().slice(0, 16)).join(",")} at the common close (NAV ${fmtUsd(n.nav)}) (${await ksend(b, keeper, STABLE_VAULT, stableVaultAbi, "closeSession", [])})`;
+  S_POOL = (addr) => S.pools.find((x) => low(x.pool.address) === low(addr)) ?? null;
+  return `priced session(s) ${due.map((k) => new Date(k * 1000).toISOString().slice(0, 16)).join(",")} at the common close (NAV ${fmtUsd(n.nav)}) (${await closeSend(b, keeper, v, null, stableVaultAbi, "closeSession", [], null)})`;
 }
 
 // ---------------------------------------------------------------- step 3: trades (outside the gap)
@@ -337,7 +398,8 @@ function fitCap(slot, t, left, short, lastValue, { alert = true } = {}) {
   return f.q ? { q: f.q, pv: t.pv, capped: why } : { why };
 }
 async function quote(want, slot, price, now) {
-  const pv = await price(slot.P, now);
+  // a removed pool chains.json no longer names has no symbol to quote live: the desk takes it at its last close
+  const pv = slot.P.pool.noPrice ? { value: slot.P.st.lastValue, movePct: 0 } : await price(slot.P, now);
   if (!pv.value) return { why: pv.why, noPrice: true };
   const q = want.buy ? K.buyForUsdc(want.usdc, pv.value, slot.m, CFG.minTokens) : K.sellQuote(want.stock, pv.value, slot.m, 1n);
   if (!q) return { why: "dust" };
@@ -365,6 +427,9 @@ async function sendTrade(slot, q, keeper, desk, b) {
 export async function tradeSlot(S, slot, keeper, desk, price, b, room) {
   const { P } = slot, v = slot.V;
   if (!P.st.lastValue) return null;
+  // the contract refuses a desk trade at a held close (§3b): no trade until it is released, acked or the next close
+  const hold = await holdOf(S, v, P, tradeDayOf(P));
+  if (hold.why) { heldAlert(v, P, tradeDayOf(P), hold); return `no trade: day ${tradeDayOf(P)}'s close is held (${holdText(hold)})`; }
   const usdcOwn = usdcOwnOf(v);
   let want;
   if (slot.kind === STABLE) want = slot.loose > 0n ? { buy: false, stock: slot.loose } : null;
@@ -507,10 +572,15 @@ async function queuedExits(S, dataRoot, { mustBeFresh }) {
 /** Why a vault's perp requests for `cur` would be refused (EarlierDayOpen): an open key before it that a close could
  *  price right now. Stock vault: keys are perp days, priceable when the pool's last processed day is a settlement
  *  (skipRun 0). Stable vault: keys are cutoffs, priceable at the common close. */
-const blockedOf = (slot, cur) => {
-  const v = slot.V;
-  if (slot.kind === STOCK) { const ks = slot.P.st.skipRun === 0 ? v.openKeys.filter((k) => k < cur.day && k <= slot.P.st.lastSettled) : []; return ks.length ? `day ${ks.join(",")} of the vault is not priced yet` : null; }
-  const ks = v.commonClose.ok ? v.openKeys.filter((k) => k < cur.cutoff && k <= v.commonClose.S) : [];
+const blockedOf = async (S, slot, cur) => {
+  const v = slot.V, st = slot.P.st;
+  if (slot.kind === STOCK) {
+    // priceable now: the pool's last processed day is a settlement the guard does not hold (a held close blocks nothing)
+    const priceable = st.lastSettled > 0 && st.skipRun === 0 && !(await holdOf(S, v, slot.P, st.lastSettled)).why;
+    const ks = priceable ? v.openKeys.filter((k) => k < cur.day && K.dueOf(k, v.days[k]) <= st.lastSettled) : [];
+    return ks.length ? `day ${ks.join(",")} of the vault is not priced yet` : null;
+  }
+  const ks = v.commonClose.ok && !v.waiting.pool ? v.openKeys.filter((k) => k < cur.cutoff && K.dueOf(k, v.days[k]) <= v.commonClose.S) : [];
   return ks.length ? `the session(s) of ${ks.map((k) => new Date(k * 1000).toISOString().slice(0, 16)).join(",")} are not priced yet` : null;
 };
 
@@ -544,7 +614,7 @@ export async function planAll(S, streaks, exits, { prices = null } = {}) {
     let nav = usdcOwnOf(stable);
     for (const R of rows) { const x = R.slots[STABLE]; if (ok(x)) { const h = R.hs[STABLE]; nav += K.usdOf(x.loose + h.now + h.queuedIn + h.unclaimed, R.value, x.m); } }
     const key = rows.length ? Math.min(...rows.map((R) => R.cur.cutoff)) : 0;
-    const due = stable.openKeys.filter((k) => k <= key).map((k) => stable.days[k]).filter(Boolean);
+    const due = stable.openKeys.filter((k) => K.dueOf(k, stable.days[k]) <= key).map((k) => stable.days[k]).filter(Boolean);
     const red = due.reduce((a, x) => a + x.redShares, 0n), depUsdc = due.reduce((a, x) => a + x.depUsdc, 0n);
     shared = { nav, red, depUsdc, key, ts: stable.totalShares, usdcOwn: usdcOwnOf(stable), buyLeft: K.minB(K.maxB(usdcOwnOf(stable), 0n), stable.turnoverRoom), notes: [] };
   }
@@ -557,14 +627,14 @@ export async function planAll(S, streaks, exits, { prices = null } = {}) {
       if (k === STOCK) {
         const v = x.V, usdcOwn = usdcOwnOf(v), inPool = h.now + h.queuedIn + h.unclaimed;
         const nav = K.navNowOf({ usdcOwn, stockHeld: v.stockHeld, pendingStock: v.pendingStock, inPool, value, m: x.m });
-        const due = v.openKeys.filter((d) => d <= R.cur.day).map((d) => v.days[d]).filter(Boolean);
+        const due = v.openKeys.filter((d) => K.dueOf(d, v.days[d]) <= R.cur.day).map((d) => v.days[d]).filter(Boolean);
         const red = due.reduce((a, d) => a + d.redShares, 0n);
         const cap = K.stockCap({ usdcOwn, stockOwn: x.loose + inPool, redShares: red, totalShares: v.totalShares, value, m: x.m });
         const floor = K.withdrawFloor({ kind: STOCK, usdcOwn, navUsd: nav, redShares: red, totalShares: v.totalShares, heldShares: h.heldShares + h.reqOutShares, reserveBps: CFG.reserveBps });
-        R.fin[k] = { usdcOwn, loose: x.loose, inPool, nav, red, depUsdc: due.reduce((a, d) => a + d.depUsdc, 0n), depStock: due.reduce((a, d) => a + d.depStock, 0n), cap, floor, free: K.sharesToTokens(floor, t), inMin: K.inMinOf(nav, value, x.m, CFG), blocked: blockedOf(x, R.cur), capValue };
+        R.fin[k] = { usdcOwn, loose: x.loose, inPool, nav, red, depUsdc: due.reduce((a, d) => a + d.depUsdc, 0n), depStock: due.reduce((a, d) => a + d.depStock, 0n), cap, floor, free: K.sharesToTokens(floor, t), inMin: K.inMinOf(nav, value, x.m, CFG), blocked: await blockedOf(S, x, R.cur), capValue, held: await holdOf(S, x.V, P, tradeDayOf(P)) };
       } else {
         const floor = K.withdrawFloor({ kind: STABLE, usdcOwn: shared.usdcOwn, navUsd: shared.nav, redShares: shared.red, totalShares: shared.ts, heldShares: h.heldShares + h.reqOutShares, reserveBps: CFG.reserveBps });
-        R.fin[k] = { usdcOwn: shared.usdcOwn, loose: x.loose, inPool: h.now + h.queuedIn + h.unclaimed, nav: shared.nav, red: shared.red, depUsdc: shared.depUsdc, depStock: 0n, floor, free: K.sharesToTokens(floor, t), inMin: K.inMinOf(shared.nav, value, x.m, CFG), blocked: blockedOf(x, R.cur), capValue };
+        R.fin[k] = { usdcOwn: shared.usdcOwn, loose: x.loose, inPool: h.now + h.queuedIn + h.unclaimed, nav: shared.nav, red: shared.red, depUsdc: shared.depUsdc, depStock: 0n, floor, free: K.sharesToTokens(floor, t), inMin: K.inMinOf(shared.nav, value, x.m, CFG), blocked: await blockedOf(S, x, R.cur), capValue, held: await holdOf(S, x.V, P, tradeDayOf(P)) };
       }
     }
   }
@@ -593,6 +663,8 @@ export async function planAll(S, streaks, exits, { prices = null } = {}) {
           : { action: "wait", target: base(k), amount: 0n, reason: `${d.reason} — but ${why}: it does not enter at this close`, held: why };
       };
       if (ox?.error && ADDS.has(d.action)) d = keepAdds("the other vault could not be read");
+      // a held close (§3b): the contract refuses an entry sized at it (the 1x guard) and a purchase priced at it
+      if (f.held?.why && ADDS.has(d.action)) { heldAlert(x.V, P, tradeDayOf(P), f.held); d = { action: "wait", target: base(k), amount: 0n, reason: `${d.reason} — but day ${tradeDayOf(P)}'s close is held (${holdText(f.held)}): it does not add at this close` }; }
       if (k === STABLE && ADDS.has(d.action) && prices) {
         const buy = d.target - base(k) - hs[k].reqIn - K.maxB(f.loose, 0n);
         if (buy >= CFG.minTokens) {
@@ -665,11 +737,21 @@ function planJson(S, plan, final, done) {
 /** Tokens each vault has requested to move at the pool's current day (its entry, or its exit at the share value). */
 const movedOf = (R) => [STABLE, STOCK].map((k) => (R.hs[k] ? (R.hs[k].reqIn > 0n ? R.hs[k].reqIn : K.sharesToTokens(R.hs[k].reqOutShares, R.P.st.tiers[R.slots[k].tierIdx])) : 0n));
 const targetOf = (R, k) => (R.dec[k].action === "stay-out" || R.dec[k].action === "wait" ? R.hs[k].base : R.dec[k].target);
+/** What the keeper may still send at this pool's day itself: an entry and an exit at most once each a perp day
+ *  (OncePerDay, §5: the keeper alone; the stable vault's hedge buys and exits go through the desk and are not
+ *  limited). An entry is sized once per gap: what it sent first stands. */
+const onceLeft = (R, k) => {
+  const g = guardOf(R.slots[k].V, R.P), day = R.cur.day;
+  return { enter: k === STABLE || g.enterDay !== day, ownEnter: g.enterDay !== day, exit: k === STABLE || g.exitDay !== day };
+};
 const ordersOf = (R, k) => {
   const x = R.slots[k], d = R.dec[k];
   if (!ok(x) || !d) return null;
-  const h = R.hs[k];
-  return K.gapOrders({ target: targetOf(R, k), base: h.base, reqIn: h.reqIn, reqOutShares: h.reqOutShares, availShares: h.heldShares, tier: R.P.st.tiers[x.tierIdx], minOutShares: R.fin[k].floor, minTokens: CFG.minTokens });
+  const h = R.hs[k], o = K.gapOrders({ target: targetOf(R, k), base: h.base, reqIn: h.reqIn, reqOutShares: h.reqOutShares, availShares: h.heldShares, tier: R.P.st.tiers[x.tierIdx], minOutShares: R.fin[k].floor, minTokens: CFG.minTokens });
+  const once = onceLeft(R, k);
+  if (!once.enter) o.enter = 0n;
+  if (!once.exit) o.exitShares = 0n;
+  return o;
 };
 const leftToSend = (o) => !!o && (o.enter > 0n || o.exitShares > 0n);
 
@@ -695,6 +777,10 @@ export async function act(S, plan, keeper, desk, gapPools) {
         await within(`${name} gap action`, CFG.stepBudgetSecs, async (b) => {
           const h = R.hs[k], tier = P.st.tiers[x.tierIdx];
           const ord = K.gapOrders({ target, base: h.base, reqIn: h.reqIn, reqOutShares: h.reqOutShares, availShares: h.heldShares, tier, minOutShares: R.fin[k].floor, minTokens: CFG.minTokens });
+          // once a day (OncePerDay): what the keeper already sent itself at this day stands; never a second entry or exit
+          const once = onceLeft(R, k);
+          if (ord.enter && !once.enter) { did.push(`${name}: entered once at day ${cur.day} already: that entry stands (once a day)`); ord.enter = 0n; }
+          if (ord.exitShares && !once.exit) { did.push(`${name}: exited once at day ${cur.day} already: that exit stands (once a day)`); ord.exitShares = 0n; }
           const any = ord.enter || ord.cancel || ord.exitShares;
           if (any && R.fin[k].blocked) { did.push(`${name}: cannot act: ${R.fin[k].blocked}`); return; }
           // the keeper never takes an entry back (the contract lets only the admin cancel)
@@ -713,13 +799,14 @@ export async function act(S, plan, keeper, desk, gapPools) {
               const f = fitCap(x, { q, pv }, (await readRoom(x)), 0n, P.st.lastValue, { alert: false });   // the gap record's missed alert says it
               if (!f.q) { did.push(`${name}: does not buy in this gap: ${f.why}`); return; }
               q = f.q;
-              if (own0 > 0n) did.push(`${name}: put ${fmtTok(own0)} of its loose stock back into its hedge (${await ksend(b, keeper, STABLE_VAULT, stableVaultAbi, "perpEnter", [P.pool.address, own0])})`);
+              if (own0 > 0n && once.ownEnter) did.push(`${name}: put ${fmtTok(own0)} of its loose stock back into its hedge (${await ksend(b, keeper, STABLE_VAULT, stableVaultAbi, "perpEnter", [P.pool.address, own0])})`);
               await deskCan(desk, { usdc: USDC, stock: P.pool.token }, deskPays(q));
               await approveExact(b, desk, P.pool.token, STABLE_VAULT, q.stock);
               const a = await authorize(keeper, "stable", STABLE_VAULT, "HedgeBuy", { pool: P.pool.address, usdcIn: q.usdc, stockOut: q.stock }, await chainNow(), CFG.authSecs);
               did.push(`${name}: hedgeBuy ${fmtTok(q.stock)} for ${fmtUsd(q.usdc)} at the live price (${pv.movePct >= 0 ? "+" : ""}${pv.movePct}% on the last close) straight into its hedge at day ${cur.day}'s close (${await ksend(b, desk, STABLE_VAULT, stableVaultAbi, "hedgeBuy", [P.pool.address, q.usdc, q.stock, a.nonce, a.deadline, a.sig])})`);
             } else {
               if (ord.enter > loose) throw new Error(`${name}: wants to enter ${ord.enter} with ${loose} loose stock`);
+              if (!once.ownEnter) { did.push(`${name}: entered once at day ${cur.day} already: that entry stands (once a day)`); return; }
               did.push(`${name}: asked to enter ${fmtTok(ord.enter)} at day ${cur.day}'s close (${k === STOCK ? await ksend(b, keeper, x.V.address, stockVaultAbi, "perpEnter", [ord.enter]) : await ksend(b, keeper, STABLE_VAULT, stableVaultAbi, "perpEnter", [P.pool.address, ord.enter])})`);
             }
           }
@@ -771,24 +858,46 @@ function concludeGap(sym, rec, now) {
   return { current: null, last: c };
 }
 
-// ---------------------------------------------------------------- the stable vault's sessions waiting on a late pool
-/** The stable vault prices a session only once every listed pool has settled the same close; a pool that is late keeps
- *  its sessions open, and with MAX_OPEN (4) keys open every member's deposit and withdrawal is refused
- *  (TooManyOpenDays) — in every pool (audit 2026-12-03 reliability 清單外-1). Records RUN.sessions for the status and
- *  alerts once the oldest open session is SESSION_LATE_SECS past its cutoff or 3 of the 4 slots are used, naming the
- *  pools that have not settled the close the others have. */
+// ---------------------------------------------------------------- the stable vault's sessions, and a removed pool's recovery
+/** The stable vault prices a session only once every listed pool has settled the same close and the guard holds none
+ *  of them. Its `waiting()` names the pool holding sessions up and why (1–3 that pool's close is held, 4 its last day
+ *  is not a settlement, 5 it is behind the others). A late pool no longer freezes deposits and withdrawals (a full list
+ *  of keys joins the latest: §3), but members wait for their prices: alerted once the oldest waiting session is
+ *  SESSION_LATE_SECS past its close or 3 of the 4 keys are open, and a held close at once (heldAlert). */
 const MAX_OPEN = 4, SESSION_LATE_SECS = 12 * 3600;
-function sessionWatch(S) {
-  const v = S.stable, keys = [...v.openKeys].sort((a, b) => a - b), oldest = keys[0] ?? null;
-  const lastOf = S.pools.filter((P) => !P.error && v.pools.some((sp) => !sp.removed && low(sp.perp) === low(P.pool.address))).map((P) => {
-    const e = P.ep.peek?.(P.st.lastSettled); return { sym: P.pool.symbol, settled: e?.state === State.Settled, cutoff: e?.cutoff ?? 0 };
-  });
-  const latest = Math.max(0, ...lastOf.map((x) => x.cutoff));
-  const late = lastOf.filter((x) => !x.settled || x.cutoff < latest).map((x) => x.sym);
+const WHY = { 1: "its close is held: too soon", 2: "its close is held: moved", 3: "its close is held: rejected", 4: "its last day is not a settlement (late, or skipped)", 5: "it is behind the other pools" };
+const symOf = (S, addr) => (S.pools.find((x) => low(x.pool.address) === low(addr)) ?? (S.removed ?? []).find((x) => low(x.pool.address) === low(addr)))?.pool.symbol ?? String(addr).slice(0, 10);
+const waitText = (S) => { const w = S.stable.waiting; return w.pool ? `${symOf(S, w.pool)}: ${WHY[w.why] ?? w.why}` : "every pool settled the same close"; };
+async function waitingWatch(S) {
+  const v = S.stable, w = v.waiting, keys = [...v.openKeys];
+  const P = w.pool ? S.pools.find((x) => low(x.pool.address) === low(w.pool)) : null;
+  const oldest = keys.length ? Math.min(...keys.map((k) => K.dueOf(k, v.days[k]))) : null;
   const lateSecs = oldest != null && oldest < S.now ? S.now - oldest : 0;
-  const blocked = keys.length >= MAX_OPEN - 1 || (oldest != null && !v.commonClose.ok && lateSecs >= SESSION_LATE_SECS);
-  RUN.sessions = { open: keys.length, max: MAX_OPEN, oldestKey: oldest, lateSecs, waitingFor: late, blocked };
-  if (blocked) notify(`${title()}: the stable vault's sessions are waiting on ${late.join(", ") || "a pool"}`, `${keys.length} of its ${MAX_OPEN} session slots are open (the oldest, ${oldest ? new Date(oldest * 1000).toISOString() : "?"}, ${Math.round(lateSecs / 3600)} h past its cutoff): a session is priced only once every pool has settled the same close, and ${late.length ? late.join(", ") + " has not" : "not every pool has"}. At ${MAX_OPEN} open, every member's deposit and withdrawal is refused in every pool. Get that pool's day settled (or skipped); removePool is the last resort and writes its assets off. ${LOG_HINT}`, `vault-sessions-${CHAIN_KEY}-${oldest}`, 360);
+  const blocked = !!w.pool && keys.length > 0 && (keys.length >= MAX_OPEN - 1 || lateSecs >= SESSION_LATE_SECS);
+  RUN.sessions = { open: keys.length, max: MAX_OPEN, pool: w.pool, symbol: w.pool ? symOf(S, w.pool) : null, why: w.why, whyText: w.pool ? WHY[w.why] ?? null : null, oldestKey: oldest, lateSecs, blocked };
+  if (P && w.why >= 1 && w.why <= 3) { const h = await holdOf(S, v, P, P.st.lastSettled); if (h.why) heldAlert(v, P, P.st.lastSettled, h); }
+  if (blocked) notify(`${title()}: the stable vault's sessions are waiting on ${symOf(S, w.pool)}`, `${keys.length} of its ${MAX_OPEN} keys are open, the oldest due ${new Date(oldest * 1000).toISOString()} (${Math.round(lateSecs / 3600)} h ago): a session is priced once every pool has settled the same close, and ${symOf(S, w.pool)} holds it up: ${WHY[w.why] ?? w.why}. Nobody is refused (a full list of keys joins the latest one), but members wait for their prices. Get that pool's day settled or skipped${w.why <= 3 ? ", or ack / reject its held close" : ""}; removePool is the last resort. ${LOG_HINT}`, `vault-sessions-${CHAIN_KEY}-${oldest}`, 360);
+  // a removed pool that still holds something of the vault: deposits are refused (RecoveryPending) until it is recovered
+  const left = removedSlots(S).map((x) => ({ symbol: x.P.pool.symbol, pool: x.P.pool.address, stock: x.sp.stockLedger.toString(), inPool: x.pos.tokHi.toString(), unfilled: x.pos.unfilled.toString(), exits: x.exits.length }));
+  RUN.recovery = v.recoveryPending ? { pending: true, pools: left } : null;
+  if (v.recoveryPending) notify(`${title()}: deposits into the stable vault are refused while a removed pool is recovered`, `${left.map((x) => `${x.symbol}: ${fmtTok(x.stock)} stock, ${fmtTok(x.inPool)} in the pool, ${x.exits} exit(s) on the way`).join("; ") || "a removed pool"}. The keeper takes it out (exits, claims, the desk buys the stock back); deposits reopen by themselves once nothing is left. If it will never pay back, the admin's abandonPool(pool) writes it off and reopens deposits. ${LOG_HINT}`, `vault-recovery-${CHAIN_KEY}`, 1440);
+}
+/** A removed pool's recovery, step by step on each run (the claims run in housekeeping, the sale of its stock in the
+ *  trade step): every share the vault still has there asked out (the desk sends the keeper's HedgeExit; not limited to
+ *  once a day), once per perp day. When nothing is left the admin hears that deposits reopened. */
+export async function recoverRemoved(S, x, keeper, desk, b) {
+  const { P, sp } = x;
+  const sharesOf = await withRetry(() => publicClient.readContract({ address: P.st.address, abi: perpAbi, functionName: "sharesOf", args: [STABLE_VAULT, x.tierIdx] }), 4, "sharesOf");
+  if (!sharesOf && !sp.stockLedger && !x.pos.tokHi && !x.pos.unfilled && !x.exits.length) {
+    notify(`${title()}: the removed pool ${P.pool.symbol} is recovered`, `Nothing of the stable vault is left in ${P.pool.address}: deposits are taken again (recoveryPending false). The pool can be left as it is.`, `vault-recovered-${CHAIN_KEY}-${low(P.pool.address)}`, 60 * 24 * 30);
+    return `recovered: nothing of the vault is left in ${P.pool.symbol}`;
+  }
+  if (sharesOf === 0n) return null;
+  const cur = await curDayOf(P, S.now);
+  if (!cur) return `${fmtTok(sharesOf)} shares left in ${P.pool.symbol}, but the pool has no day scheduled: they wait (abandonPool if it never comes back)`;
+  if (x.exits.some((e) => e.day === cur.day)) return null;
+  const a = await authorize(keeper, "stable", STABLE_VAULT, "HedgeExit", { pool: P.pool.address, shares: sharesOf }, await chainNow(), CFG.authSecs);
+  return `asked to exit all its ${sharesOf} shares of the removed pool at day ${cur.day}'s close (${await ksend(b, desk, STABLE_VAULT, stableVaultAbi, "hedgeExit", [P.pool.address, sharesOf, a.nonce, a.deadline, a.sig])})`;
 }
 
 // ---------------------------------------------------------------- the run
@@ -814,7 +923,7 @@ export async function runVaults(keeper, desk, dataRoot, { dry = false } = {}) {
     try { curs.set(P.pool.address, await within("current day", 10, () => curDayOf(P, S.now))); }
     catch (e) { P.error = noUrl(e); R0.failed.push(`${P.pool.symbol} current day: ${P.error}`); }
   }
-  if (!dry && ok(S.stable)) sessionWatch(S);
+  if (!dry && ok(S.stable)) await within("sessions", 10, () => waitingWatch(S)).catch((e) => R0.failed.push(`sessions: ${noUrl(e)}`));
   for (const P of S.pools) {
     if (P.error) continue;
     const lead = P.st.userLeadSecs;
@@ -842,12 +951,14 @@ export async function runVaults(keeper, desk, dataRoot, { dry = false } = {}) {
       }
       if (changed) { S = await within("snapshot", RUN.gap ? 10 : 20, () => snapshot()); R0.failed.push(...S.failed); }
     };
-    const slotItems = () => S.pools.flatMap((P) => slotsOf(S, P).filter(ok).map((x) => ({ x, sym: P.pool.symbol, who: NAMES[x.kind], label: x.name })));
+    const slotItems = () => [...S.pools.flatMap((P) => slotsOf(S, P).filter(ok)), ...removedSlots(S)].map((x) => ({ x, sym: x.P.pool.symbol, who: NAMES[x.kind], label: x.name }));
     await runStep("housekeeping", slotItems(), (it, b) => housekeep(S, it.x, keeper, b));
     const closeItems = [...(ok(S.stable) ? [{ stable: true, sym: null, who: "stable", label: "stable" }] : []), ...S.pools.filter((P) => ok(P.stock) && !P.error).map((P) => ({ P, sym: P.pool.symbol, who: "stock", label: `stock ${P.pool.symbol}` }))];
     await runStep("close", closeItems, (it, b) => (it.stable ? closeStable(S, keeper, b) : closeStock(S, slotsOf(S, it.P)[STOCK], keeper, b)));
     const rooms = new Map();
     const roomOf = (x) => { const a = x.kind === STOCK ? x.V.address : STABLE_VAULT; if (!rooms.has(a)) rooms.set(a, { left: x.V.turnoverRoom }); return rooms.get(a); };
+    const recoverItems = removedSlots(S).map((x) => ({ x, sym: x.P.pool.symbol, who: "stable", label: x.name }));
+    if (recoverItems.length) await runStep("recovery", recoverItems, (it, b) => recoverRemoved(S, it.x, keeper, desk, b));
     const tradeItems = slotItems().filter((it) => !gapPools.has(it.x.P.pool.address) && !(it.x.kind === STABLE && gapPools.size));
     await runStep("trade", tradeItems, (it, b) => tradeSlot(S, it.x, keeper, desk, price, b, roomOf(it.x)));
   }
@@ -939,7 +1050,7 @@ const failStreak = (dataRoot, err) => ST.failStreak(dataDir(dataRoot), err, { al
 function writeStatus(dataRoot, { error, failing, keeper, desk }) {
   const g = loadGap(dataRoot);
   const pools = Object.fromEntries(VAULT_POOLS.map((p) => [low(p.address), { symbol: p.symbol, gap: g.pools[low(p.address)]?.current ?? null, lastGap: g.pools[low(p.address)]?.last ?? null }]));
-  ST.writeStatus(dataDir(dataRoot), { error, failing, chain: CHAIN_KEY, stable: STABLE_VAULT, keeper, desk, pools, insolvent: [...RUN.insolvent], sessions: RUN.sessions, stuckTx: RUN.stuck });
+  ST.writeStatus(dataDir(dataRoot), { error, failing, chain: CHAIN_KEY, stable: STABLE_VAULT, keeper, desk, pools, insolvent: [...RUN.insolvent], sessions: RUN.sessions, stuckTx: RUN.stuck, held: RUN.held, recovery: RUN.recovery });
   RUN.statusWritten = true;
 }
 /** Copies the files a run wrote to the site's host (VAULT_PUSH_HOST); vault-history.json only when it changed (or an

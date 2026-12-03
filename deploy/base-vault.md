@@ -56,10 +56,10 @@ OPERATOR=$OPERATOR GUARDIAN=$GUARDIAN ADMIN=$ADMIN KEEPER=$KEEPER DESK=$DESK for
   --keystore $E/deployer.keystore.json --password-file $E/deployer.keystore.pass --sender $DEPLOYER
 ```
 
-It deploys the mock USDC, the stable vault (turnover 10,000 bps), per token a v2 pool (long 2x, hedge, short 1x,
-short 2x; treasury = the stable vault; 10/10 bps; dispute 6 h; user lead 1,200 s; vaults [stable, its stock vault]) and
-its stock vault (turnover 2,500), lists the pools in the stable vault, hands the pools to ADMIN at once and has each
-vault propose ADMIN (accepted in step 5). The broadcast record is `evm/broadcast/DeployVaults.s.sol/84532/run-latest.json`.
+It deploys the mock USDC, the linked library VaultPools, the stable vault (turnover 10,000 bps), per token a v2 pool
+(long 2x, hedge, short 1x, short 2x; treasury = the stable vault; 10/10 bps; dispute 6 h; user lead 1,200 s; vaults
+[stable, its stock vault]) and its stock vault (turnover 2,500), lists the pools in the stable vault, and has every
+pool and every vault PROPOSE ADMIN (two steps: setup, step 4, accepts on each). GUARDIAN and ADMIN are required. The broadcast record is `evm/broadcast/DeployVaults.s.sol/84532/run-latest.json`.
 
 ## 3. Config (dry run first)
 
@@ -84,8 +84,10 @@ EVM_CHAIN=base-sepolia node scripts/base-vault-init.mjs "${S[@]}" --yes
 EVM_CHAIN=base-sepolia node scripts/base-vault-init.mjs "${S[@]}"
 ```
 
-Each step is read from the chain and skipped when done: the admin accepts each vault; keeper and desk are the step-1
-keys; turnover 10,000 (stable) / 2,500 (stock); each pool: admin, user lead 1,200 s, vaults [stable, its stock vault],
+Each step is read from the chain and skipped when done: the admin accepts each vault and each pool (both only propose
+it); keeper and desk are the step-1 keys; turnover 10,000 (stable) / 2,500 (stock); the close guard's settings (a move
+over 25 % held a day after its proposal unless acked; nothing priced under a 1 h dispute window or sooner than 1 h
+after a proposal); each pool: user lead 1,200 s, vaults [stable, its stock vault],
 the stable vault as treasury, listed in the stable vault; ETH for the keeper (0.05), the desk (0.05) and the seed (0.03)
 from the admin key; the desk's 1,000,000 test USDC and 1,000 of each stock (public mints, sent by the seed key). Then
 commit `server/evm/chains.json` on `main` (with the security review mark).
@@ -181,13 +183,22 @@ blocked by a late pool or a stuck transaction turns red and goes to Telegram.
   (20 min before the bell): the log shows the decisions and `desk +x.xx%`; after the cutoff `vaultKeeper[*].lastGap.result`
   is `done` or `none` (`missed` also sends a Telegram).
 - The old pools: `/api/days?pool=0x8344…` still answers; the job's log says `retired and empty …` once one holds nothing.
+- A held close (the vaults' close guard: a move over 25 %, a rejection, a proposal younger than 1 h; evm/VAULT-SPEC.md
+  §3b): the keeper's Telegram names the vault, the pool, the value and when it releases itself; a real move:
+  `EVM_CHAIN=base-sepolia node scripts/base-vault-init.mjs close ack <SYM> --vault stable|stock --admin-key $E/perp-admin.key --yes`,
+  a wrong one: `close reject …` (the pool's guardian key may reject too). `/api/health` lists it under `heldCloses`.
+- A pool stuck for good: `removePool(pool)` on the stable vault (admin). Deposits are refused while it still holds
+  anything of the vault (`RecoveryPending`; withdrawals work); the keeper recovers it by itself (asks every share out,
+  claims the exits, the desk buys the stock back) and says when deposits reopen. If nothing will ever come back:
+  `abandonPool(pool)` (admin) writes it off and reopens deposits.
 - Alerts (Tokyo `tg-notify.sh`, keys per kind): a run failing for 30 min, a failure inside a gap, a missed close, the
   keeper's or the desk's ETH below 0.005, an empty gap, a trade that did not fit the turnover cap (once per vault, pool
   and day), an exit claimed behind a vault's back, a transaction unmined for 3 min (replaced at its nonce by a cancel,
   with fees 30 % higher; the next run resends what is still needed), the stable vault's sessions blocked by a late
   pool (3 of its 4 slots open, or the oldest 12 h past its cutoff: at 4 every member's deposit and withdrawal is
   refused), the keeper killed by its timeout or failing 3 runs in a row (the wrapper), a run that did not finish (the
-  next run), an insolvent vault (only the
+  next run), a held close (with the `close ack|reject` command), the stable vault's sessions waiting on a late pool, a
+  removed pool being recovered (deposits refused) and recovered, an insolvent vault (only the
   admin's `topUp` refills it; USDC sent any other way is ignored by its books), a failed copy to the site, the desk's
   top-ups at their daily cap or failing, bad settings.
 
