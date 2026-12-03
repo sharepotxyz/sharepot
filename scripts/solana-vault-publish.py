@@ -20,16 +20,22 @@ ssh key to the web server or the Telegram config (audit 2026-12-02 fix review FR
 Nothing here prints a key or the RPC URL. Exit 0 always (a publishing problem alerts; it never fails the cron run).
 Usage: python3 -I solana-vault-publish.py --home H --net devnet --out DIR --config FILE --site user@host --key FILE
        [--site-dir data] [--scp scp] [--ssh ssh] [--notify /root/stocklana/tg-notify.sh] [--timeout 10]
+
+The Base keeper (scripts/base-vault-keeper-cron.sh, server/evm-vault) is published by the same code with
+`--kind evm --net base-sepolia --chain base-sepolia --spool alerts-base-sepolia.jsonl --config <app>/server/evm/chains.json`:
+its files are one set for the chain, in a directory named by the chain's stable vault (chains.json `stableVault`; the
+only directory taken), and each file must name that vault (`stable`: the address, or an object whose `vault` is it).
 """
 import argparse, json, os, re, stat, subprocess, sys, time
 
 FILES = {"vault-plan.json": 512 * 1024, "vault-history.json": 4 * 1024 * 1024, "vault-status.json": 64 * 1024}
 B58 = re.compile(r"^[1-9A-HJ-NP-Za-km-z]{32,44}$")
+HEX = re.compile(r"^0x[0-9a-f]{40}$")
 CTRL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 SPOOL_MAX, ALERTS_PER_RUN, ALERTS_PER_HOUR = 256 * 1024, 3, 10
 # the keeper's own alert kinds (server/solana-vault: notify keys `<net>:vault-<category>-<chain>-…`)
-CATEGORIES = ["deadline-gap", "deadline", "desk-faucet", "failing", "gapfail", "gaprun", "insolvent", "keeper-sol", "missed",
-              "nogap", "push-ok", "push", "startup", "stray", "turnover"]
+CATEGORIES = ["deadline-gap", "deadline", "desk-faucet", "desk-noprice", "failing", "gapfail", "gaprun", "insolvent", "keeper-sol", "keeper-eth",
+              "missed", "nogap", "push-ok", "push", "startup", "stray", "stuck", "turnover"]
 
 
 def log(*a):
@@ -70,7 +76,17 @@ def read_regular(dir_fd, name, limit, owner, write=False):
     return data, fd
 
 
-def valid(name, data, pool):
+def owner_of(obj, kind):
+    """The pool (Solana) or the stable vault (EVM, lower-case) a keeper file says it is for."""
+    if kind != "evm":
+        return obj.get("pool")
+    v = obj.get("stable")
+    if isinstance(v, dict):
+        v = v.get("vault")
+    return v.lower() if isinstance(v, str) else None
+
+
+def valid(name, data, pool, kind="solana"):
     if data is None:
         return None
     if len(data) > FILES[name]:
@@ -79,7 +95,7 @@ def valid(name, data, pool):
         obj = json.loads(data.decode("utf-8"))
     except Exception:
         return f"{name}: not JSON"
-    if not isinstance(obj, dict) or obj.get("pool") != pool:
+    if not isinstance(obj, dict) or owner_of(obj, kind) != pool:
         return f"{name}: not this pool's"
     if name == "vault-history.json" and not isinstance(obj.get("closes"), list):
         return f"{name}: no closes"
@@ -115,8 +131,9 @@ def load_json(path, default):
         return default
 
 
-def pools_of(config, net):
-    """{pool address: symbol} of this network from the root-owned config (a link or a file root does not own: none)."""
+def pools_of(config, net, kind="solana"):
+    """{pool address: symbol} of this network from the root-owned config (a link or a file root does not own: none).
+    EVM: {stable vault address (lower-case): "VAULTS"} and the live pools' symbols (for the alerts' categories)."""
     fd = os.open(config, os.O_RDONLY | os.O_NOFOLLOW)
     try:
         st = os.fstat(fd)
@@ -125,12 +142,16 @@ def pools_of(config, net):
         cfg = json.loads(os.read(fd, 1024 * 1024).decode("utf-8")).get(net) or {}
     finally:
         os.close(fd)
+    if kind == "evm":
+        sv = cfg.get("stableVault")
+        syms = [p.get("symbol") for p in cfg.get("perps") or [] if isinstance(p.get("symbol"), str) and re.fullmatch(r"[A-Z]{1,6}", p["symbol"]) and p.get("retired") is not True]
+        return ({sv.lower(): "VAULTS"} if isinstance(sv, str) and HEX.fullmatch(sv.lower()) else {}), sorted(set(syms))
     out = {}
     for p in cfg.get("pools") or []:
         addr, sym = p.get("pool"), p.get("symbol")
         if isinstance(addr, str) and B58.fullmatch(addr) and isinstance(sym, str) and re.fullmatch(r"[A-Z]{1,6}", sym):
             out[addr] = sym
-    return out
+    return out, sorted(set(out.values()))
 
 
 def main():
@@ -142,19 +163,24 @@ def main():
     ap.add_argument("--ssh", default="ssh")
     ap.add_argument("--notify", default="/root/stocklana/tg-notify.sh")
     ap.add_argument("--timeout", type=int, default=10)
+    ap.add_argument("--kind", default="solana", choices=["solana", "evm"])
+    ap.add_argument("--chain", default=None)
+    ap.add_argument("--spool", default="alerts.jsonl")
     a = ap.parse_args()
-    if not re.fullmatch(r"[a-z]+", a.net) or not re.fullmatch(r"[a-z_][a-z0-9_-]*@[A-Za-z0-9.-]+", a.site) or not re.fullmatch(r"[A-Za-z0-9._/-]+", a.site_dir) or ".." in a.site_dir.split("/"):
+    if not re.fullmatch(r"[a-z][a-z0-9-]*", a.net) or not re.fullmatch(r"[a-z_][a-z0-9_-]*@[A-Za-z0-9.-]+", a.site) or not re.fullmatch(r"[A-Za-z0-9._/-]+", a.site_dir) or ".." in a.site_dir.split("/") \
+            or not re.fullmatch(r"alerts[a-z0-9-]*\.jsonl", a.spool) or (a.chain is not None and not re.fullmatch(r"[a-z][a-z0-9-]*", a.chain)):
         log("bad arguments")
         return 0
-    chain = f"solana-{a.net}"
+    chain = a.chain or f"solana-{a.net}"
+    addr_re = HEX if a.kind == "evm" else B58
     label = f"SharePot [{a.net}] · Vaults {chain}"
     os.makedirs(a.out, mode=0o700, exist_ok=True)
     home_parts = [p for p in os.path.abspath(a.home).split("/") if p]
     try:
-        pools = pools_of(a.config, a.net)
+        pools, symbols = pools_of(a.config, a.net, a.kind)
     except Exception as e:
         log("config refused:", e)
-        pools = {}
+        pools, symbols = {}, []
     try:
         owner = os.stat(os.path.join(a.home, "data"), follow_symlinks=False).st_uid   # the keeper user (setup made it so)
     except OSError:
@@ -187,7 +213,7 @@ def main():
                         except OSError as e:
                             log(f"{pool}/{name}: refused ({e})")
                             continue
-                        bad = valid(name, data, pool)
+                        bad = valid(name, data, pool, a.kind)
                         if bad:
                             log(f"{pool}: refused {bad}")
                             continue
@@ -204,7 +230,7 @@ def main():
         finally:
             os.close(net_fd)
     for d in os.listdir(a.out):   # staging only for the configured pools
-        if B58.fullmatch(d) and d not in pools:
+        if addr_re.fullmatch(d) and d not in pools:
             for f in os.listdir(os.path.join(a.out, d)):
                 os.unlink(os.path.join(a.out, d, f))
             os.rmdir(os.path.join(a.out, d))
@@ -237,17 +263,18 @@ def main():
         now = int(time.time())
         st = state.setdefault(pool, {})
         sym = pools[pool]
+        tag = "" if a.kind == "evm" else f" {sym}"   # EVM: one set of files for the chain
         if err:
             log(f"{pool}: publish FAILED: {str(err)[:200]}")
             if not st.get("failingSince"):
                 st["failingSince"] = now
             if now - st.get("alertedAt", 0) >= 6 * 3600:
                 st["alertedAt"] = now
-                notify(a.notify, f"{label} {sym}: the keeper's files do not reach the site", f"{str(err)[:300]}\nFailing since {time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(st['failingSince']))}. The site's plan goes stale after 15 min and /api/health reports the keeper as stale; the vaults keep running. Check ssh from Tokyo to {a.site}.", f"vaultkeeper:push-{chain}-{sym}")
+                notify(a.notify, f"{label}{tag}: the keeper's files do not reach the site", f"{str(err)[:300]}\nFailing since {time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(st['failingSince']))}. The site's plan goes stale after 15 min and /api/health reports the keeper as stale; the vaults keep running. Check ssh from Tokyo to {a.site}.", f"vaultkeeper:push-{chain}-{sym}")
         else:
             log(f"{pool}: published {', '.join(names)}")
             if st.get("failingSince"):
-                notify(a.notify, f"{label} {sym}: the keeper's files reach the site again", f"After failing since {time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(st['failingSince']))}.", f"vaultkeeper:push-ok-{chain}-{sym}")
+                notify(a.notify, f"{label}{tag}: the keeper's files reach the site again", f"After failing since {time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(st['failingSince']))}.", f"vaultkeeper:push-ok-{chain}-{sym}")
             state[pool] = {}
     write_atomic(a.out, ".push-state.json", json.dumps(state).encode())
 
@@ -259,7 +286,7 @@ def main():
         return 0
     try:
         try:
-            data, wfd = read_regular(sfd, "alerts.jsonl", SPOOL_MAX, owner, write=True)
+            data, wfd = read_regular(sfd, a.spool, SPOOL_MAX, owner, write=True)
         except OSError as e:
             log("spool refused:", e)
             return 0
@@ -272,7 +299,7 @@ def main():
     now = int(time.time())
     astate_f = os.path.join(a.out, ".alert-state.json")
     sent_at = [t for t in load_json(astate_f, {}).get("sent", []) if isinstance(t, int) and now - t < 3600]
-    syms = sorted(pools.values(), key=len, reverse=True)
+    syms = sorted(symbols, key=len, reverse=True)
     prefix = f"SharePot [{a.net}] · Vaults {chain}"
     sent = held = dropped = 0
     for line in data[:SPOOL_MAX].decode("utf-8", errors="replace").splitlines():
