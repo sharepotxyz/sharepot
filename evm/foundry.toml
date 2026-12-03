@@ -13,3 +13,13 @@ evm_version = "cancun"
 [rpc_endpoints]
 robinhood_testnet = "${ROBINHOOD_TESTNET_RPC}"
 robinhood = "${ROBINHOOD_RPC}"
+
+# The vault invariant suites (test/VaultInvariants.t.sol): one weighted `step` per call.
+[profile.default.invariant]
+runs = 32
+depth = 200
+
+# The mutation pass (evm/mutation/run.sh): the same build, shorter invariant campaigns.
+[profile.mutation.invariant]
+runs = 6
+depth = 150
