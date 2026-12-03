@@ -11,8 +11,8 @@ are only ever named by path; no command here prints one. `E=/root/stocklana/secr
 | Host | Runs | Keys |
 |---|---|---|
 | VPS (`sharepot@207.180.222.242`) | the site (pm2 `sharepot-base`), the perp daily job, the demo bots | perp operator, gas faucet, bots — **never** a vault key |
-| Tokyo, user `vaultkeeper` | the Base vault keeper + its desk, every 2 min, from `/srv/vault-keeper/app` (shared with the Solana keeper; the two wrappers never run their keepers at once) | copies in `/srv/vault-keeper/keys/`: `base-vault-keeper.key`, `base-vault-desk.key`, `alpaca-data.env` (+ `base-sepolia-rpc` if a private RPC exists) |
-| Tokyo, root | the cron wrapper `/root/stocklana/base-vault-keeper-cron.sh` (runs the keeper as `vaultkeeper`, then restocks the desk, publishes, forwards alerts), the perp verifier | the platform seed (desk restocks), the pools' admin, guardian, deployer, root's ssh key — never readable by `vaultkeeper` |
+| Tokyo, user `vaultkeeper-base` | the Base vault keeper + its desk, every 2 min, from `/srv/vault-keeper-base/app` — its own user, home, keys, spool, lock and cgroup scope: the Solana keeper's `vaultkeeper` cannot read its keys, nor it the Solana ones (audit 2026-12-03 whitebox-app #1) | copies in `/srv/vault-keeper-base/keys/`: `base-vault-keeper.key`, `base-vault-desk.key`, `alpaca-data.env` (+ `base-sepolia-rpc` if a private RPC exists) |
+| Tokyo, root | the cron wrapper `/root/stocklana/base-vault-keeper-cron.sh` (runs the keeper as `vaultkeeper-base`, then restocks the desk, publishes, forwards alerts), the perp verifier, the dashboard | the platform seed (desk restocks), the pools' admin, guardian, deployer (as an encrypted keystore for forge), root's ssh key — never readable by `vaultkeeper-base` |
 
 Who is who (read from the chain 2026-12-03): the pools' admin `0x22c7…F533` (`$E/perp-admin.key`), operator
 `0xa6E9…Ecd7` (`$E/perp-operator.key`, VPS), the deployer `0x147F…B735` (`$E/deployer.env`: owner of the mock
@@ -23,12 +23,14 @@ from the visitor's wallet, no faucet.
 ## 0. Before
 
 - [ ] `main` has this branch merged, the security review mark is current (`deploy-base.sh` refuses otherwise).
-- [ ] Tests green: `node --test server/evm-vault/strategy.test.mjs server/evm-vault/wrapper.test.mjs server/solana-vault/wrapper.test.mjs`,
+- [ ] Tests green: `node --test server/evm-vault/*.test.mjs server/vault-index.test.mjs server/solana-vault/wrapper.test.mjs server/solana-perp/site.test.mjs`,
       `(cd evm && forge test)`, `bash scripts/base-vault-e2e.sh` (anvil, ~5 min, 48 checks; results in `/tmp/bvault-e2e`).
 - [ ] **Do not run `deploy-base.sh` between the merge and step 4's commit**: the merged `chains.json` already has the
       new pools as placeholders (`"pool": ""`) and the old ones retired, so the build refuses ("every deployed pool is
       retired and the new pools are placeholders") and nothing is restarted — the live site keeps running the old build.
 - [ ] The deployer and the pools' admin have Base Sepolia ETH (the deploy ≈ 0.05 ETH; setup sends 0.13 ETH from the admin).
+- [ ] No private key on any command line, ever (every local user can read `/proc/<pid>/cmdline`: audit 2026-12-03
+      whitebox-app #2): forge gets the deployer as an encrypted keystore (step 2), every other script reads key FILES.
 
 ## 1. Keys (Tokyo; prints addresses only; they never leave this host)
 
@@ -39,15 +41,19 @@ node scripts/base-vault-init.mjs keys --keeper-key $E/base-vault-keeper.key --de
 
 ## 2. Contracts (forge; the deployer broadcasts, the pools' admin becomes the admin of everything)
 
+The deployer's key reaches forge only as an encrypted keystore (Web3 secret storage v3) and a password file, both 600
+under `$E`: their PATHS are on the command line, never the key.
+
 ```bash
-cd /root/stocklana/repo/evm
+cd /root/stocklana/repo
+node scripts/base-vault-init.mjs keystore --key $E/deployer.env --out $E/deployer.keystore.json --password-file $E/deployer.keystore.pass   # prints the address
+cd evm
 OPERATOR=$(cast call 0x834412789E5D585f4835670909f64Aaf6dacAC5F 'operator()(address)' --rpc-url "$RPC")
 GUARDIAN=$(cast call 0x834412789E5D585f4835670909f64Aaf6dacAC5F 'guardian()(address)' --rpc-url "$RPC")
 ADMIN=$(cast call 0x834412789E5D585f4835670909f64Aaf6dacAC5F 'admin()(address)' --rpc-url "$RPC")
-KEEPER=<keeper address of step 1> DESK=<desk address of step 1>
-# the deployer's key goes to forge on its command line only (never echoed): read it into a variable first
-PK=$(grep -o '0x[0-9a-fA-F]\{64\}' /root/stocklana/secrets/evm/deployer.env | head -1)
-OPERATOR=$OPERATOR GUARDIAN=$GUARDIAN ADMIN=$ADMIN KEEPER=$KEEPER DESK=$DESK forge script script/DeployVaults.s.sol --rpc-url "$RPC" --broadcast --slow --private-key "$PK"; unset PK
+KEEPER=<keeper address of step 1> DESK=<desk address of step 1> DEPLOYER=<the address the keystore step printed>
+OPERATOR=$OPERATOR GUARDIAN=$GUARDIAN ADMIN=$ADMIN KEEPER=$KEEPER DESK=$DESK forge script script/DeployVaults.s.sol --rpc-url "$RPC" --broadcast --slow \
+  --keystore $E/deployer.keystore.json --password-file $E/deployer.keystore.pass --sender $DEPLOYER
 ```
 
 It deploys the mock USDC, the stable vault (turnover 10,000 bps), per token a v2 pool (long 2x, hedge, short 1x,
@@ -87,18 +93,17 @@ commit `server/evm/chains.json` on `main` (with the security review mark).
 ## 5. The site and the job (VPS) and the keeper's code (Tokyo)
 
 `deploy-base.sh` (outside the repo) needs one addition, after its `verify-app` block: the keeper's reviewed copy in the
-keeper user's home (root-owned; the Solana deploy keeps the same copy), the Tokyo wrappers, and the demo bots' second
+Base keeper user's home (root-owned, its own: the Solana keeper keeps its own copy), the Tokyo wrapper, and the demo bots' second
 run moved out of the user lead (their `:47` run is in the 15:40–16:00 ET gap, where every request is refused):
 
 ```bash
-if [ -d /srv/vault-keeper/app ]; then
-  rsync -a --delete --exclude '*.test.mjs' server/ /srv/vault-keeper/app/server/
-  mkdir -p /srv/vault-keeper/app/evm && rsync -a --delete evm/abi/ /srv/vault-keeper/app/evm/abi/ && rsync -a idl/sharepot_perp.json idl/sharepot_vault.json /srv/vault-keeper/app/idl/
-  chown -R root:root /srv/vault-keeper/app && chmod -R u+rwX,go+rX,go-w /srv/vault-keeper/app
+if [ -d /srv/vault-keeper-base/app ]; then
+  rsync -a --delete --exclude '*.test.mjs' server/ /srv/vault-keeper-base/app/server/
+  mkdir -p /srv/vault-keeper-base/app/evm /srv/vault-keeper-base/app/idl && rsync -a --delete evm/abi/ /srv/vault-keeper-base/app/evm/abi/ && rsync -a idl/sharepot_perp.json /srv/vault-keeper-base/app/idl/
+  chown -R root:root /srv/vault-keeper-base/app && chmod -R u+rwX,go+rX,go-w /srv/vault-keeper-base/app
   install -m 0700 scripts/base-vault-keeper-cron.sh /root/stocklana/base-vault-keeper-cron.sh
-  install -m 0700 scripts/solana-vault-keeper-cron.sh /root/stocklana/solana-vault-keeper-cron.sh   # now shares the keeper-user lock
   install -m 0600 scripts/solana-vault-publish.py /root/stocklana/solana-vault-publish.py           # now also --kind evm
-  echo "vault keeper code on Tokyo updated to this version (/srv/vault-keeper/app)"
+  echo "Base vault keeper code on Tokyo updated to this version (/srv/vault-keeper-base/app)"
 fi
 # BLINE: '17,37 * * * * …perp-bot.mjs…' instead of '17,47' (and the same change in the sharepot crontab on the VPS)
 ```
@@ -121,19 +126,34 @@ $1,000 of test USDC in the stable vault and in each stock vault, never withdrawn
 keeps a NAV and a turnover cap; a fall before its exits fill is shared). Done where the seed already has shares or a
 deposit waiting.
 
+## 6b. The old pools' treasury leaves them (after their users; dry run first)
+
+The retired pools are settled while anyone but their old treasury holds more than dust (`PERP_RETIRED_DUST_RAW`); the
+treasury (the deployer, `0x147F…B735`) holds their fee shares, and every user's exit fee adds to them, so it leaves
+LAST: once the job's log (or its one Telegram: "only the old treasury's fee shares are left") says so, and while days
+are still scheduled there (~2 weeks after the last user):
+
+```bash
+EVM_CHAIN=base-sepolia node scripts/base-vault-init.mjs retire-treasury --treasury-key $E/deployer.env          # read it
+EVM_CHAIN=base-sepolia node scripts/base-vault-init.mjs retire-treasury --treasury-key $E/deployer.env --yes    # asks to exit every share
+# after that close has settled (~7 h): withdraws the exits that filled
+EVM_CHAIN=base-sepolia node scripts/base-vault-init.mjs retire-treasury --treasury-key $E/deployer.env --yes
+```
+
 ## 7. The keeper on Tokyo (once; the order matters)
 
 ```bash
 cd /root/stocklana/repo
-# the keeper user's Base keys (the user exists since the Solana keeper; made here otherwise). Must end with every
-# "ok: vaultkeeper cannot read …" (root's ssh key, Telegram, the seed, the pools' admin/guardian/operator, the deployer)
+# its own user vaultkeeper-base, its home, its keys (prints paths and yes/no only). It must end with every "ok: … cannot
+# read …": root's ssh key, Telegram, the seed, the pools' admin/guardian/operator, the deployer, AND the Solana keeper's
+# keys for vaultkeeper-base and the Base keys for vaultkeeper (neither keeper can read the other chain's keys)
 bash scripts/base-vault-keeper-setup.sh
-# its code: the rsync block of step 5 (or deploy-base.sh again now that the user exists)
+# its code: the rsync block of step 5 (or deploy-base.sh again now that /srv/vault-keeper-base/app exists)
 # the site's data dir for the keeper's files exists (the site makes it at start: perp/base-sepolia/<stable vault>)
 SV=$(node -e 'console.log(require("./server/evm/chains.json")["base-sepolia"].stableVault.toLowerCase())')
 ssh -o BatchMode=yes -i /root/.ssh/sharepot_ops sharepot@207.180.222.242 "test -d ~/data/perp/base-sepolia/$SV && echo site data dir ok"
 # a dry run as the keeper user: computes and prints the plan, sends and writes nothing
-(cd /srv/vault-keeper/app && runuser -u vaultkeeper -- env -i HOME=/srv/vault-keeper EVM_CHAIN=base-sepolia CLUSTER=base-sepolia DATA_DIR=/srv/vault-keeper/data ALPACA_ENV_FILE=/srv/vault-keeper/keys/alpaca-data.env /opt/node22/bin/node server/evm-vault/keeper.mjs plan | tail -5)
+(cd /srv/vault-keeper-base/app && runuser -u vaultkeeper-base -- env -i HOME=/srv/vault-keeper-base EVM_CHAIN=base-sepolia CLUSTER=base-sepolia DATA_DIR=/srv/vault-keeper-base/data ALPACA_ENV_FILE=/srv/vault-keeper-base/keys/alpaca-data.env /opt/node22/bin/node server/evm-vault/keeper.mjs plan | tail -5)
 # one real run through the wrapper, then its log
 /root/stocklana/base-vault-keeper-cron.sh; tail -20 /root/stocklana/logs/vault-keeper-base-sepolia.log
 # the cron line (deploy/crontab-base-vault.txt): back up first, match on the wrapper's full path only
@@ -141,17 +161,21 @@ crontab -l > /tmp/cron.bak && { crontab -l | grep -qF '/root/stocklana/base-vaul
 ```
 
 The root crontab is watched by the sentinel (`/root/ops/crontab/`): one added line is taken into its baseline. The
-Base line runs on odd minutes, the Solana one on even minutes; each waits for the other's keeper (shared lock) anyway.
+Tokyo dashboard (`/root/stocklana/dash/perp.py`) reads `/api/health`'s `vaultKeeper` on its own, as `sperp.py` does for
+Solana: a stale or failing keeper, a missed gap, low or unknown ETH, an insolvent vault, the stable vault's sessions
+blocked by a late pool or a stuck transaction turns red and goes to Telegram.
 
 ## 8. Check
 
 - `curl -s https://base.sharepot.xyz/api/health` → `pools` (3, each with `stockVault`), `retiredPools` (3), `vaults`,
   `usdc`, `userLeadSecs: 1200`, `treasury` = the stable vault, `ok: true`, `vaultKeeper[*]`: `stale: false`,
-  `ageSecs` < 180, `keeperEth`/`deskEth` > 0.005.
+  `ageSecs` < 180, `keeperEth`/`deskEth` > 0.005, `missed`/`sessionsBlocked` false, `insolvent` [], `stuckTx` 0
+  (`ok` is false when any of those is wrong; `error` is a kind such as `rpc` or `keys`, the message is in the Tokyo log).
 - `curl -s https://base.sharepot.xyz/api/vault-plan` is not `null` within 4 minutes: three pools, streaks, actions.
 - Tokyo `/root/stocklana/logs/vault-keeper-base-sepolia.log`: no `FAILED`; each run ends with `[vault publish] …:
   published …` and `[vault wrapper] keeper exit 0`; `[desk restock base-sepolia] desk stocked`.
-- `ps -o user= -C node` while it runs shows `vaultkeeper`; `/srv/vault-keeper/keys/` has no `base-vault-seed.key`.
+- `ps -o user= -C node` while it runs shows `vaultkeeper-base` (the Solana keeper: `vaultkeeper`); `/srv/vault-keeper-base/keys/`
+  has no `base-vault-seed.key`, `/srv/vault-keeper/keys/` no Base key.
 - After the first close of the new pools (the evening after the deploy): the vaults' days priced (`/api/vault-events?v=stable`:
   `Closed`), the stock vaults half/half (`Traded`). After three closes with a side 20 % ahead the vaults act in the gap
   (20 min before the bell): the log shows the decisions and `desk +x.xx%`; after the cutoff `vaultKeeper[*].lastGap.result`
@@ -159,7 +183,11 @@ Base line runs on odd minutes, the Solana one on even minutes; each waits for th
 - The old pools: `/api/days?pool=0x8344…` still answers; the job's log says `retired and empty …` once one holds nothing.
 - Alerts (Tokyo `tg-notify.sh`, keys per kind): a run failing for 30 min, a failure inside a gap, a missed close, the
   keeper's or the desk's ETH below 0.005, an empty gap, a trade that did not fit the turnover cap (once per vault, pool
-  and day), an exit claimed behind a vault's back, a transaction unmined for 15 min, an insolvent vault (only the
+  and day), an exit claimed behind a vault's back, a transaction unmined for 3 min (replaced at its nonce by a cancel,
+  with fees 30 % higher; the next run resends what is still needed), the stable vault's sessions blocked by a late
+  pool (3 of its 4 slots open, or the oldest 12 h past its cutoff: at 4 every member's deposit and withdrawal is
+  refused), the keeper killed by its timeout or failing 3 runs in a row (the wrapper), a run that did not finish (the
+  next run), an insolvent vault (only the
   admin's `topUp` refills it; USDC sent any other way is ignored by its books), a failed copy to the site, the desk's
   top-ups at their daily cap or failing, bad settings.
 

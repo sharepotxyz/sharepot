@@ -11,6 +11,7 @@
 # alerts go to a spool; nothing leaves this host. Own ports (anvil 56545, site 56543), leaves nothing running.
 # Results in $E2E_DIR (default /tmp/bvault-e2e): results.json and every process's log. ~5 minutes.
 #   bash scripts/base-vault-e2e.sh
+#   E2E_EVM_DIR=<another checkout's evm/> bash scripts/base-vault-e2e.sh   (the contracts of a given commit)
 set -euo pipefail
 export PATH=/root/stocklana/tools/node22/bin:/root/.foundry/bin:$PATH
 cd "$(dirname "$0")/.."
@@ -18,7 +19,8 @@ export E2E_DIR="${E2E_DIR:-/tmp/bvault-e2e}"
 rm -rf "$E2E_DIR"; mkdir -p "$E2E_DIR"
 export E2E_RPC_PORT="${E2E_RPC_PORT:-56545}" E2E_PORT="${E2E_PORT:-56543}"
 export E2E_RPC="http://127.0.0.1:$E2E_RPC_PORT"
-# chain time starts at 2030-01-01T00:00:00Z: the fake calendar's sessions are an hour long from there
+# chain time starts at 2030-01-01T00:00:00Z: the fake calendar's sessions are 6 hours long from there (the pools keep
+# cutoffs at least 6 h apart)
 export E2E_T0=1893456000
 anvil --port "$E2E_RPC_PORT" --accounts 20 --timestamp "$E2E_T0" --silent > "$E2E_DIR/anvil.log" 2>&1 &
 APID=$!

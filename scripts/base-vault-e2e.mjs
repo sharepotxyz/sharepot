@@ -2,7 +2,7 @@
 // users and members act with their own keys (anvil's test mnemonic); the daily job, the verifier, the init script, the
 // keeper, root's desk restock and the site are the real programs, each run as its own process. Chain time is moved on
 // with anvil's clock (evm_setNextBlockTimestamp): every step is run at the moment it would happen on Base Sepolia, on
-// the fake calendar the job and the desk share (EVM_PERP_FAKE_FILE: hour-long sessions). Every amount checked is
+// the fake calendar the job and the desk share (EVM_PERP_FAKE_FILE: 6-hour sessions). Every amount checked is
 // recomputed here from the chain.
 import fs from "node:fs";
 import path from "node:path";
@@ -13,7 +13,9 @@ const viem = await import(new URL("../server/node_modules/viem/_esm/index.js", i
 const { mnemonicToAccount } = await import(new URL("../server/node_modules/viem/_esm/accounts/index.js", import.meta.url));
 const DIR = process.env.E2E_DIR, RPC = process.env.E2E_RPC, PORT = Number(process.env.E2E_PORT), T0 = Number(process.env.E2E_T0);
 const SITE = `http://127.0.0.1:${PORT}`;
-const DAY = 3600, LEAD = 1200, MARGIN = 120, DISPUTE = 60, PROPOSE_DELAY = 60;
+// the contracts' Foundry project (E2E_EVM_DIR: another checkout of evm/, e.g. a commit's, while evm/ is being changed)
+const EVM = process.env.E2E_EVM_DIR ?? path.join(REPO, "evm");
+const DAY = 6 * 3600, LEAD = 1200, MARGIN = 120, DISPUTE = 60, PROPOSE_DELAY = 60;
 const ONE = 100_000_000n, USD = 1_000_000n;
 const MN = "test test test test test test test test test test test junk";
 const t0 = Date.now(), log = (...a) => console.log(`[e2e +${Math.round((Date.now() - t0) / 1000)}s]`, ...a);
@@ -81,8 +83,10 @@ const init = (args) => runOnce("init", ["scripts/base-vault-init.mjs", ...args])
 const keeperAlerts = () => { try { return fs.readFileSync(alertsFile, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; } };
 const api = async (p) => { const r = await fetch(SITE + p); return { status: r.status, headers: r.headers, body: await r.json().catch(() => null), text: null }; };
 
-function forge(script, env) {
-  const r = spawnSync("forge", ["script", script, "--rpc-url", RPC, "--broadcast", "--private-key", hexKey(0)], { cwd: path.join(REPO, "evm"), env: { ...process.env, ...env }, encoding: "utf8", timeout: 600_000 });
+// the deploy as on Base Sepolia: the deployer's key reaches forge as an encrypted keystore (init keystore), never on its
+// command line (DeployPerp, a local test pool, takes anvil's public key directly)
+function forge(script, env, wallet = ["--private-key", hexKey(0)]) {
+  const r = spawnSync("forge", ["script", script, "--rpc-url", RPC, "--broadcast", ...wallet], { cwd: EVM, env: { ...process.env, ...env }, encoding: "utf8", timeout: 600_000 });
   fs.appendFileSync(path.join(DIR, "forge.log"), (r.stdout ?? "") + (r.stderr ?? ""));
   if (r.status !== 0) throw new Error(`forge ${script} failed: ${(r.stderr || r.stdout).slice(-600)}`);
   return r.stdout;
@@ -94,14 +98,14 @@ async function main() {
   const v1out = forge("script/DeployPerp.s.sol", { OPERATOR: A.operator.address, GUARDIAN: A.guardian.address, TREASURY: A.oldTreasury.address, MOCK_SYMBOL: "NVDAc", FEE_BPS: "0", DISPUTE_WINDOW_SECS: String(DISPUTE) });
   const v1 = v1out.match(/SharePotPerp (0x[0-9a-fA-F]{40})/)[1];
   const token = { NVDA: v1out.match(/MockStock NVDAc (0x[0-9a-fA-F]{40})/)[1] };
-  const art = JSON.parse(fs.readFileSync(path.join(REPO, "evm/out/MockStock.sol/MockStock.json"), "utf8"));
+  const art = JSON.parse(fs.readFileSync(path.join(EVM, "out/MockStock.sol/MockStock.json"), "utf8"));
   const deployer = viem.createWalletClient({ account: A.admin, chain, transport: viem.http(RPC) });
   for (const sym of ["TSLA", "META"]) {
     const h = await deployer.deployContract({ abi: art.abi, bytecode: art.bytecode.object, args: [`${sym}c (SharePot testnet mock)`, `${sym}c`, 8] });
     token[sym] = (await pub.waitForTransactionReceipt({ hash: h })).contractAddress;
     await tx(A.admin, token[sym], art.abi, "setMintCap", [10_000n * ONE]);
   }
-  // ---------------------------------------------------------------- the fake calendar (session i closes at T0 + i h)
+  // ---------------------------------------------------------------- the fake calendar (session i closes at T0 + 6 h × i)
   const closes = { NVDA: [100, 101, 102, 101.5, 102.5, 103, 103.5, 104], TSLA: [200, 202, 201, 203, 204, 205, 204, 206], META: [300, 297, 300, 303, 300, 302, 301, 303] };
   const dateOf = (i) => new Date(Date.parse("2030-01-01T12:00:00Z") + i * 864e5).toISOString().slice(0, 10);
   fs.writeFileSync(fakeFile, JSON.stringify({ start: T0, daySecs: DAY, base: "2030-01-01", closes: Object.fromEntries(Object.entries(closes).map(([s, xs]) => [s, Object.fromEntries(xs.map((x, k) => [dateOf(k + 1), x]))])) }));
@@ -113,9 +117,12 @@ async function main() {
   check("job (before the vaults): schedules the old NVDA pool", j.code === 0 && /NVDA\] scheduled 14 day/.test(j.text), j.text.slice(-600));
   await tx(A.dave, token.NVDA, mockAbi, "mint", [A.dave.address, 100n * ONE]); await tx(A.dave, token.NVDA, mockAbi, "approve", [v1, 2n ** 255n]);
   await tx(A.dave, v1, perpAbi, "requestDeposit", [0, 50n * ONE]);
+  const ks = init(["keystore", "--key", keyFile("admin"), "--out", path.join(DIR, "keys", "deployer.keystore.json"), "--password-file", path.join(DIR, "keys", "deployer.keystore.pass")]);
+  check("init keystore: the deployer's key as an encrypted keystore for forge (no key on a command line)", ks.code === 0 && ks.text.includes(A.admin.address) && !ks.text.includes(hexKey(0).slice(2)), ks.text);
   forge("script/DeployVaults.s.sol", { OPERATOR: A.operator.address, GUARDIAN: A.guardian.address, KEEPER: A.keeper.address, DESK: A.desk.address, TOKENS: `${token.NVDA} ${token.TSLA} ${token.META}`,
-    DISPUTE_WINDOW_SECS: String(DISPUTE), USER_LEAD_SECS: String(LEAD), ADMIN: A.poolAdmin.address });
-  const broadcast = path.join(REPO, "evm/broadcast/DeployVaults.s.sol/31337/run-latest.json");
+    DISPUTE_WINDOW_SECS: String(DISPUTE), USER_LEAD_SECS: String(LEAD), ADMIN: A.poolAdmin.address },
+    ["--keystore", path.join(DIR, "keys", "deployer.keystore.json"), "--password-file", path.join(DIR, "keys", "deployer.keystore.pass"), "--sender", A.admin.address]);
+  const broadcast = path.join(EVM, "broadcast/DeployVaults.s.sol/31337/run-latest.json");
   // the config as committed before the deploy: the new pools are placeholders, the old one is retired
   const placeholder = (sym) => ({ symbol: sym, tokenSymbol: `${sym}c`, pool: "", token: token[sym], deployBlock: 0, stockVault: "" });
   fs.writeFileSync(env0.EVM_CHAINS, JSON.stringify({ anvil: { name: "anvil", chainId: 31337, rpc: "https://sepolia.base.org", explorer: "https://sepolia.basescan.org", test: true, stocks: [],
@@ -139,7 +146,9 @@ async function main() {
   // what DeployVaults could leave undone or a later change could undo: the turnover of a stock vault (its admin is still
   // the deployer until the pools' admin accepts it), a pool's lead (the pools' admin's at once)
   await tx(A.admin, sv("META"), stockAbi, "configure", [8, 3000n]);
-  await tx(A.poolAdmin, pools.TSLA.pool, perpAbi, "setUserLead", [600n]);
+  // (the pools' admin: ADMIN at once, or — with the two-step hand-over — still the deployer until setup accepts it)
+  const poolAdminNow = low(await read(pools.TSLA.pool, perpAbi, "admin")) === low(A.poolAdmin.address) ? A.poolAdmin : A.admin;
+  await tx(poolAdminNow, pools.TSLA.pool, perpAbi, "setUserLead", [600n]);
   let r = init(setupArgs);
   check("init setup: a dry run sends nothing and lists what it would do (the vaults' admin, turnover, lead, the desk's ETH and stock)", r.code === 0 && /dry run/.test(r.text) && (r.text.match(/would: [^\n]*vault 0x[0-9a-fA-F]{40}: admin/g) ?? []).length === 4 && /would: META stock vault: turnover 2500/.test(r.text) && /would: TSLA pool: user lead 1200/.test(r.text) && /would: desk: 1000000 test USDC/.test(r.text) && !/0x[0-9a-f]{64}/.test(r.text), r.text.slice(-900));
   r = init([...setupArgs, "--yes"]);
@@ -286,7 +295,7 @@ async function main() {
   const h = (await api("/api/health")).body;
   check("health: the vaults, the USDC, the user lead, the live pools apart from the retired one", h.vaults?.stable === STABLE && h.vaults.stock.length === 3 && h.vaults.stock.every((x) => x.vault === sv(x.symbol)) && h.usdc === USDC && h.userLeadSecs === LEAD &&
     h.pools.length === 3 && h.retiredPools.length === 1 && h.retiredPools[0].pool === v1, JSON.stringify(h).slice(0, 700));
-  check("health: the keeper is fresh, ok, and its last gaps are recorded (done)", h.ok === true && h.vaultKeeper.length === 3 && h.vaultKeeper.every((x) => !x.stale && x.ok) && h.vaultKeeper.find((x) => x.symbol === "TSLA").lastGap?.result === "done" && typeof h.vaultKeeper[0].keeperEth === "number",
+  check("health: the keeper is fresh, ok (no missed gap, ETH known and enough, nothing insolvent, sessions not blocked, nothing stuck), and its last gaps are recorded (done)", h.ok === true && h.vaultKeeper.length === 3 && h.vaultKeeper.every((x) => !x.stale && x.ok && !x.bad && !x.missed && !x.keeperEthUnknown && !x.deskEthUnknown && x.insolvent.length === 0 && !x.sessionsBlocked && x.stuckTx === 0 && x.error === null) && h.vaultKeeper.find((x) => x.symbol === "TSLA").lastGap?.result === "done" && typeof h.vaultKeeper[0].keeperEth === "number",
     JSON.stringify(h.vaultKeeper).slice(0, 700));
   const hs = (await api("/api/vault-history?v=stable")).body, hm = (await api("/api/vault-history?s=META")).body;
   const row5 = hs.closes.find((x) => x.key === C(5));
