@@ -34,6 +34,8 @@ import { CHAIN_KEY, POOLS, State, chainNow, dataDir, ix, keypairFrom, readDay, r
 import { sourcesFor } from "./sources.mjs";
 import { evidenceBytes, overCap, valueFor } from "./value.mjs";
 import { guardProcess, firstLine } from "../retry.mjs";
+import { assertPaperKey } from "../prices.mjs";
+import { verifyAction } from "../perp-verify.mjs";
 import { notify, notifyFlush } from "../notify.mjs";
 
 const AHEAD_DAYS = Number(process.env.PERP_AHEAD_DAYS ?? 14);
@@ -271,19 +273,18 @@ async function verifyProposal(pool, dataRoot, src, st, now) {
   let r;
   try { r = await valueFor(pool, date, e.cutoff, now, src, { closedSessions: skipped }); }
   catch (err) { r = { ok: false, reason: `the price sources failed: ${noUrl(err)}` }; }
-  if (!r.ok) {
-    const seen = readVerified(pool, dataRoot);
-    if (!r.alert && sameProposal(seen, e)) return `day ${day} (${date}) not recomputable right now (${r.reason}); this proposal already matched at ${seen.at}: not alerting`;
-    if (keyFile && !sameProposal(seen, e) && now >= e.proposedAt + st.disputeWindowSecs - REJECT_UNVERIFIED_SECS) {
-      return reject(`proposed ${Number(e.value) / 1e8} but this host could not recompute it before the dispute window's last hour (${r.reason})`);
-    }
+  // every run until the day settles, also after a match: Nasdaq publishes hours after a 30-minute proposal (perp-verify.mjs)
+  const seen = readVerified(pool, dataRoot), matched = sameProposal(seen, e);
+  const act = verifyAction({ r, proposed: e.value, matched, now, windowEnd: e.proposedAt + st.disputeWindowSecs, canReject: !!keyFile, rejectUnverifiedSecs: REJECT_UNVERIFIED_SECS });
+  if (act.act === "reject") return reject(`proposed ${Number(e.value) / 1e8}: ${act.why}`);
+  if (act.act === "wrong") {
+    notify(`${title(pool)}: day ${day} (${date}) WRONG — reject it`, `proposed ${e.value}: ${act.why}; reject before ${deadline}`, key, 30);
+    return `day ${day} WRONG: ${act.why}`;
+  }
+  if (act.act === "quiet") return `day ${day} (${date}) not recomputable right now (${r.reason}); this proposal already matched at ${seen.at}: not alerting`;
+  if (act.act === "unverifiable") {
     notify(`${title(pool)}: cannot verify day ${day} (${date})`, `${r.reason}\nproposed ${Number(e.value) / 1e8}; reject before ${deadline} if in doubt`, `${key}-${e.proposedAt}`, 360);
     return `day ${day} unverifiable: ${r.reason}`;
-  }
-  if (r.value !== e.value) {
-    if (keyFile) return reject(`MISMATCH: proposed ${e.value}, recomputed ${r.value}`);
-    notify(`${title(pool)}: day ${day} (${date}) WRONG — reject it`, `proposed ${e.value} but the sources give ${r.value}; reject before ${deadline}`, key, 30);
-    return `day ${day} MISMATCH: proposed ${e.value}, recomputed ${r.value}`;
   }
   writeAtomic(verifiedFile(pool, dataRoot), JSON.stringify({ day, proposedAt: e.proposedAt, value: e.value.toString(), at: new Date().toISOString() }));
   return `day ${day} (${date}) verified ${Number(e.value) / 1e8}`;
@@ -375,6 +376,7 @@ export function armDeadline(mode, secs = RUN_DEADLINE_SECS) {
 
 async function main() {
   guardProcess((...a) => log(null, ...a));
+  assertPaperKey();   // ALPACA_ENV_FILE naming a live trading key: refuse to start (prices.mjs)
   const mode = process.argv[2] ?? "run";
   if (mode === "run" || mode === "verify") armDeadline(mode);
   const dataRoot = process.env.DATA_DIR ?? path.join(process.cwd(), "data");

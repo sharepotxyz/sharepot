@@ -41,7 +41,8 @@ export function overCap(last, value, capBps) {
  */
 export async function valueFor(pool, date, cutoff, now, sources, { closedSessions = [] } = {}) {
   const m = await sources.closeOf(pool.symbol, date, now, { closedSessions });
-  if (!m.ok) return { ok: false, reason: m.reason, alert: !!m.alert };
+  // `conflict`: Nasdaq's official close is on another cent (prices.mjs officialClose): a verifier rejects on it
+  if (!m.ok) return { ok: false, reason: m.reason, alert: !!m.alert, conflict: !!m.conflict, wait: m.wait ?? null };
   if (m.detail?.official?.agreed !== true) {
     return { ok: false, alert: true, reason: `the ${date} close is not confirmed as official (${m.detail?.official?.rule ?? m.detail?.crossCheck?.note ?? "no confirming source"}) — holding until two sources agree to the cent` };
   }

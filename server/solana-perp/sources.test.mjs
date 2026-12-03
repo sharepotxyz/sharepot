@@ -51,7 +51,7 @@ test("no bar for the last close's session, or no price: no live price", async ()
 // Both at most 2 min old, within 0.2 %; otherwise no price, and the reason is what the vault plan shows.
 
 const tmpKey = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "sp-live-")), "alpaca.env");
-fs.writeFileSync(tmpKey, "ALPACA_KEY_ID=TESTKEY\nALPACA_SECRET_KEY=TESTSECRET\n", { mode: 0o600 });
+fs.writeFileSync(tmpKey, "ALPACA_KEY_ID=PKTESTKEY0001\nALPACA_SECRET_KEY=TESTSECRET\n", { mode: 0o600 });
 process.env.PRICES_RETRY_MS = "1";
 const IEX = JSON.parse(fs.readFileSync(new URL("../fixtures/prices/alpaca-iex-latest-SPY.json", import.meta.url), "utf8"));
 const SIP = fs.readFileSync(new URL("../fixtures/prices/alpaca-sip-SPY-2026-11-27.json", import.meta.url), "utf8");   // 12-02 SIP close: 738.86

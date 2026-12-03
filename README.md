@@ -45,10 +45,11 @@ helpers.
    taken back until the bell (the 0.1 % entry fee is kept).
 2. **About 30 minutes after the bell** the operator proposes the close with the sha256 of its price evidence: Yahoo's
    final close, matched to the cent by Alpaca's consolidated-tape (SIP) daily close and, once Nasdaq has published it,
-   by Nasdaq's official close; a dividend added back on its ex-date must be listed with the same amount by a second
-   source; Chainlink's feed for the stock **on Base mainnet** must be within 1 %. Without Alpaca the close waits for
-   Nasdaq. The operator can never propose a move over 50 % in a day.
-3. **For 6 hours** the close can be disputed: an independent host recomputes it and rejects it on-chain if it differs.
+   by Nasdaq's official close; the day's dividend (an amount added back on its ex-date, or none) must be confirmed by
+   two of Yahoo, Alpaca and Nasdaq; Chainlink's feed for the stock **on Base mainnet** must be within 1 %. Without
+   Alpaca the close waits for Nasdaq. The operator can never propose a move over 50 % in a day.
+3. **For 6 hours** the close can be disputed: an independent host recomputes it on every run and rejects it on-chain if
+   it differs, or if a source published later contradicts it.
 4. **Settlement**: the matched part of each side moves by its tier's multiple of the stock's move; the crowded side pays
    funding to the thin side. A tier can lose at most what it holds; it never goes negative.
 

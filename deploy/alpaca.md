@@ -17,17 +17,38 @@ length.
   the old rule stands; elsewhere → hold + alert). **Never weaker:** Yahoo alone is not a close any more, on either
   chain — on Base, "Yahoo + Chainlink within 1 %" after Nasdaq's 30-min grace used to pass; Chainlink is now a sanity
   check only (it can hold a day, never confirm one).
-* **Dividends (Base only; a Solana value is close × multiplier and has none):** the dividend Yahoo adds back on its
-  ex-date must be listed with the same amount by Alpaca's corporate actions (or, when Alpaca cannot answer, Nasdaq's
-  dividend history). Yahoo posts the ex-dividend event only in its end-of-day rebuild (~5–6 h after the bell): until
-  then the day waits (logged; the usual 2 h "held" Telegram). This is what went wrong on 2026-12-03 (below).
+* **Dividends (Base only; a Solana value is close × multiplier and has none)** — `confirmDividends`, every day, "none"
+  included. Yahoo posts an ex-dividend event only in its end-of-day rebuild (~5–6 h after the bell), so before that
+  its "no dividend" says nothing. The other two sources: Alpaca's corporate actions (13 months back, so a payer always
+  has entries) and Nasdaq's dividend history (both list declared dividends weeks ahead).
+  * Yahoo lists an amount: Alpaca on the same amount confirms it; otherwise Nasdaq decides (two of three, Yahoo one of
+    them). Nobody else on Yahoo's amount: held for a human (alert, with the override command).
+  * Yahoo lists none: if Alpaca or Nasdaq lists one (an Alpaca entry without a usable rate counts), the day waits for
+    Yahoo's rebuild; still none after it (bell + `YAHOO_REBUILD_SECS`, 7 h): held for a human. If nobody lists one,
+    "none" needs **two** sources saying so: Alpaca (entries, none that day), Nasdaq (history, none that day), Yahoo
+    after its rebuild. An empty Alpaca answer is "no record", not "none" — except when Nasdaq has no dividend on record
+    either (the stock pays none: TSLA, recorded 2026-12-03). Short of two, the day waits, never proposes on one source.
+  * A human can settle a dispute: the admin's dividend override (below, "When a dividend is disputed").
+* **The verifier** recomputes every run until the day settles, and **rejects** — even a proposal it matched before —
+  when the sources now contradict it: Nasdaq's official close published on another cent, or Alpaca and Nasdaq both
+  listing a dividend the value lacks or another amount (`server/perp-verify.mjs`, shared by both chains).
+* **Base's "held" Telegram** waits for what the hold waits for: Nasdaq (Alpaca unavailable or on another cent) 5 h
+  after the bell (`PERP_HOLD_ALERT_NASDAQ_SECS`), a dividend or Yahoo's blank rebuild 8 h
+  (`PERP_HOLD_ALERT_DIVIDEND_SECS`), anything else 2 h (`PERP_HOLD_ALERT_SECS`); a hold flagged for a human at once.
+  It names the deadline (the next day's cutoff) and, for a dividend dispute, the override command.
 * **The vault desk's live price** (`server/solana-perp/sources.mjs` `confirmedLive`, the keeper's `liveOf`): market
   open — Yahoo's last regular trade and Alpaca's latest IEX trade, both ≤ 2 min old, within 0.2 %; market closed —
   Yahoo's final price and Alpaca's SIP close of that session (from 15 min after the bell), within 0.2 %. Otherwise no
-  price, no trade, and the reason is in the vault plan (`desk no price: …`).
-* `PRICE_SOURCE=alpaca` (Alpaca as the primary, keys from the environment) is gone; Alpaca's key is read only from the
-  file `ALPACA_ENV_FILE` names, inside the process. The prediction-market resolvers (`server/resolve.mjs`,
-  `server/evm/resolve.mjs`, the `verify-proposals.mjs`) keep their own rule, unchanged.
+  price, no trade, and the reason is in the vault plan (`desk no price: …`). When members who left are owed USDC that
+  only a desk sale can raise and no confirmed price has come for 2 h (counted from when the last session's SIP close
+  became readable), one Telegram ("members who left wait on a desk sale with no confirmed price";
+  `server/solana-vault/desk.mjs` `watchNoPrice`, state in the pool's `desk-noprice.json`).
+* **The key:** read only from the file `ALPACA_ENV_FILE` names, inside the process; only a **paper** key id (`PK…`) is
+  taken — a live trading key (`AK…`, same variable names) is refused before any request, and the perp jobs and
+  verifiers refuse to start with it. No message names the key file (the path goes to the process's own log only), and
+  the evidence names Alpaca's reads `alpaca-sip` / `alpaca-corporate-actions` with the request's path, no URL.
+  `PRICE_SOURCE=alpaca` (Alpaca as the primary, keys from the environment) is gone. The prediction-market resolvers
+  (`server/resolve.mjs`, `server/evm/resolve.mjs`, the `verify-proposals.mjs`) keep their own rule, unchanged.
 * The sites show the evidence's `crossCheck` as "Nasdaq"; a day confirmed by Alpaca before Nasdaq published shows
   Nasdaq as "none" there. Showing `sessions[].official` (and Base's `dividends`) is a web follow-up, not on this branch.
 
@@ -134,6 +155,21 @@ PY
 for f in verify-cron-perp.sh verify-cron-solana-perp.sh perp-admin-propose.sh solana-perp-admin-propose.sh; do bash -n "$f" && grep -c '^export ALPACA_ENV_FILE=' "$f"; done
 ```
 
+And the Base admin wrapper writes a dividend override where Tokyo's verifier reads it too (one line after its
+`DATA_DIR` export; see "When a dividend is disputed" below):
+
+```bash
+cd /root/stocklana && python3 - <<'PY'
+p = "/root/stocklana/perp-admin-propose.sh"; t = open(p).read()
+old = "export DATA_DIR=/root/stocklana/perp-admin-data\n"
+if "PERP_DIVIDEND_ALSO_DATA_DIRS" not in t:
+    assert t.count(old) == 1
+    t = t.replace(old, old + "# a dividend override (PERP_DIVIDEND + PERP_DIVIDEND_REASON) also goes to the verifier's data folder (deploy/alpaca.md)\nexport PERP_DIVIDEND_ALSO_DATA_DIRS=/root/stocklana/verify-data\n", 1)
+    open(p, "w").write(t)
+PY
+bash -n perp-admin-propose.sh && grep -c '^export PERP_DIVIDEND_ALSO_DATA_DIRS=' perp-admin-propose.sh
+```
+
 ### 4. Tokyo: the vault keeper's copy
 
 Proposed change to `scripts/solana-vault-keeper-setup.sh` (not made on this branch):
@@ -180,12 +216,33 @@ verifier on old code would not confirm a 21:30Z proposal until Nasdaq publishes 
   → `rule: yahoo+alpaca-sip`, `agreed: true`, Alpaca's close on Yahoo's cent.
 * Tokyo `/root/stocklana/logs/verify-cron-perp.log` and `verify-cron-solana-perp.log`: `verified` a few minutes after
   each proposal.
-* Vault keeper log `/root/stocklana/logs/vault-keeper-solana-devnet.log`: `desk +x.xx%` in the gap lines (or a
-  `no price:` reason that names the feed).
-* A line saying `Alpaca unavailable (no Alpaca key …)`: the key is not where that process looks (steps 1–4).
+* **Must pass:** vault keeper log `/root/stocklana/logs/vault-keeper-solana-devnet.log` shows `desk +x.xx%` in the gap
+  lines of the first session after the deploy. `desk … no price: … no Alpaca key …` means step 4 was missed: without
+  the key the desk never trades (members who left and are owed a sale alert after 2 h).
+* A line saying `Alpaca unavailable (no Alpaca key …)`: the key is not where that process looks (steps 1–4); the
+  process's own log has one `[prices] Alpaca key: <path>: <code>` line saying which file it tried.
+* A run that stops at once with `refusing to start: no Alpaca key: the key file's ALPACA_KEY_ID is not a paper key id`:
+  `ALPACA_ENV_FILE` names a key that is not the paper data key (a live trading key?). Fix the path; nothing was sent.
 * The same-day SIP daily bar (bell + 17 min) has not been watched live before this deploy. If Alpaca's bar is not
   final that early, the cent check holds the day ("Yahoo … and Alpaca SIP … are not on one cent … waiting for
   Nasdaq"); it never proposes on it. Tell the developer if that line shows up.
+
+## When a dividend is disputed (Base): the override
+
+The "held" Telegram says so ("only a human can decide this day's dividend") and gives the command. Check the right
+amount at the issuer (its dividend announcement: amount and ex-date), then on Tokyo:
+
+```bash
+PERP_DIVIDEND=0.25 PERP_DIVIDEND_REASON="NVDA declared \$0.25 on 2026-11-17, ex 2026-12-02 (investor.nvidia.com)" /root/stocklana/perp-admin-propose.sh NVDA 10
+```
+
+It recomputes the day with that dividend (the close still needs its two sources), refuses if the move is past the
+daily cap (the override never lifts it) or if the day's move does not span that date, writes the amount, the reason
+and the time into `dividends.json` in its own data folder and in Tokyo's verifier's (`PERP_DIVIDEND_ALSO_DATA_DIRS`,
+step 3), proposes with the admin key, and puts the evidence file (`dividends: [{ source: "human", amount, reason }]`)
+on the site. The verifier then recomputes the same value; the dispute window and the settle run as on any day.
+`PERP_DIVIDEND=0` records "no dividend". A skip does not help a dividend dispute: the next day's move spans the day
+and asks for the same dividend. The wrapper runs from `/root/stocklana/repo`, so this needs the merged code.
 
 ### 7. Rollback
 
@@ -195,7 +252,11 @@ Tokyo).
 
 ## Tests
 
-`node --test server/official-close.test.mjs server/solana-perp/value.test.mjs server/solana-perp/sources.test.mjs`
-(recorded responses in `server/fixtures/prices/`, no network). Proposed for `/root/stocklana/security-check.sh`'s
-server test list (not changed by this branch): `server/official-close.test.mjs`, `server/solana-perp/value.test.mjs`,
-`server/solana-perp/sources.test.mjs`.
+With Node 22 (the system `/usr/bin/node` is 18 and cannot load `solana-perp/chain.mjs`'s JSON import):
+
+```bash
+PATH=/root/stocklana/tools/node22/bin:$PATH node --test server/official-close.test.mjs server/solana-perp/value.test.mjs server/solana-perp/sources.test.mjs server/solana-vault/desk-price.test.mjs
+```
+
+Recorded responses in `server/fixtures/prices/`, no network. Proposed for `/root/stocklana/security-check.sh`'s server
+test list (not changed by this branch; it already puts Node 22 first in PATH): those four files.

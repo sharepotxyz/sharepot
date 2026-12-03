@@ -139,7 +139,7 @@ test("official close via Alpaca: priced 30 min after the bell without waiting fo
   const FX = (n) => fs.readFileSync(new URL(`../fixtures/prices/${n}`, import.meta.url), "utf8");
   const yahoo = (() => { const j = JSON.parse(FX("yahoo-NVDA-2026-12-02.json")); delete j.chart.result[0].events; return JSON.stringify(j); })();
   const nasdaq = (() => { const j = JSON.parse(FX("nasdaq-hist-NVDA-2026-12-02.json")); j.data.tradesTable.rows = j.data.tradesTable.rows.filter((r) => r.date !== "12/02/2026"); return JSON.stringify(j); })();
-  const keyFile = path.join(tmp, "alpaca.env"); fs.writeFileSync(keyFile, "ALPACA_KEY_ID=TESTKEY\nALPACA_SECRET_KEY=TESTSECRET\n", { mode: 0o600 });
+  const keyFile = path.join(tmp, "alpaca.env"); fs.writeFileSync(keyFile, "ALPACA_KEY_ID=PKTESTKEY0001\nALPACA_SECRET_KEY=TESTSECRET\n", { mode: 0o600 });
   const stub = async (url, opt) => {
     const u = String(url), ok = (b) => new Response(b, { status: 200 });
     if (u.includes("query1.finance.yahoo.com/v8/finance/chart/NVDA")) return ok(yahoo);
@@ -158,7 +158,7 @@ test("official close via Alpaca: priced 30 min after the bell without waiting fo
     assert.equal(r.doc.close, 151.72);
     assert.equal(r.value, valueOf(151.72, "1.000537939576369481"));
     assert.equal(r.doc.sessions[0].official.rule, "yahoo+alpaca-sip");
-    assert.equal(r.doc.evidence[1].source.split("?")[0], "https://data.alpaca.markets/v2/stocks/bars");
+    assert.equal(r.doc.evidence[1].source, "alpaca-sip");   // named by its source, no URL (fix review item 4)
     delete process.env.ALPACA_ENV_FILE;
     const w = await valueFor(nv, "2026-12-02", bell, bell + 1800, realSources);
     assert.equal(w.ok, false); assert.equal(w.alert, false); assert.match(w.reason, /ALPACA_ENV_FILE is not set.*waiting for Yahoo and Nasdaq/);

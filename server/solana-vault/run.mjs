@@ -43,7 +43,7 @@ import { sourcesFor } from "../solana-perp/sources.mjs";
 import { firstLine, withRetry } from "../retry.mjs";
 import { notify, notifyFlush } from "../notify.mjs";
 import { KIND_NAMES, STABLE, STOCK, VAULTS_ON, authAddr, balanceOf, booksOf, readVault, readVdays, vaultIxs } from "./vchain.mjs";
-import { openDesk, restock, deskPays } from "./desk.mjs";
+import { openDesk, restock, deskPays, watchNoPrice, clearNoPrice } from "./desk.mjs";
 import { parseConfig } from "./config.mjs";
 import { pushFiles, pushTarget } from "./push.mjs";
 import * as K from "./strategy.mjs";
@@ -262,7 +262,7 @@ function wantTrade(V, s, value) {
 /** A wanted trade quoted at the desk's live price: { q, pv } or { why } (no price, outside the program's bound). */
 async function quote(want, V, st, S, price) {
   const pv = await price(st, S.now);
-  if (!pv.value) return { why: pv.why };
+  if (!pv.value) return { why: pv.why, noPrice: true };
   const q = want.buy ? K.buyForUsdc(want.usdc, pv.value, V.v, CFG.minTokens) : K.sellQuote(want.stock, pv.value, V.v, 1n);
   if (!q) return { why: "dust" };
   const note = K.boundNote(q, V.v, st.lastValue, pv.movePct);
@@ -363,12 +363,16 @@ export async function tradeVault(pool, S, V, keeper, desk, fill, price, b) {
   const loose = V.b.stockOwn, usdcOwn = V.b.usdcOwn;
   const h = V.kind === STOCK ? await holdingsOf(pool, st, V, 0, fill) : null;
   const want = wantTrade(V, { usdcOwn, loose, inPool: h ? h.now + h.queuedIn + h.unclaimed : 0n }, st.lastValue);
-  if (!want) return usdcOwn < 0n ? `members are owed ${fmtUsd(-usdcOwn)} more than its USDC and it has no loose stock: the next gap frees it` : null;
+  // members waiting on a sale the desk cannot price: one Telegram once it outlasts the expected wait (desk.mjs)
+  const stallFile = RUN.dataRoot ? path.join(dataDir(pool, RUN.dataRoot), "desk-noprice.json") : null;
+  if (!want) { if (stallFile) clearNoPrice(stallFile, KIND_NAMES[V.kind]); return usdcOwn < 0n ? `members are owed ${fmtUsd(-usdcOwn)} more than its USDC and it has no loose stock: the next gap frees it` : null; }
   const band = `${Number(CFG.bandBps) / 100}% of its NAV`;
   const what = V.kind === STABLE ? `sell its ${fmtTok(loose)} loose stock (the stable vault holds none)`
     : want.buy ? `buy stock with ${fmtUsd(want.usdc)} (half/half: its USDC is ahead of its stock by more than ${band})`
     : `sell ${fmtTok(want.stock)} loose stock (${usdcOwn < 0n ? `members are owed ${fmtUsd(-usdcOwn)} more than its USDC` : `half/half: its stock is ahead of its USDC by more than ${band}`})`;
   let t = await quote(want, V, st, S, price);
+  if (stallFile && usdcOwn < 0n && t.noPrice) await watchNoPrice(stallFile, KIND_NAMES[V.kind], { now: wallNow(), title: `${title(pool)}: members who left wait on a desk sale with no confirmed price`, owed: fmtUsd(-usdcOwn), why: t.why, key: `vault-desk-noprice-${CHAIN_KEY}-${pool.label}-${V.kind}` });
+  else if (stallFile) clearNoPrice(stallFile, KIND_NAMES[V.kind]);
   if (t.q) t = fitCap(pool, V, t, v, st, -usdcOwn, { navNow: navNowOf(st, V) });
   if (!t.q) {
     if (t.why === "dust") return null;
