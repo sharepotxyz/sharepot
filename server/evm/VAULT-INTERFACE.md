@@ -59,3 +59,42 @@ per-pool hedge), `/api/vault-events?v=stable|SYM`, `/api/vault-activity/<address
 Through viem with the ABIs in evm/abi/: vaults' views (`member`, `day`, `navNow`, `ownUsdc`, `turnoverRoom`,
 `openKeys`, `requestDay`/`requestSession`, `poolAt`…), the pools' `userLeadSecs`. Writes from the visitor's wallet:
 USDC/stock `approve` + `deposit`, `withdraw`, `claim`, `syncMember`, mock USDC mint.
+
+## As built (S, 2026-12-03) — additive details W may rely on
+
+- **Page route**: `GET /vault` serves `bvault.html` (or `perp-vault.html`, whichever the build has); same CSP as every
+  page (the Solana site's: scripts from this site only, `connect-src` = this site + chains.json `rpc` +
+  `SITE_CONNECT_SRC`, no framing). API answers: `default-src 'none'`.
+- **Plan** (`/api/vault-plan`, `max-age=30`, `null` when missing or older than 15 min): exactly the shape above, plus per
+  pool `userCutoff`, `cutoff` and `final` (each pool has its own day number; the top-level `cutoff`/`userCutoff` are the
+  earliest of the pools'; the top-level `final` is true when every pool's is). `stock` / `stable` of a pool are `null`
+  while that vault cannot be read or does not list the pool; the top-level `stable` always has `vault` (its other
+  fields are `null` while it cannot be read). `stable.exposure` = the stable vault's unmatched hedge + loose stock after
+  this close over its NAV after it; `stable.reason` says the order the pools are filled in (largest r first).
+- **History** (`max-age=60`, newest first, ≤ 120 rows):
+  `?v=stable` → `{ vault, kind: "stable", closes: [{ key, date, pools: { SYM: { day, value, prevValue, inPool,
+  priceTokens, fundingTokens, feeTokens, priceUsd, fundingUsd, feesUsd } }, priceUsd, fundingUsd, feesUsd, navUsd,
+  totalShares }] }` — one row per session (`key` = the cutoff time), a part per pool that settled at it;
+  `?s=SYM` → `{ vault, kind: "stock", symbol, pool, closes: [{ day, key, date, value, prevValue, inPool, priceTokens,
+  fundingTokens, feeTokens: "0", priceUsd, fundingUsd, feesUsd, navUsd, totalShares }] }`. The per-pool fields mean what
+  they mean on Solana (`inPool` = the vault's tokens in its tier before that close, signed tokens / USDC raw); a close
+  the keeper did not see the pool before has `note` instead of numbers. `navUsd` / `totalShares` = the vault's `navNow()`
+  and `totalShares()` the keeper read right after that close (NAV per share with the virtual holder:
+  `(navUsd + 1) / (totalShares + 1e6)` USDC raw per share).
+- **Events** (`/api/vault-events?v=stable|SYM`, `max-age=15`): `{ vault, kind, symbol, pool, indexedAt, rows: [{ ev, ts,
+  tx, a }] }`, newest first (≤ 300); `ev` ∈ the vaults' events of evm/VAULT-SPEC.md §5, `a` = their fields (amounts as
+  decimal strings, addresses lower-case). Bounded as on Solana: no empty `MemberSynced`; a vault's own events keep their
+  newest `VAULT_EVENTS_MAX` (5,000) in a bucket of their own; members' rows the newest 200 per address, 50,000 per vault.
+- **Activity** (`/api/vault-activity/<address>?limit=&offset=`): `{ address, indexedAt, total, next, rows: [{ kind
+  ("stable" | "stock"), sym (null for the stable vault), vault, ev, ts, tx, key, usdc, stock, shares }] }`, `ev` ∈
+  `Deposited | WithdrawRequested | MemberSynced | Claimed` (`usdc` of `Claimed` = paid, of `MemberSynced` = owed booked;
+  `key` = the perp day for a stock vault, the session's cutoff time for the stable vault), `limit` 1–200 (100).
+- **Health**: `pools` = the live (version 2) pools, each `{ symbol, tokenSymbol, pool, token, stockVault }`;
+  `retiredPools` = the older ones `{ symbol, tokenSymbol, pool, token, retired: true }` (`/api/days?pool=<address>` still
+  serves them); `vaults: { stable, stock: [{ symbol, vault, pool }] }` or `null` without vaults; `usdc`; `userLeadSecs`
+  (the first live pool's, re-read every minute); `treasury` = the stable vault; `vaultKeeper` = one entry per live pool,
+  the Solana fields with ETH for SOL: `{ symbol, pool, at, ageSecs, stale, ok, failingSince, failing, error, keeperEth,
+  keeperEthLow, deskEth, deskEthLow, gap, lastGap }`; `ok` is false while the keeper is stale (600 s) or failing (30 min).
+- **chains.json** (base-sepolia): a live pool not deployed yet is a placeholder (`"pool": ""`, left out everywhere);
+  `usdc`, `stableVault`, `vaultsDeployBlock` and each live pool's `stockVault` (all empty = no vaults). The platform's
+  seed wallet (its $1,000 in each vault) is in `perpDemoWallets` (labelled as ours).
