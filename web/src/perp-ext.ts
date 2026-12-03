@@ -290,6 +290,7 @@ export async function meExtra(who: string): Promise<{ card: string; rows: MeRow[
     if (m.shares > 0n) parts.push(pt("me.v.worth", { usd: usd(usdNum(D, payout(v.nav, v.totalShares, m.shares))), sh: n(m.shares) }));
     if (m.dep) { const l = v.legs[0]; parts.push(pt("me.v.in", { usd: usd(usdNum(D, m.dep.usdc + (l ? usdOf(m.dep.stock, l.st?.lastValue ?? 0n, D, l.den) : 0n))), time: await when(m.dep.key) })); }
     if (m.red) parts.push(pt("me.v.out", { sh: n(m.red.shares), usd: usd(usdNum(D, payout(v.nav, v.totalShares, m.red.shares))), time: await when(m.red.key) }));
+    if (m.refund) parts.push(pt("me.v.refunded", { usd: usd(usdNum(D, m.refund.usdc)) }));
     if (m.owed > 0n) parts.push(pt("me.v.claim", { usd: usd(usdNum(D, m.owed)) }));
     if (!parts.length) continue;
     lines.push(`<div class="pvrow"><div><b>${esc(vaultName(k))}</b>${parts.map((p) => `<span class="note">${esc(p)}</span>`).join("")}</div><a class="btn" href="${esc(vaultHref(k))}">${esc(pt("me.v.open"))}</a></div>`);

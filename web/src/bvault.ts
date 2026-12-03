@@ -90,7 +90,6 @@ async function refresh() {
     if (!firsts.get(k)) firsts.set(k, await firstClose(v).catch(() => null));
     views.set(k, v); plan = p; loadErr = ""; lastOkAt = Date.now();
     if (v.reqKey) await keyClose(v, v.reqKey);
-    if (v.recKey && v.recKey !== v.reqKey) await keyClose(v, v.recKey);
   } catch (e) { loadErr = errText(e); loading = false; render(); return; }
   render();
   const v = views.get(k)!;
@@ -98,7 +97,7 @@ async function refresh() {
     (async () => {
       try { members.set(k, session ? await loadMember(v, session.address as Address) : null); } catch { /* the next refresh retries */ }
       const m = members.get(k);
-      for (const key of [m?.dep?.due, m?.red?.due]) if (key) await keyClose(v, key);
+      for (const key of [m?.dep?.key, m?.red?.key, m?.refund?.key]) if (key) await keyClose(v, key);
     })(),
     loadHistory(k, v),
   ]);
@@ -136,7 +135,7 @@ function waitLine(v: VaultView, key: bigint) {
   if (!c || !c.cutoff || now < c.cutoff) return "";
   // the guard holds the close, or (stable vault) a pool is late: the vault card says why, at length
   if (v.hold) return pt("va.wait.held");
-  if (v.kind === "stable" && v.waiting?.why && v.waiting.why >= 4) return pt("va.wait.late");
+  if (v.kind === "stable" && v.waiting?.why && v.waiting.why >= 5) return pt("va.wait.late");
   if (v.kind === "stable") return pt("va.wait.session");
   return pt(c.ep?.state === 3 ? "va.wait.keeper" : "va.wait.price");
 }
@@ -158,9 +157,12 @@ function youCard(v: VaultView) {
   if (m.dep) {
     const l = v.legs[0], val = m.dep.usdc + (v.kind === "stock" && l ? legUsd(v, l, m.dep.stock) : 0n);
     const parts = [m.dep.usdc > 0n ? `${money(v, m.dep.usdc)} USDC` : "", m.dep.stock > 0n ? `${tok(m.dep.stock)} ${l?.pool?.tokenSymbol ?? ""}` : ""].filter(Boolean).join(" + ");
-    rows.push(`<div class="pvrow"><div><b>${esc(pt("va.you.in", { usd: money(v, val) }))}</b><span class="note">${esc(join(m.dep.stock > 0n ? pt("va.you.inAtParts", { parts, time: closeTime(v, m.dep.due) }) : pt("va.you.inAt", { time: closeTime(v, m.dep.due) }), waitLine(v, m.dep.due)))}</span></div></div>`);
+    rows.push(`<div class="pvrow"><div><b>${esc(pt("va.you.in", { usd: money(v, val) }))}</b><span class="note">${esc(join(m.dep.stock > 0n ? pt("va.you.inAtParts", { parts, time: closeTime(v, m.dep.key) }) : pt("va.you.inAt", { time: closeTime(v, m.dep.key) }), waitLine(v, m.dep.key)))}</span></div></div>`);
   }
-  if (m.red) rows.push(`<div class="pvrow"><div><b>${esc(pt("va.you.out", { sh: sh(v, m.red.shares), usd: money(v, worth(v, m.red.shares)) }))}</b><span class="note">${esc(join(pt("va.you.outAt", { time: closeTime(v, m.red.due) }), waitLine(v, m.red.due)))}</span></div></div>`);
+  // a deposit paid back instead of priced (a pool holding the vault's assets was removed while it was pending)
+  if (m.refund) rows.push(`<div class="pvrow"><div><b>${esc(pt("va.you.refunded", { usd: money(v, m.refund.usdc) }))}</b><span class="note">${esc(pt("va.you.refundedWhy", { time: closeTime(v, m.refund.key) }))}</span></div></div>`);
+  else if (m.dep && v.refundThrough > 0n && m.dep.key <= v.refundThrough) rows.push(`<div class="pvrow"><div><b>${esc(pt("va.you.willRefund"))}</b><span class="note">${esc(pt("va.you.willRefundWhy", { time: closeTime(v, m.dep.key) }))}</span></div></div>`);
+  if (m.red) rows.push(`<div class="pvrow"><div><b>${esc(pt("va.you.out", { sh: sh(v, m.red.shares), usd: money(v, worth(v, m.red.shares)) }))}</b><span class="note">${esc(join(pt("va.you.outAt", { time: closeTime(v, m.red.key) }), waitLine(v, m.red.key)))}</span></div></div>`);
   if (m.owed > 0n) {
     const liquid = v.usdcHeld >= v.pendingUsdc + m.owed;
     rows.push(`<div class="pvrow ok"><div><b>${esc(pt("va.you.claim", { usd: money(v, m.owed) }))}</b>${liquid ? "" : `<span class="note">${esc(pt("va.err.notLiquid"))}</span>`}</div><button class="primary" id="pvclaim" ${busy || noSend() || !liquid ? "disabled" : ""}>${esc(pt("va.claim"))}</button></div>`);
@@ -212,15 +214,14 @@ function holdNote(v: VaultView) {
   const h = v.hold;
   if (h) {
     const sym = symOf(h.pool), px = usd(Number(h.value) / 1e8), hrs = String(Math.round(v.minDisputeSecs / 360) / 10);
-    const leg = v.legs.find((l) => l.perp.toLowerCase() === h.pool.toLowerCase()), win = leg?.st?.dispute ?? null;
-    lines.push(h.reason === 3 ? pt("va.hold.rejected", { sym, px })
+    lines.push(h.reason === 4 ? pt("va.hold.window", { sym, h: hrs })
+      : h.reason === 3 ? pt("va.hold.rejected", { sym, px })
       : h.reason === 2 ? pt("va.hold.moved", { sym, px, pct: pct(v.maxMoveBps / 1e4, 0), time: fmtTime(h.until) })
-      : win != null && win < v.minDisputeSecs ? pt("va.hold.window", { sym, h: hrs })
       : pt("va.hold.soon", { sym, px, h: hrs, time: fmtTime(h.until) }));
   }
   const w = v.waiting;
-  if (w && w.sessions > 0 && w.why >= 4 && /^0x[0-9a-fA-F]{40}$/.test(w.pool) && !/^0x0{40}$/.test(w.pool))
-    lines.push(pt(w.why === 4 ? "va.wait.lateN" : "va.wait.behindN", { n: w.sessions, sym: symOf(w.pool) }));
+  if (w && w.sessions > 0 && w.why >= 5 && /^0x[0-9a-fA-F]{40}$/.test(w.pool) && !/^0x0{40}$/.test(w.pool))
+    lines.push(pt(w.why === 5 ? "va.wait.lateN" : "va.wait.behindN", { n: w.sessions, sym: symOf(w.pool) }));
   return lines.length ? `<div class="note pwarn pvhold">${lines.map(esc).join("<br>")}</div>` : "";
 }
 const keeperWarn = () => {
@@ -371,10 +372,7 @@ function requestInfo(v: VaultView) {
   // the open close of the vault's pools: the earliest cutoff still ahead
   const opens = v.legs.filter((l) => !l.removed && l.st?.open).map((l) => l.st!.open!.cutoff), open = opens.length ? Math.min(...opens) : null;
   const gap = open != null && lead > 0 && c?.cutoff && c.cutoff > open && now >= open - lead && now < open ? pt("va.gap", { t1: fmtTime(open), when: deadlineText(open - lead) }) : "";
-  // the open keys are full: it joins the latest of them, priced no earlier than its own close
-  const rc = v.joined && v.recKey != null ? kc(v, v.recKey) : null;
-  const join = v.joined && c?.cutoff ? pt("va.st.joinNote", { date: rc?.cutoff ? fmtDate(rc.cutoff) : "…", time: fmtTime(c.cutoff) }) : "";
-  return { cutoff: c?.cutoff ?? null, until: c?.cutoff && lead > 0 ? c.cutoff - lead : null, gap, join };
+  return { cutoff: c?.cutoff ?? null, until: c?.cutoff && lead > 0 ? c.cutoff - lead : null, gap };
 }
 
 /** What the action panel holds. Taken at the click and used from then on (audit 12-03 I13/I15): switching between
@@ -389,9 +387,9 @@ function depositOf(v: VaultView, m: MemberView | null, f: Form) {
   const u = parseUnits(f.usdcStr, v.usdcDecimals) ?? 0n, s = !stable ? parseUnits(f.stockStr, 8) ?? 0n : 0n;
   const val = u + (!stable && l ? legUsd(v, l, s) : 0n);
   const pend = v.pendingUsdc + (!stable && l ? legUsd(v, l, v.pendingStock) : 0n), room = v.capUsd > 0n ? v.capUsd - v.lastNav - pend : null;
-  const pendOther = m?.dep && v.recKey != null && m.dep.key !== v.recKey ? m.dep.due : null;
+  const pendOther = m?.dep && v.reqKey != null && m.dep.key !== v.reqKey ? m.dep.key : null;
   const bad = amountWhy(f.usdcStr, v.usdcDecimals) || (!stable ? amountWhy(f.stockStr, 8) : "");
-  const problem = v.problem ? pt("va.err.problem", { why: v.problem }) : v.paused ? pt("va.err.paused") : v.recovering ? pt("perr.RecoveryPending") : bad ? bad
+  const problem = v.problem ? pt("va.err.problem", { why: v.problem }) : v.paused ? pt("va.err.paused") : v.recovering || (v.refundThrough > 0n && v.reqKey != null && v.reqKey <= v.refundThrough) ? pt("perr.RecoveryPending") : bad ? bad
     : v.reqKey == null ? pt("va.err.noDay") : pendOther ? pt("va.err.pendDep", { time: closeTime(v, pendOther) })
     : s > 0n && (l?.st?.lastValue ?? 0n) === 0n ? pt("perr.NoPrice")
     : m && (u > m.usdcBal || s > m.stockBal) ? pt("ord.tooBig") : val > 0n && val < 10n ** BigInt(v.usdcDecimals) ? pt("va.err.min")
@@ -404,7 +402,7 @@ function withdrawOf(v: VaultView, m: MemberView | null, f: Form) {
   const mine = m?.shares ?? 0n, value = worth(v, mine);
   const usdWant = f.wBy === "usd" ? parseUnits(f.wUsdStr, v.usdcDecimals) : null;
   const shares = f.wBy === "pct" ? (f.wPct >= 100 ? mine : (mine * BigInt(f.wPct)) / 100n) : usdWant == null || value === 0n ? 0n : usdWant >= value ? mine : sharesFor(v.nav, v.totalShares, usdWant);
-  const pendOther = m?.red && v.recKey != null && m.red.key !== v.recKey ? m.red.due : null;
+  const pendOther = m?.red && v.reqKey != null && m.red.key !== v.reqKey ? m.red.key : null;
   const bad = f.wBy === "usd" ? amountWhy(f.wUsdStr, v.usdcDecimals) : "";
   const problem = v.problem ? pt("va.err.problem", { why: v.problem }) : mine === 0n ? pt("va.err.noShares") : bad ? bad
     : v.reqKey == null ? pt("va.err.noDay") : pendOther ? pt("va.err.pendRed", { time: closeTime(v, pendOther) }) : "";
@@ -416,7 +414,7 @@ function actionCard(v: VaultView) {
   const ri = requestInfo(v), off = busy ? " disabled" : "";
   const seg = `<div class="pvseg" role="tablist">${(["deposit", "withdraw"] as const).map((x) => `<button role="tab" aria-selected="${mode === x}" class="${mode === x ? "on" : ""}" data-mode="${x}"${off}>${esc(pt(`va.${x}`))}</button>`).join("")}</div>`;
   const when = ri?.cutoff ? `<div class="note">${esc(pt(mode === "deposit" ? "va.pricedAt" : "va.paidAt", { time: fmtTime(ri.cutoff) }))}${ri.until ? `<br>${esc(pt("vx.until", { when: deadlineText(ri.until) }))}` : ""}</div>` : "";
-  const gap = (ri?.gap ? `<div class="note pwarn">${esc(ri.gap)}</div>` : "") + (ri?.join ? `<div class="note pwarn">${esc(ri.join)}</div>` : "");
+  const gap = ri?.gap ? `<div class="note pwarn">${esc(ri.gap)}</div>` : "";
   let body = "", problem = "", can = false, label = "";
   if (mode === "deposit") {
     const d = depositOf(v, m, f);
@@ -490,8 +488,6 @@ async function fresh(k: string, seen?: string) {
   return { v, m };
 }
 const say = (h: string) => { msgs.act = h; render(); };
-/** After a request that joined a waiting session (RequestJoined): which session, and that it is priced no earlier. */
-const joinedNote = (v: VaultView) => { if (!v.joined || v.recKey == null || v.reqKey == null) return ""; const r = kc(v, v.recKey), c = kc(v, v.reqKey); return pt("va.st.joined", { date: r?.cutoff ? fmtDate(r.cutoff) : "…", time: c?.cutoff ? fmtTime(c.cutoff) : "…" }); };
 
 function bind() {
   document.querySelectorAll<HTMLButtonElement>("button[data-kind]").forEach((b) => (b.onclick = () => {
@@ -535,14 +531,14 @@ function bind() {
         say(esc(pt("ord.sending")));
         const h = await s.write({ address: v.address, abi: A, functionName: "deposit", args: [d.u, d.s] });
         usdcStr = stockStr = "";
-        return esc(join(pt("va.sentDep", { time: at ? fmtTime(at) : "?" }), joinedNote(v))) + txLink(h);
+        return esc(pt("va.sentDep", { time: at ? fmtTime(at) : "?" })) + txLink(h);
       }
       const w = withdrawOf(v, m, f);
       if (w.problem) throw new Error(w.problem);
       if (w.shares <= 0n) throw new Error(pt("va.err.noShares"));
       const h = await s.write({ address: v.address, abi: A, functionName: "withdraw", args: [w.shares] });
       wPct = 0; wUsdStr = "";
-      return esc(join(pt("va.sentRed", { time: at ? fmtTime(at) : "?" }), joinedNote(v))) + txLink(h);
+      return esc(pt("va.sentRed", { time: at ? fmtTime(at) : "?" })) + txLink(h);
     });
   };
   const cl = document.getElementById("pvclaim");
