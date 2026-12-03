@@ -78,13 +78,17 @@ const NOT_FOUND_SEC = { ...SEC, "content-security-policy": `default-src 'none'; 
 const originOf = (u) => { try { const x = new URL(String(u)); return /^(https?|wss?):$/.test(x.protocol) ? x.origin : null; } catch { return null; } };
 /** Where the pages send requests: this site, the RPC they are built for (the public one in solana-perps.json; the
  *  web3.js client polls it over HTTP, no websocket), and SITE_CONNECT_SRC. */
-const CONNECT_SRC = [...new Set(["'self'", originOf(cfg.rpc), ...String(process.env.SITE_CONNECT_SRC ?? "").split(/\s+/).filter(Boolean).map(originOf)].filter(Boolean))];
+// Cloudflare Web Analytics: Cloudflare's edge injects its beacon script into every page and the beacon reports to
+// cloudflareinsights.com; the owner keeps it (visitor counts). Cloudflare already serves these pages, so this adds no
+// party the pages did not trust already.
+const CF_BEACON_SCRIPT = "https://static.cloudflareinsights.com", CF_BEACON_CONNECT = "https://cloudflareinsights.com";
+const CONNECT_SRC = [...new Set(["'self'", originOf(cfg.rpc), CF_BEACON_CONNECT, ...String(process.env.SITE_CONNECT_SRC ?? "").split(/\s+/).filter(Boolean).map(originOf)].filter(Boolean))];
 /** A page's policy; `html` is the page, whose inline scripts (none in a Vite build today) are allowed by their hashes.
  *  Styles: files from this site only (style-src-elem); style="…" attributes stay allowed (style-src-attr): the charts
  *  set their bars' widths that way, and with images and requests limited to this site a style cannot send anything out. */
 function pageCsp(html) {
   const inline = [...new Set([...html.matchAll(/<script\b(?![^>]*\bsrc\s*=)[^>]*>([\s\S]*?)<\/script>/gi)].map((m) => m[1]).filter((x) => x.trim()).map(sha256))];
-  return ["default-src 'none'", `script-src 'self'${inline.map((h) => " " + h).join("")}`, "style-src 'self' 'unsafe-inline'", "style-src-elem 'self'", "style-src-attr 'unsafe-inline'",
+  return ["default-src 'none'", `script-src 'self' ${CF_BEACON_SCRIPT}${inline.map((h) => " " + h).join("")}`, "style-src 'self' 'unsafe-inline'", "style-src-elem 'self'", "style-src-attr 'unsafe-inline'",
     "img-src 'self'", "media-src 'self'", "manifest-src 'self'", `connect-src ${CONNECT_SRC.join(" ")}`, "object-src 'none'", "base-uri 'none'", "form-action 'self'", "frame-ancestors 'none'"].join("; ");
 }
 const json = (res, code, body, extra = {}) => { res.writeHead(code, { "content-type": "application/json", "cache-control": "no-store", ...SEC, ...extra }); res.end(JSON.stringify(body)); };

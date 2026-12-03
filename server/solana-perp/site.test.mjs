@@ -219,10 +219,10 @@ test("pages: a CSP with scripts from this site only, no plugins, no <base>, requ
   const r = await fetch(base + "/", { signal: inFlight.signal }), c = cspOf(r.headers.get("content-security-policy"));
   assert.equal(r.status, 200);
   assert.deepEqual(c["default-src"], ["'none'"]);
-  assert.deepEqual(c["script-src"], ["'self'"], "no 'unsafe-inline' / 'unsafe-eval' / other hosts for scripts");
+  assert.deepEqual(c["script-src"], ["'self'", "https://static.cloudflareinsights.com"], "no 'unsafe-inline' / 'unsafe-eval'; the only other host is Cloudflare's analytics beacon, which its edge injects");
   assert.deepEqual(c["object-src"], ["'none'"]); assert.deepEqual(c["base-uri"], ["'none'"]); assert.deepEqual(c["frame-ancestors"], ["'none'"]);
   const rpc = new URL(JSON.parse(fs.readFileSync(path.join(tmp, "perps.json"), "utf8")).localnet.rpc).origin;
-  assert.deepEqual(c["connect-src"], ["'self'", rpc], "requests: this site and the RPC the pages are built for");
+  assert.deepEqual(c["connect-src"], ["'self'", rpc, "https://cloudflareinsights.com"], "requests: this site, the RPC the pages are built for, and the beacon's report endpoint");
   assert.deepEqual(c["style-src-elem"], ["'self'"], "no injected <style> elements");
   assert.deepEqual(c["img-src"], ["'self'"]);
   assert.equal(r.headers.get("x-frame-options"), "DENY");
@@ -230,7 +230,7 @@ test("pages: a CSP with scripts from this site only, no plugins, no <base>, requ
   const js = "window.x = 1;";
   fs.writeFileSync(path.join(tmp, "static", "sperp-history.html"), `<!doctype html><title>h</title><script>${js}</script><script src="/assets/a.js"></script>`);
   const h = cspOf((await fetch(base + "/history", { signal: inFlight.signal })).headers.get("content-security-policy"));
-  assert.deepEqual(h["script-src"], ["'self'", `'sha256-${crypto.createHash("sha256").update(js).digest("base64")}'`]);
+  assert.deepEqual(h["script-src"], ["'self'", "https://static.cloudflareinsights.com", `'sha256-${crypto.createHash("sha256").update(js).digest("base64")}'`]);
 });
 
 test("CSP elsewhere: API answers and assets allow nothing; the 404 page only its own inline style (by hash)", async () => {
