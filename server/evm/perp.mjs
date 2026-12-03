@@ -612,18 +612,40 @@ async function adminPropose(pool, day, dataDir) {
   return `day ${day} (${date}) proposed by the admin at ${Number(r.value) / 1e8}${mv !== null ? `, ${pct(mv)}` : ""}${ov ? ` with the dividend override $${ov.amount}` : ""} (${tx}); evidence ${file}`;
 }
 
-/** Whether a pool holds anything a settlement is needed for: a share in any tier (its holder may want to exit), or an
- *  entry waiting for a close in a day scheduled after the last settled one. A retired pool that holds nothing gets no
- *  new days (runPool). */
+// What a retired pool may still hold and be left alone (audit 2026-12-03 reliability 清單外-2, whitebox-app #3): dust
+// below PERP_RETIRED_DUST_RAW raw units (0.01 of an 8-decimal token) and its treasury's own fee shares. Otherwise one raw
+// unit — or the fee shares nobody exits for the treasury — kept a retired pool scheduled, proposed and settled forever.
+const RETIRED_DUST_RAW = BigInt(process.env.PERP_RETIRED_DUST_RAW ?? 1_000_000);
+/**
+ * Pure: whether a retired pool still holds something a settlement is needed for. `tiers` = [{ held, shares }],
+ * `treasuryShares` = the treasury's sharesOf per tier (its queued exits are not in it, so an exit it asked for still
+ * counts until it fills), `depIns` = entries waiting in the days after the last settled one. Others' tokens and waiting
+ * entries below `dustRaw` do not count. Returns { holds, others, queued, treasuryOnly } (treasuryOnly: nothing else is
+ * left but the treasury's own shares).
+ */
+export function retiredHolds({ tiers, treasuryShares = [], depIns = [], dustRaw = RETIRED_DUST_RAW }) {
+  let others = 0n, mine = false;
+  tiers.forEach((t, i) => {
+    const ts = treasuryShares[i] ?? 0n;
+    if (ts > 0n) mine = true;
+    if (t.shares === 0n) return;
+    const sh = t.shares > ts ? t.shares - ts : 0n;
+    others += (t.held * sh) / t.shares;
+  });
+  const queued = depIns.reduce((a, x) => a + x, 0n);
+  const holds = others >= dustRaw || queued >= dustRaw;
+  return { holds, others, queued, treasuryOnly: !holds && mine };
+}
+/** retiredHolds of a pool, read from the chain (its tiers, its treasury's shares, the entries waiting). */
 export async function holdsAnything(pool, st) {
   const p = contract(pool);
-  const n = Number(await withRetry(() => p.read.tierCount(), 4, `${pool.label} tierCount`));
-  const tiers = await withRetry(() => Promise.all([...Array(n).keys()].map((i) => p.read.tierInfo([i]))), 4, `${pool.label} tiers`);
-  if (tiers.some((t) => t.shares > 0n || t.held > 0n)) return true;
+  const [n, treasury] = await withRetry(() => Promise.all([p.read.tierCount(), p.read.treasury()]), 4, `${pool.label} tiers`);
+  const idx = [...Array(Number(n)).keys()];
+  const [tiers, tShares] = await withRetry(() => Promise.all([Promise.all(idx.map((i) => p.read.tierInfo([i]))), Promise.all(idx.map((i) => p.read.sharesOf([treasury, i])))]), 4, `${pool.label} tiers`);
   const reads = [];
-  for (let d = st.lastSettled + 1; d <= st.lastScheduled; d++) for (let i = 0; i < n; i++) for (const b of [0, 1]) reads.push([d, i, b]);
+  for (let d = st.lastSettled + 1; d <= st.lastScheduled; d++) for (const i of idx) for (const b of [0, 1]) reads.push([d, i, b]);
   const bs = await withRetry(() => Promise.all(reads.map(([d, i, b]) => p.read.batch([BigInt(d), i, b]))), 4, `${pool.label} batches`);
-  return bs.some((b) => b.depIn > 0n);
+  return { ...retiredHolds({ tiers, treasuryShares: tShares, depIns: bs.map((b) => b.depIn) }), treasury };
 }
 
 /** One pool's tick. */
@@ -632,10 +654,13 @@ async function runPool(pool, wallet, dataDir) {
   let st = await readState(pool);
   // a retired pool that holds nothing gets no new days; the days already scheduled are still settled (an entry sent
   // straight to the contract into one of them must not wait for a catch-up), and once none is left it is left alone
-  const empty = pool.retired && !(await holdsAnything(pool, st));
+  const h = pool.retired ? await holdsAnything(pool, st) : null, empty = !!h && !h.holds;
   if (empty && st.lastSettled >= st.lastScheduled) { log(pool, "retired and empty, nothing scheduled: left alone"); return; }
-  if (empty) log(pool, `retired and empty (no share in any tier, no entry waiting): no new days scheduled; days ${st.lastSettled + 1}–${st.lastScheduled} are still settled`);
-  else await scheduleAhead(pool, wallet, st, now);
+  if (empty) {
+    log(pool, `retired and empty (nothing but dust and the treasury's own fee shares; no entry waiting): no new days scheduled; days ${st.lastSettled + 1}–${st.lastScheduled} are still settled`);
+    // the treasury's fee shares are the last thing in it: it should exit them while days are still scheduled
+    if (h.treasuryOnly) notify(`${title(pool)}: only the old treasury's fee shares are left in this retired pool`, `Everyone else has left ${pool.address}. Its treasury (${h.treasury}) still holds its fee shares: exit them while days are scheduled (${st.lastScheduled - st.lastSettled} left): scripts/base-vault-init.mjs retire-treasury --treasury-key <its key> (deploy/base-vault.md). After the last scheduled day nothing more is settled there.`, `perp-retired-treasury-${pool.label}`, 1440);
+  } else await scheduleAhead(pool, wallet, st, now);
   // a tick may settle one day and propose the next (backlog after downtime): a few steps at most
   for (let i = 0; i < 4; i++) {
     st = await readState(pool);

@@ -19,6 +19,14 @@
 //           5. ETH for the keeper, the desk and the seed (from the admin key) up to KEEPER_ETH / DESK_ETH / SEED_ETH
 //           6. the desk's USDC and each pool's stock up to DESK_USDC / DESK_STOCK whole tokens (public mints, sent by the
 //              seed key)
+//   keystore --key F --out F --password-file F
+//           an encrypted keystore (Web3 secret storage v3: scrypt, aes-128-ctr) of the hex key in F, for forge's
+//           --keystore/--password-file: no key on any command line, where every local user could read it from /proc
+//           (audit 2026-12-03 whitebox-app #2). The password file is made (random, 600) when it does not exist.
+//   retire-treasury --treasury-key F [--yes]
+//           the old pools' treasury (the deployer) leaves the retired pools: asks to exit every share it holds there
+//           (its fee shares), and on a later run (after the close) withdraws the exits that filled. Last, after the
+//           users: their exit fees become new treasury shares (deploy/base-vault.md)
 //   seed    --seed-key F [--usdc 1000] [--yes]
 //           the platform's seed deposit: $1,000 of test USDC (minted, public) in the stable vault and in each stock
 //           vault, never withdrawn (a vault whose members all leave keeps a NAV, and a fall before its exits fill is
@@ -47,6 +55,26 @@ if (cmd === "keys") {
     if (!hex) { say(`${k}: ${f} holds no hex key`); process.exit(2); }
     say(`${k}: ${privateKeyToAccount(`0x${hex[2]}`).address} (${f})`);
   }
+  process.exit(0);
+}
+
+const hexOf = (f) => { const raw = fs.readFileSync(f, "utf8").trim(); const m = raw.match(/^(0x)?([0-9a-fA-F]{64})$/) ?? raw.match(/=\s*(0x)([0-9a-fA-F]{64})\b/); if (!m) { say(`${f} holds no hex private key`); process.exit(2); } return `0x${m[2]}`; };
+if (cmd === "keystore") {
+  const keyF = opt("key"), out = opt("out"), passF = opt("password-file");
+  if (!keyF || !out || !passF) { say("keystore --key F --out F --password-file F"); process.exit(2); }
+  const crypto = await import("node:crypto");
+  const { keccak256 } = await import(new URL("../server/node_modules/viem/_esm/index.js", import.meta.url));
+  const pk = hexOf(keyF), address = privateKeyToAccount(pk).address;
+  if (!fs.existsSync(passF)) { fs.mkdirSync(path.dirname(passF), { recursive: true }); fs.writeFileSync(passF, crypto.randomBytes(32).toString("hex"), { mode: 0o600 }); say(`password file: made ${passF}`); }
+  const password = fs.readFileSync(passF, "utf8").trim();
+  const salt = crypto.randomBytes(32), iv = crypto.randomBytes(16), n = 131_072, r = 8, p = 1;
+  const dk = crypto.scryptSync(Buffer.from(password, "utf8"), salt, 32, { N: n, r, p, maxmem: 512 * 1024 * 1024 });
+  const c = crypto.createCipheriv("aes-128-ctr", dk.subarray(0, 16), iv);
+  const ct = Buffer.concat([c.update(Buffer.from(pk.slice(2), "hex")), c.final()]);
+  const ks = { version: 3, id: crypto.randomUUID(), address: address.slice(2).toLowerCase(), crypto: { cipher: "aes-128-ctr", cipherparams: { iv: iv.toString("hex") }, ciphertext: ct.toString("hex"),
+    kdf: "scrypt", kdfparams: { dklen: 32, n, p, r, salt: salt.toString("hex") }, mac: keccak256(Buffer.concat([dk.subarray(16, 32), ct])).slice(2) } };
+  fs.mkdirSync(path.dirname(out), { recursive: true }); fs.writeFileSync(out, JSON.stringify(ks), { mode: 0o600 });
+  say(`keystore: ${out} for ${address} (forge script … --keystore ${out} --password-file ${passF} --sender ${address})`);
   process.exit(0);
 }
 
@@ -96,6 +124,36 @@ if (cmd === "config") {
 
 const { POOLS, perpAbi } = await import("../server/evm/perp.mjs");
 const V = await import("../server/evm-vault/vchain.mjs");
+if (cmd === "retire-treasury") {
+  const me = V.walletFrom(opt("treasury-key") ?? (say("--treasury-key is required"), process.exit(2)));
+  const rd = (address, fn, a = []) => publicClient.readContract({ address, abi: perpAbi, functionName: fn, args: a });
+  let sent = 0, would = 0, failed = 0;
+  say(`${YES ? "retire-treasury" : "dry run (nothing is sent; add --yes)"} on ${CHAIN_KEY}: ${me.address} leaves the retired pools`);
+  for (const pool of POOLS.filter((p) => p.retired)) {
+    if (low(await rd(pool.address, "treasury")) !== low(me.address)) { say(`skip: ${pool.label} ${pool.address}: its treasury is not ${me.address}`); continue; }
+    const [n, ls, lsch] = await Promise.all([rd(pool.address, "tierCount"), rd(pool.address, "lastSettled"), rd(pool.address, "lastScheduled")]);
+    const ep = async (d) => { const e = await rd(pool.address, "epochs", [BigInt(d)]); return { state: Number(e[1]), rolledTo: Number(e[5]) }; };
+    for (let i = 0; i < Number(n); i++) {
+      // the exits it asked for that have filled: withdrawn (claim pays the treasury itself)
+      for (let d = Math.max(1, Number(ls) - 40); d <= Number(lsch); d++) {
+        const r = await rd(pool.address, "requests", [me.address, BigInt(d), i]);
+        if (r[1] === 0n) continue;
+        const filled = (await V.filledOn(d, ep)) != null;
+        const label = `${pool.label} tier ${i}: withdraw the exit of day ${d} (${r[1]} shares)`;
+        if (!filled) { say(`waits: ${label}: its close has not settled yet (run again after it)`); continue; }
+        if (!YES) { would++; say(`would: ${label}`); continue; }
+        try { say(`sent: ${label} (${await V.send(me, pool.address, perpAbi, "claim", [me.address, BigInt(d), i])})`); sent++; } catch (e) { failed++; say(`FAILED: ${label}: ${V.revertReason(e)}`); }
+      }
+      const sh = await rd(pool.address, "sharesOf", [me.address, i]);
+      if (sh === 0n) { say(`done: ${pool.label} tier ${i}: no shares left`); continue; }
+      const label = `${pool.label} tier ${i}: ask to exit all ${sh} shares at the next close`;
+      if (!YES) { would++; say(`would: ${label}`); continue; }
+      try { say(`sent: ${label} (${await V.send(me, pool.address, perpAbi, "requestRedeem", [i, sh])})`); sent++; } catch (e) { failed++; say(`FAILED: ${label}: ${V.revertReason(e)}`); }
+    }
+  }
+  say(JSON.stringify({ result: failed ? "failed" : sent ? "sent" : would ? "dry-run" : "nothing-to-do", sent, would, failed }));
+  process.exit(failed ? 1 : 0);
+}
 const { STABLE_VAULT, USDC, VAULT_POOLS, VAULTS_ON, stableVaultAbi, stockVaultAbi, tokenAbi, walletFrom, send, revertReason } = V;
 if (!VAULTS_ON || !VAULT_POOLS.length) { say(`chains.json ${CHAIN_KEY} has no vaults yet (usdc, stableVault, the pools' stockVault): run "config" first`); process.exit(2); }
 const read = (address, abi, functionName, a = []) => publicClient.readContract({ address, abi, functionName, args: a });
@@ -110,6 +168,8 @@ async function step(label, isDone, act) {
     sent++; say(`sent: ${label}${h ? ` (${h})` : ""}`);
   } catch (e) { failed++; say(`FAILED: ${label}: ${revertReason(e)}`); }
 }
+// the pool's two-step admin hand-over (pendingAdmin / acceptAdmin; a pool without it simply has no pending admin)
+const POOL_ADMIN_ABI = [...perpAbi.filter((x) => x.type === "error"), { type: "function", name: "pendingAdmin", stateMutability: "view", inputs: [], outputs: [{ type: "address" }] }, { type: "function", name: "acceptAdmin", stateMutability: "nonpayable", inputs: [], outputs: [] }];
 const vaults = [{ kind: "stable", address: STABLE_VAULT, abi: stableVaultAbi, label: "stable vault" }, ...VAULT_POOLS.map((p) => ({ kind: "stock", address: p.stockVault, abi: stockVaultAbi, label: `${p.symbol} stock vault`, pool: p }))];
 
 if (cmd === "setup") {
@@ -129,7 +189,12 @@ if (cmd === "setup") {
   const listed = await Promise.all([...Array(Number(await read(STABLE_VAULT, stableVaultAbi, "poolCount"))).keys()].map((i) => read(STABLE_VAULT, stableVaultAbi, "poolAt", [BigInt(i)])));
   for (const p of VAULT_POOLS) {
     const lead = Number(process.env.USER_LEAD_SECS ?? 1200);
-    await step(`${p.symbol} pool ${p.address}: admin ${admin.address}`, async () => low(await read(p.address, perpAbi, "admin")) === low(admin.address), async () => { throw new Error(`the pool's admin is ${await read(p.address, perpAbi, "admin")} (DeployVaults with ADMIN hands it over at once)`); });
+    // the pool's admin: ADMIN takes it with acceptAdmin when the hand-over is two steps (the pool proposes it)
+    await step(`${p.symbol} pool ${p.address}: admin ${admin.address}`, async () => low(await read(p.address, perpAbi, "admin")) === low(admin.address), async () => {
+      const pending = await read(p.address, POOL_ADMIN_ABI, "pendingAdmin").catch(() => null);
+      if (!pending || low(pending) !== low(admin.address)) throw new Error(`the pool's admin is ${await read(p.address, perpAbi, "admin")} and it does not propose ${admin.address} (DeployVaults with ADMIN=${admin.address})`);
+      return send(admin, p.address, POOL_ADMIN_ABI, "acceptAdmin", []);
+    });
     await step(`${p.symbol} pool: user lead ${lead} s`, async () => Number(await read(p.address, perpAbi, "userLeadSecs")) === lead, () => send(admin, p.address, perpAbi, "setUserLead", [BigInt(lead)]));
     await step(`${p.symbol} pool: vaults [stable, its stock vault]`, async () => { const vs = (await read(p.address, perpAbi, "vaults")).map(low); return vs.length === 2 && vs[0] === low(STABLE_VAULT) && vs[1] === low(p.stockVault); },
       () => send(admin, p.address, perpAbi, "setVaults", [[STABLE_VAULT, p.stockVault]]));
