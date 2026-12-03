@@ -52,7 +52,9 @@ for f in /root/.ssh/sharepot_ops /root/secrets/telegram.json /root/stocklana/sec
 done
 if runuser -u "$U" -- test -w "$H/app/server" 2>/dev/null; then echo "WARNING: $U can write its own code"; ok=1; else echo "ok: $U cannot write $H/app"; fi
 if runuser -u "$U" -- test -r "$H/keys/vault-keeper.json" 2>/dev/null; then echo "ok: $U reads its keys"; else echo "WARNING: $U cannot read its keys"; ok=1; fi
-if runuser -u "$U" -- crontab -l 2>&1 | grep -qi "not allowed"; then echo "ok: $U cannot use crontab"; else echo "WARNING: $U can use crontab"; ok=1; fi
+# crontab -l exits 1 when refused: read its message first (under pipefail a pipe into grep would report that 1)
+cron_msg=$(runuser -u "$U" -- crontab -l 2>&1 || true)
+case "$cron_msg" in *"not allowed"*) echo "ok: $U cannot use crontab";; *) echo "WARNING: $U can use crontab"; ok=1;; esac
 if command -v systemd-run >/dev/null && [ -d /run/systemd/system ]; then echo "limits: systemd scope (MemoryMax 768M, TasksMax 96, CPUQuota 100%) + prlimit"; else echo "limits: prlimit only (no systemd here)"; fi
 echo "next: deploy-solana-perp.sh fills $H/app; then the cron line (deploy/crontab-solana-vault.txt)"
 exit $ok
