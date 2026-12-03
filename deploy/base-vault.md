@@ -142,6 +142,25 @@ EVM_CHAIN=base-sepolia node scripts/base-vault-init.mjs retire-treasury --treasu
 EVM_CHAIN=base-sepolia node scripts/base-vault-init.mjs retire-treasury --treasury-key $E/deployer.env --yes
 ```
 
+## 6c. Whoever is left in a retired pool after its last day
+
+Holders below the dust threshold (under 0.01 token, `PERP_RETIRED_DUST_RAW`) no longer keep a retired pool scheduled.
+The job's one Telegram "holders below the dust threshold are left in this retired pool" names their addresses (from
+the site's event index on the VPS) and how many days are still scheduled: until the last one they exit as anyone does
+(the site's exit button on the retired pool, or `requestRedeem`, then `claim` after the close). After the last day — or
+when the old treasury's fee shares are the last thing in a pool with no day left (its Telegram says "the operator must
+schedule one") — one run of the job on the VPS schedules ONE more day in that pool (the next session), and the next
+runs propose and settle it as usual:
+
+```bash
+# on the VPS, as sharepot, the cron line's environment plus PERP_SCHEDULE_RETIRED (the pool's label: the log's and
+# the Telegram's "NVDA-old-8344"; comma-separated for several)
+cd $S/apps/sharepot && PERP_SCHEDULE_RETIRED=NVDA-old-8344 ALPACA_ENV_FILE=$S/secrets/alpaca-data.env SECOND_SOURCE_GRACE_SECS=1800 \
+  EVM_CHAIN=base-sepolia DATA_DIR=$S/data EVM_PROPOSER_KEY_FILE=$S/secrets/evm/perp-operator.key \
+  flock -n $S/locks/perp-base-sepolia.lock node server/evm/perp.mjs
+# the log: "PERP_SCHEDULE_RETIRED: one more day scheduled for what is left"; tell the holders (or run 6b) before its cutoff
+```
+
 ## 7. The keeper on Tokyo (once; the order matters)
 
 ```bash
@@ -183,24 +202,42 @@ blocked by a late pool or a stuck transaction turns red and goes to Telegram.
   (20 min before the bell): the log shows the decisions and `desk +x.xx%`; after the cutoff `vaultKeeper[*].lastGap.result`
   is `done` or `none` (`missed` also sends a Telegram).
 - The old pools: `/api/days?pool=0x8344…` still answers; the job's log says `retired and empty …` once one holds nothing.
-- A held close (the vaults' close guard: a move over 25 %, a rejection, a proposal younger than 1 h; evm/VAULT-SPEC.md
-  §3b): the keeper's Telegram names the vault, the pool, the value and when it releases itself; a real move:
+- A held close (the vaults' close guard: a move over 25 %, a rejection, a proposal younger than 1 h, a pool whose
+  dispute window is below 1 h; evm/VAULT-SPEC.md §3b): the keeper's Telegram names the vault, the pool, the value and
+  when it releases itself (a move: 24 h after the proposal; a young proposal is not alerted, it releases within the
+  hour); a real move:
   `EVM_CHAIN=base-sepolia node scripts/base-vault-init.mjs close ack <SYM> --vault stable|stock --admin-key $E/perp-admin.key --yes`,
   a wrong one: `close reject …` (the pool's guardian key may reject too). `/api/health` lists it under `heldCloses`.
+  A pool's dispute window below 1 h never releases by itself: its Telegram says so, and the fix is the pool's
+  `setDisputeWindow(3600)` (the pools' admin). When it is over the keeper says so ("… is no longer held").
 - A pool stuck for good: `removePool(pool)` on the stable vault (admin). Deposits are refused while it still holds
   anything of the vault (`RecoveryPending`; withdrawals work); the keeper recovers it by itself (asks every share out,
-  claims the exits, the desk buys the stock back) and says when deposits reopen. If nothing will ever come back:
-  `abandonPool(pool)` (admin) writes it off and reopens deposits.
+  claims the exits, the desk buys the stock back at a live price within the vault's bound) and says once when deposits
+  reopen. Then point the pool's treasury elsewhere (`setTreasury` on the pool: as its treasury the stable vault gets
+  fee shares there, which reopen the recovery) and drop it with `abandonPool(pool)`. The desk never buys the stock at a
+  stale close: a removed pool chains.json no longer names (no live price), or a price outside the bound, is a daily
+  Telegram and waits for the admin — list the pool again (as `retired`) or `abandonPool(pool)`, which writes off what
+  is left and reopens deposits.
+- A stuck transaction (the keeper's or the desk's): unmined 3 min → replaced at its nonce by a cancel, 30 % over the
+  last one the node took and 25 % over the chain's fee, never above `VAULT_MAX_FEE_GWEI` (5) nor 10 % of the key's ETH
+  (`VAULT_MAX_FEE_BALANCE_BPS`); at that cap it stops and the Telegram "a stuck transaction needs a human" gives the
+  steps: ETH to the key (the cap follows its balance and the keeper tries again by itself), or by hand on Tokyo:
+  `cd /root/stocklana/repo && EVM_CHAIN=base-sepolia EVM_RPC_FILE=/root/stocklana/secrets/base-sepolia-rpc node scripts/base-vault-init.mjs unstick --key $E/base-vault-keeper.key --nonce <n> --max-fee-gwei <g>`
+  (prints what it would send; `--yes` sends). Nothing else is sent from that key until the nonce is used.
 - Alerts (Tokyo `tg-notify.sh`, keys per kind): a run failing for 30 min, a failure inside a gap, a missed close, the
   keeper's or the desk's ETH below 0.005, an empty gap, a trade that did not fit the turnover cap (once per vault, pool
-  and day), an exit claimed behind a vault's back, a transaction unmined for 3 min (replaced at its nonce by a cancel,
-  with fees 30 % higher; the next run resends what is still needed), the stable vault's sessions blocked by a late
-  pool (3 of its 4 slots open, or the oldest 12 h past its cutoff: at 4 every member's deposit and withdrawal is
-  refused), the keeper killed by its timeout or failing 3 runs in a row (the wrapper), a run that did not finish (the
-  next run), a held close (with the `close ack|reject` command), the stable vault's sessions waiting on a late pool, a
-  removed pool being recovered (deposits refused) and recovered, an insolvent vault (only the
-  admin's `topUp` refills it; USDC sent any other way is ignored by its books), a failed copy to the site, the desk's
-  top-ups at their daily cap or failing, bad settings.
+  and day), an exit claimed behind a vault's back, a transaction unmined for 3 min (replaced at its nonce by a cancel
+  within the fee cap; at the cap "needs a human", above), the stable vault's sessions waiting on a late pool (3 of its
+  4 keys open, or the oldest 12 h past its close: nobody is refused — once all 4 are open a new request joins the
+  latest key and is priced at that later close — but members wait for their prices), the wrapper's own (the keeper
+  killed by its timeout, an exit other than 0/1, or an exit 1 the keeper did not record: once per cause, the keeper's
+  own failures are its own "failing for 30 min"), a held close (with the `close ack|reject` command; a pool's dispute
+  window below 1 h with its fix), a removed pool being recovered (deposits refused), recovered (once), or its stock
+  waiting for the admin, an insolvent vault (only the admin's `topUp` refills it; USDC sent any other way is ignored
+  by its books), a failed copy to the site, the desk's top-ups at their daily cap or failing, bad settings. A held
+  close, waiting sessions and a stuck transaction each get one "… is over" message when they clear (after a good run).
+- The job (VPS): a retired pool left with only dust holders (named, once) or only the old treasury's fee shares, and
+  whether a day must be scheduled for them (6c).
 
 ## Rollback
 

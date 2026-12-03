@@ -133,13 +133,15 @@ export const HELD_REASONS = Object.freeze({ 1: "too soon", 2: "moved", 3: "rejec
  * lifts it); 1 too soon (the pool's dispute window is below `minDisputeSecs`, or the proposal is younger than that);
  * 2 moved (more than `maxMoveBps` from `guard.ref`, not acked, less than `closeDelaySecs` after the proposal). `epoch`
  * = { proposedAt, value } of that day, `now` = the chain's time. Returns { why, value, until } (until: when it is
- * released by itself; 0 for a rejection, which waits for the next close or an ack).
+ * released by itself; 0 for a rejection, which waits for the next close or an ack, and for a pool whose dispute window
+ * is below the floor, which time never releases: fix review K4).
  */
 export function closeHold({ guard, day, epoch, disputeWindowSecs, now, maxMoveBps, closeDelaySecs, minDisputeSecs }) {
   const v = BigInt(epoch.value);
   if (guard.rejected === day) return { why: 3, value: v, until: 0 };
+  if (disputeWindowSecs < minDisputeSecs) return { why: 1, value: v, until: 0 };
   let until = epoch.proposedAt + minDisputeSecs;
-  if (disputeWindowSecs < minDisputeSecs || now < until) return { why: 1, value: v, until };
+  if (now < until) return { why: 1, value: v, until };
   const ref = BigInt(guard.ref);
   if (guard.acked !== day && ref !== 0n && (v > ref ? v - ref : ref - v) * BPS > ref * BigInt(maxMoveBps)) {
     until = epoch.proposedAt + closeDelaySecs;

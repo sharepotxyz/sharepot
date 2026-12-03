@@ -35,7 +35,7 @@ const pub = viem.createPublicClient({ chain, transport: viem.http(RPC) });
 const acct = (i) => mnemonicToAccount(MN, { addressIndex: i });
 const hexKey = (i) => "0x" + Buffer.from(acct(i).getHdKey().privateKey).toString("hex");
 // admin = the deployer (broadcasts the forge scripts); poolAdmin = ADMIN of DeployVaults (the pools' admin on Base Sepolia)
-const ROLE = { admin: 0, operator: 1, guardian: 2, keeper: 3, desk: 4, seed: 5, longA: 6, shortB: 7, alice: 8, bob: 9, carol: 10, dave: 11, oldTreasury: 12, poolAdmin: 13 };
+const ROLE = { admin: 0, operator: 1, guardian: 2, keeper: 3, desk: 4, seed: 5, longA: 6, shortB: 7, alice: 8, bob: 9, carol: 10, dave: 11, oldTreasury: 12, poolAdmin: 13, erin: 14 };
 const A = Object.fromEntries(Object.entries(ROLE).map(([k, i]) => [k, acct(i)]));
 const keyFile = (name) => { const f = path.join(DIR, "keys", `${name}.key`); if (!fs.existsSync(f)) { fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, hexKey(ROLE[name]) + "\n", { mode: 0o600 }); } return f; };
 for (const k of Object.keys(ROLE)) keyFile(k);
@@ -66,7 +66,12 @@ function runOnce(name, args, env = {}) {
   return { code: r.status, text };
 }
 const fakeFile = path.join(DIR, "fake.json");
-const jobEnv = { EVM_PROPOSER_KEY_FILE: keyFile("operator"), DATA_DIR: path.join(DIR, "job-data"), EVM_PERP_FAKE_FILE: fakeFile, PERP_PROPOSE_DELAY_SECS: String(PROPOSE_DELAY) };
+// the job's alerts go to a spool of their own; it reads the pools' event index where the site keeps it (on the VPS both
+// share DATA_DIR)
+const jobAlertsFile = path.join(DIR, "job-alerts.jsonl");
+const jobEnv = { EVM_PROPOSER_KEY_FILE: keyFile("operator"), DATA_DIR: path.join(DIR, "job-data"), EVM_PERP_FAKE_FILE: fakeFile, PERP_PROPOSE_DELAY_SECS: String(PROPOSE_DELAY),
+  NOTIFY_SPOOL: jobAlertsFile, PERP_INDEX_DATA_DIR: path.join(DIR, "site-data") };
+const jobAlerts = () => { try { return fs.readFileSync(jobAlertsFile, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; } };
 const job = () => runOnce("job", ["server/evm/perp.mjs"], jobEnv);
 const verify = () => runOnce("verify", ["server/evm/perp.mjs", "verify"], { ...jobEnv, DATA_DIR: path.join(DIR, "verify-data"), PERP_GUARDIAN_KEY_FILE: keyFile("guardian") });
 const bin = path.join(DIR, "bin"), alertsFile = path.join(DIR, "keeper-alerts.jsonl");
@@ -114,11 +119,16 @@ async function main() {
   const C = (i) => T0 + i * DAY;
   // before the vaults: the old pool is the live NVDA pool, scheduled by the job; dave enters it
   fs.writeFileSync(env0.EVM_CHAINS, JSON.stringify({ anvil: { name: "anvil", chainId: 31337, rpc: "https://sepolia.base.org", explorer: "https://sepolia.basescan.org", test: true, stocks: [],
-    perps: [{ symbol: "NVDA", tokenSymbol: "NVDAc", pool: v1, token: token.NVDA, deployBlock: 0 }] } }, null, 2));
+    perps: [{ symbol: "NVDA", tokenSymbol: "NVDAc", pool: v1, token: token.NVDA, deployBlock: 1 }] } }, null, 2));
   let j = job();
   check("job (before the vaults): schedules the old NVDA pool", j.code === 0 && /NVDA\] scheduled 14 day/.test(j.text), j.text.slice(-600));
   await tx(A.dave, token.NVDA, mockAbi, "mint", [A.dave.address, 100n * ONE]); await tx(A.dave, token.NVDA, mockAbi, "approve", [v1, 2n ** 255n]);
   await tx(A.dave, v1, perpAbi, "requestDeposit", [0, 50n * ONE]);
+  // erin: 0.005 NVDAc, under the retired pools' dust threshold (0.01): she no longer keeps the pool scheduled once dave
+  // has left, and is named in the job's alert (fix review K9)
+  const erinTier = 0;   // dave's side: no counterparty to him (he gets his 50 back), only a raw unit of rounding
+  await tx(A.erin, token.NVDA, mockAbi, "mint", [A.erin.address, ONE]); await tx(A.erin, token.NVDA, mockAbi, "approve", [v1, 2n ** 255n]);
+  await tx(A.erin, v1, perpAbi, "requestDeposit", [erinTier, ONE / 200n]);
   const ks = init(["keystore", "--key", keyFile("admin"), "--out", path.join(DIR, "keys", "deployer.keystore.json"), "--password-file", path.join(DIR, "keys", "deployer.keystore.pass")]);
   check("init keystore: the deployer's key as an encrypted keystore for forge (no key on a command line)", ks.code === 0 && ks.text.includes(A.admin.address) && !ks.text.includes(hexKey(0).slice(2)), ks.text);
   forge("script/DeployVaults.s.sol", { OPERATOR: A.operator.address, GUARDIAN: A.guardian.address, KEEPER: A.keeper.address, DESK: A.desk.address, TOKENS: `${token.NVDA} ${token.TSLA} ${token.META}`,
@@ -128,7 +138,7 @@ async function main() {
   // the config as committed before the deploy: the new pools are placeholders, the old one is retired
   const placeholder = (sym) => ({ symbol: sym, tokenSymbol: `${sym}c`, pool: "", token: token[sym], deployBlock: 0, stockVault: "" });
   fs.writeFileSync(env0.EVM_CHAINS, JSON.stringify({ anvil: { name: "anvil", chainId: 31337, rpc: "https://sepolia.base.org", explorer: "https://sepolia.basescan.org", test: true, stocks: [],
-    perps: [placeholder("NVDA"), placeholder("TSLA"), placeholder("META"), { symbol: "NVDA", tokenSymbol: "NVDAc", pool: v1, token: token.NVDA, deployBlock: 0, retired: true }],
+    perps: [placeholder("NVDA"), placeholder("TSLA"), placeholder("META"), { symbol: "NVDA", tokenSymbol: "NVDAc", pool: v1, token: token.NVDA, deployBlock: 1, retired: true }],
     perpDemoWallets: [], usdc: "", stableVault: "", vaultsDeployBlock: 0 } }, null, 2));
   let c = init(["config", "--broadcast", broadcast, "--seed-key", keyFile("seed")]);
   check("config: a dry run writes nothing and names every address", c.code === 0 && /dry run/.test(c.text) && (c.text.match(/would set:/g) ?? []).length === 5 && JSON.parse(fs.readFileSync(env0.EVM_CHAINS, "utf8")).anvil.stableVault === "", c.text);
@@ -218,9 +228,13 @@ async function main() {
   check("the retired pool's day 2 is settled with dave's exit", /NVDA-old-[^\n]*day 2 \(2030-01-03\) settled/.test(d2.b.text), d2.b.text.slice(-500));
   const daveBefore = await read(token.NVDA, mockAbi, "balanceOf", [A.dave.address]);
   await tx(A.dave, v1, perpAbi, "claim", [A.dave.address, 2n, 0]);
-  check("dave withdraws his exit from the retired pool (50 NVDAc at the 101/100 move, no fee)", (await read(token.NVDA, mockAbi, "balanceOf", [A.dave.address])) - daveBefore === 50n * ONE, tok((await read(token.NVDA, mockAbi, "balanceOf", [A.dave.address])) - daveBefore));
+  const daveGot = (await read(token.NVDA, mockAbi, "balanceOf", [A.dave.address])) - daveBefore;
+  check("dave withdraws his exit from the retired pool (50 NVDAc at the 101/100 move, no fee; a raw unit of rounding with erin's dust beside him)", daveGot <= 50n * ONE + 2n && daveGot >= 50n * ONE - 2n, `${daveGot}`);
   const d3 = await settleDay(3);
   check("the job schedules no new day in the retired pool once it is empty (the days already scheduled are still settled)", /NVDA-old-[^\n]*retired and empty[^\n]*no new days scheduled/.test(d3.a.text) && /NVDA-old-[^\n]*day 3 \(2030-01-04\) settled/.test(d3.b.text), (d3.a.text + d3.b.text).slice(-500));
+  const dust = jobAlerts().filter((a) => /holders below the dust threshold/.test(a.title));
+  check("the job names who is left below the dust threshold in the retired pool, once, with how they get out (fix review K9)", dust.length === 1 && dust[0].body.toLowerCase().includes(A.erin.address.toLowerCase()) && /PERP_SCHEDULE_RETIRED=NVDA-old-/.test(dust[0].body),
+    JSON.stringify(jobAlerts().map((a) => a.title)).slice(0, 500));
   k = keeper();
   plan = JSON.parse(fs.readFileSync(path.join(keeperData, "perp/anvil", low(STABLE), "vault-plan.json"), "utf8"));
   const pT = plan.pools.find((p) => p.symbol === "TSLA"), pN = plan.pools.find((p) => p.symbol === "NVDA"), pM = plan.pools.find((p) => p.symbol === "META");
@@ -339,6 +353,7 @@ async function main() {
   const ack = init(["close", "ack", "META", "--vault", "stock", "--admin-key", keyFile("poolAdmin"), "--yes"]);
   k6 = keeper(); restock();
   check("the admin acks it (base-vault-init.mjs close ack): the keeper prices bob's day-6 deposit at that close", ack.code === 0 && /sent: ackClose/.test(ack.text) && (await read(sv("META"), stockAbi, "day", [6n])).priced, ack.text.slice(-400));
+  check("and says the close is no longer held (fix review K3: what was alerted and is over is told)", keeperAlerts().some((a) => /the stock vault's close of META is no longer held/.test(a.title) && /acked, or released by itself/.test(a.body)), JSON.stringify(keeperAlerts().slice(alertsMark).map((a) => a.title)).slice(0, 600));
   const tslaProposed = Number((await read(pools.TSLA.pool, perpAbi, "epochs", [6n]))[2]);
   await warp(tslaProposed + DISPUTE + 60); job();
   k6 = keeper(); restock();
@@ -357,13 +372,16 @@ async function main() {
   await tx(A.carol, USDC, mockAbi, "mint", [A.carol.address, USD]); await tx(A.carol, USDC, mockAbi, "approve", [STABLE, USD]);
   check("after the close: its exit claimed, its stock sold back to USDC by the desk; nothing left, deposits reopen", (await read(STABLE, stableAbi, "recoveryPending")) === false && (await read(STABLE, stableAbi, "stockHeld", [pools.NVDA.pool])) === 0n &&
     /recovered: nothing of the vault is left in NVDA/.test(d7.k.text + k7.text) && (await refused(A.carol, STABLE, stableAbi, "deposit", [1_000_000n, 0n])) === "accepted", (d7.k.text + k7.text).split("\n").filter((l) => /NVDA|removed/.test(l)).slice(-6).join(" | ").slice(0, 700));
+  k7 = keeper();
+  const rec = keeperAlerts().filter((a) => /removed pool NVDA is recovered/.test(a.title));
+  check("the recovery is told once (not every run), with what is left to do: the pool's treasury elsewhere, then abandonPool (fix review K6)", rec.length === 1 && /setTreasury/.test(rec[0].body) && /abandonPool/.test(rec[0].body), JSON.stringify(rec.map((a) => a.body)).slice(0, 600));
   const h7 = await (async () => { for (let i = 0; i < 40; i++) { const x = (await api("/api/health")).body; if (x?.ok) return x; await sleep(250); } return (await api("/api/health")).body; })();
   check("health is ok again: nothing held, no session waiting, no recovery pending", h7.ok === true && !h7.vaultKeeper[0].heldCloses.length && !h7.vaultKeeper[0].recoveryPending, JSON.stringify(h7.vaultKeeper?.[0]).slice(0, 500));
 
   // ---------------------------------------------------------------- the keeper's own record
   const klog = fs.readFileSync(path.join(DIR, "keeper.log"), "utf8");
   // the alerts this scenario called for: a held close, the removed pool's recovery and its end, a trade over the cap
-  const bad = keeperAlerts().filter((a) => !/does not fit the day's limit|close of day 6 is held|deposits into the stable vault are refused|removed pool NVDA is recovered/.test(a.title));
+  const bad = keeperAlerts().filter((a) => !/does not fit the day's limit|close of day 6 is held|close of META is no longer held|deposits into the stable vault are refused|removed pool NVDA is recovered/.test(a.title));
   check("the keeper raised no other alert (no failure, no missed gap, no stale publish, nothing stuck)", bad.length === 0, bad.map((a) => a.title).join(" | ").slice(0, 600));
   check("no keeper run failed", !/FAILED/.test(klog), klog.split("\n").filter((l) => /FAILED/.test(l)).slice(0, 3).join(" | "));
 }

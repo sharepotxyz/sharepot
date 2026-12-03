@@ -338,7 +338,7 @@ function keeperHealth() {
   // closes the vaults' guard holds (evm/VAULT-SPEC.md §3b), the stable vault's waiting sessions, a removed pool's recovery
   const num = (x) => (Number.isFinite(Number(x)) ? Number(x) : null);
   const held = (Array.isArray(s?.held) ? s.held : []).filter((h) => h && /^(stable|stock)$/.test(h.vault) && /^[A-Za-z0-9 .x-]{1,20}$/.test(String(h.symbol ?? ""))).slice(0, 20)
-    .map((h) => ({ vault: h.vault, symbol: String(h.symbol), day: num(h.day), reason: ["too soon", "moved", "rejected"].includes(h.reason) ? h.reason : "held", until: num(h.until) }));
+    .map((h) => ({ vault: h.vault, symbol: String(h.symbol), day: num(h.day), reason: ["too soon", "moved", "rejected", "window"].includes(h.reason) ? h.reason : "held", until: num(h.until) }));
   const w = s?.sessions && typeof s.sessions === "object" ? s.sessions : null;
   const waiting = w ? { open: num(w.open), pool: /^0x[0-9a-fA-F]{40}$/.test(w.pool ?? "") ? w.pool : null, symbol: typeof w.symbol === "string" ? w.symbol.slice(0, 20) : null, why: num(w.why), oldestKey: num(w.oldestKey), lateSecs: num(w.lateSecs) } : null;
   const recoveryPending = s?.recovery?.pending === true;

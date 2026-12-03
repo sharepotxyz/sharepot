@@ -147,6 +147,24 @@ test("a gap as /api/health shows it never carries the keeper's notes (its error 
   assert.match(site, /const gap = publicGap;/, "the site passes the gaps of a status file through the same filter (it may be an older keeper's)");
 });
 
+test("a held close: a pool's dispute window below the floor says how to fix it and never gives a release time; a young proposal is not alerted (fix review K4)", async () => {
+  const run = await import("./run.mjs");
+  const V = await import("./vchain.mjs");
+  const v = { kind: V.STOCK, minDisputeSecs: 3600, maxMoveBps: 2500, closeDelaySecs: 86_400, guard: { ref: 10_000_000_000n } };
+  const P = { pool: { symbol: "NVDA", address: "0x3333333333333333333333333333333333333333" }, st: { disputeWindowSecs: 1800 } };
+  // what the contracts before the fix answer: reason 1 with `until` long past
+  let n = run.heldNote(v, P, 7, { why: 1, value: 10_100_000_000n, until: 4600 });
+  assert.ok(n.alert, "alerted: time never releases it");
+  assert.match(n.alert.title, /dispute window is below the floor/); assert.equal(n.rec.reason, "window");
+  assert.match(n.alert.body, /setDisputeWindow\(3600\) on 0x3333/);
+  assert.ok(!/released by itself|priced from|1970/.test(n.alert.body), n.alert.body);
+  assert.equal(n.rec.until, null);
+  n = run.heldNote(v, { ...P, st: { disputeWindowSecs: 3600 } }, 7, { why: 1, value: 10_100_000_000n, until: 2_000_000_000 });
+  assert.equal(n.alert, null, "a proposal younger than the floor releases itself within the hour: status only");
+  n = run.heldNote(v, { ...P, st: { disputeWindowSecs: 3600 } }, 7, { why: 2, value: 13_000_000_000n, until: 2_000_000_000 });
+  assert.match(n.alert.body, /priced by itself at 2033-05-18T03:33:20.000Z/);
+});
+
 test("replacementFees: 30 % over the base the node took, 25 % over the chain, the lower of the two caps", async () => {
   const { replacementFees } = await import("./vchain.mjs");
   const g = 1_000_000_000n;

@@ -77,7 +77,7 @@ test("the close guard, mirrored (VaultPools.closeHold): rejected, too soon, move
   const g = (o = {}) => ({ ref: 10_000_000_000n, acked: 0, rejected: 0, enterDay: 0, exitDay: 0, ...o });
   assert.deepEqual(K.closeHold({ ...base, guard: g({ rejected: 7 }), now: 99_999 }), { why: 3, value: 13_000_000_000n, until: 0 });
   assert.equal(K.closeHold({ ...base, guard: g(), now: 1000 + 3599 }).why, 1, "a proposal younger than the floor");
-  assert.equal(K.closeHold({ ...base, guard: g(), disputeWindowSecs: 60, now: 50_000 }).why, 1, "a pool whose dispute window is under the floor");
+  assert.deepEqual(K.closeHold({ ...base, guard: g(), disputeWindowSecs: 60, now: 50_000 }), { why: 1, value: 13_000_000_000n, until: 0 }, "a pool whose dispute window is under the floor: never released by time, no release time in the past (fix review K4)");
   assert.deepEqual(K.closeHold({ ...base, guard: g(), now: 5000 }), { why: 2, value: 13_000_000_000n, until: 87_400 }, "+30 % from the reference: held for a day");
   assert.equal(K.closeHold({ ...base, guard: g(), now: 87_400 }).why, 0, "priced after the delay");
   assert.equal(K.closeHold({ ...base, guard: g({ acked: 7 }), now: 5000 }).why, 0, "or once acked");
