@@ -39,8 +39,9 @@ export type RVault = {
   totalShares: bigint; queuedShares: bigint; pendingUsdc: bigint; pendingStock: bigint; owedUsdc: bigint; openDays: number[]; lastNav: bigint; lastPricedDay: number; lastValue: bigint;
   /** The books: stock / USDC in its accounts it can explain (gifts are not in them). */
   stockLedger: bigint; usdcLedger: bigint;
-  /** The desk-trade turnover cap (SPEC.md trade): bps of last NAV per perp day, and what was used since `turnoverDay`. */
-  turnoverBps: number; turnoverDay: number; turnoverUsed: bigint; lastFlowUsd: bigint;
+  /** The desk-trade turnover cap (SPEC.md trade): bps of its value a day, what the daily part gave since `turnoverDay`,
+   *  and the allowance carried from priced deposits. */
+  turnoverBps: number; turnoverDay: number; turnoverUsed: bigint; flowLeft: bigint;
 };
 export type RMember = { shares: bigint; depDay: number; depUsdc: bigint; depStock: bigint; redDay: number; redShares: bigint; owedUsdc: bigint };
 export type RVaultDay = { day: number; depUsdc: bigint; depStock: bigint; redShares: bigint; priced: boolean; value: bigint; depUsd: bigint; sharesOut: bigint; usdcOut: bigint; nav: bigint; totalShares: bigint; pricedAtDay: number };
@@ -50,7 +51,7 @@ const decodeVault = (b: Buffer): RVault => {
     usdcAccount: a.usdcAccount.toBase58(), stockAccount: a.stockAccount.toBase58(), usdcDecimals: a.usdcDecimals, stockDecimals: a.stockDecimals, valueScale: big(a.valueScale), tradeBoundBps: a.tradeBoundBps,
     exposureSlackBps: a.exposureSlackBps, paused: a.paused, capUsd: big(a.capUsd), totalShares: big(a.totalShares), queuedShares: big(a.queuedShares), pendingUsdc: big(a.pendingUsdc), pendingStock: big(a.pendingStock),
     owedUsdc: big(a.owedUsdc), openDays: a.openDays.slice(0, a.nOpen).map(num), lastNav: big(a.lastNav), lastPricedDay: num(a.lastPricedDay), lastValue: big(a.lastValue),
-    stockLedger: big(a.stockLedger), usdcLedger: big(a.usdcLedger ?? 0), turnoverBps: Number(a.turnoverBps ?? 0), turnoverDay: num(a.turnoverDay ?? 0), turnoverUsed: big(a.turnoverUsed ?? 0), lastFlowUsd: big(a.lastFlowUsd ?? 0) };
+    stockLedger: big(a.stockLedger), usdcLedger: big(a.usdcLedger ?? 0), turnoverBps: Number(a.turnoverBps ?? 0), turnoverDay: num(a.turnoverDay ?? 0), turnoverUsed: big(a.turnoverUsed ?? 0), flowLeft: big(a.flowLeft ?? 0) };
 };
 const decodeMember = (b: Buffer): RMember => {
   const a = coder.decode("member", b);

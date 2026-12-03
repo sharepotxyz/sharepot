@@ -29,7 +29,9 @@ rm -rf "$E2E_DIR"; mkdir -p "$E2E_DIR"
 LEDGER=/root/stocklana/ledger-vault-e2e
 rm -rf "$LEDGER"
 export E2E_RPC=http://127.0.0.1:48899 E2E_ADMIN="$WALLET" E2E_PORT="${E2E_PORT:-45046}" E2E_PERP_ID="$PERP_ID" E2E_VAULT_ID="$VAULT_ID"
-solana-test-validator --reset --quiet --ledger "$LEDGER" --mint "$(solana-keygen pubkey "$WALLET")" \
+# --limit-ledger-size: the default 10,000 shreds purges a slow run's early transactions (the site's index cursor and the
+# checks that read old transactions then find nothing)
+solana-test-validator --reset --quiet --ledger "$LEDGER" --mint "$(solana-keygen pubkey "$WALLET")" --limit-ledger-size 500000 \
   --rpc-port 48899 --faucet-port 49900 --gossip-port 48001 --dynamic-port-range 48002-48030 \
   --bpf-program "$PERP_ID" "${E2E_PERP_SO:-target/deploy/sharepot_perp.so}" \
   --bpf-program "$VAULT_ID" "${E2E_VAULT_SO:-target/deploy/sharepot_vault.so}" > "$E2E_DIR/validator.log" 2>&1 &
