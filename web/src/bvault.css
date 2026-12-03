@@ -22,3 +22,6 @@
 
 /* faucet: the test USDC card (the vaults take USDC) */
 .fprowtop{margin-top:8px}
+
+/* the vault card: a close its guard holds, or a late pool, said first */
+.pvhold{margin:0 0 12px;line-height:1.5}

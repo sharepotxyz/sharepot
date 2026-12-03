@@ -43,7 +43,16 @@ export const usdNum = (dec: number, raw: bigint) => Number(raw) / 10 ** dec;
 export const sharesNum = (unit: bigint, raw: bigint) => Number(raw) / Number(unit);
 
 // ---------------------------------------------------------------- a vault
-export type VDay = { depUsdc: bigint; depStock: bigint; redShares: bigint; priced: boolean; value: bigint; depUsd: bigint; sharesOut: bigint; usdcOut: bigint; nav: bigint; navHi: bigint; totalShares: bigint; pricedAt: number };
+/** A vault key's record. `notBefore`: when the open keys were full, later requests joined this key, and it is priced no
+ *  earlier than that key's close (VAULT-SPEC §3); 0 otherwise. */
+export type VDay = { depUsdc: bigint; depStock: bigint; redShares: bigint; priced: boolean; value: bigint; depUsd: bigint; sharesOut: bigint; usdcOut: bigint; nav: bigint; navHi: bigint; totalShares: bigint; pricedAt: number; notBefore: bigint };
+/** The close a key is priced at, at the earliest: its own, or the later one requests that joined it would have had. */
+export const dueKey = (key: bigint, d: VDay | null) => (d && d.notBefore > key ? d.notBefore : key);
+/** At most this many keys wait for a price; a request past them joins the latest (VaultBase MAX_OPEN). */
+export const MAX_OPEN = 4;
+/** A close the vault will not price yet (VAULT-SPEC §3b, `CloseHeld`): 1 too soon after its proposal (or the pool's
+ *  dispute window is below the vault's floor), 2 moved more than maxMoveBps and not confirmed, 3 rejected. */
+export type Hold = { pool: string; reason: number; value: bigint; until: number };
 export type PExit = { day: number; red: bigint; redGen: number; exempt: boolean };
 /** The vault's side of one pool: its loose stock of that pool, its position in its tier, its exits on the way. */
 export type Leg = {
@@ -72,6 +81,14 @@ export type VaultView = {
   /** The key a member request sent now goes into (stock vault: the perp day; stable vault: the session's cutoff time),
    *  null when none is scheduled yet (NoDayScheduled). The stable vault's member lead (the largest user lead). */
   reqKey: bigint | null; memberLead: number;
+  /** The key it is recorded under: `reqKey`, or, when MAX_OPEN keys already wait, the latest of them (`joined`: it is
+   *  then priced no earlier than `reqKey`'s close). */
+  recKey: bigint | null; joined: boolean;
+  /** The close guard's settings (bps; seconds), and a close it holds now (read by simulating the vault's close). */
+  maxMoveBps: number; closeDelaySecs: number; minDisputeSecs: number; hold: Hold | null;
+  /** Stable vault: how many sessions wait for a price, the pool holding them up and why (1-3 its close is held, 4 its
+   *  last day is not settled, 5 it is behind the others); deposits refused while a removed pool holds vault money. */
+  waiting: { sessions: number; pool: string; why: number } | null; recovering: boolean;
   legs: Leg[];
   /** navNow + the exits on the way: what the vault is worth now at the last closes. */
   nav: bigint;
@@ -85,8 +102,13 @@ export type VaultView = {
 
 const rdv = (v: Address, abi: any, functionName: string, args: unknown[] = []) => pc.readContract({ address: v, abi, functionName, args } as any) as Promise<any>;
 const big = (x: any) => BigInt(x ?? 0);
+/** The contract error behind a failed call (viem decodes it with the ABI it was given): its name and arguments. */
+const revertOf = (e: any): { name: string; args: unknown[] } | null => {
+  for (let x = e, i = 0; x && i < 10; x = x.cause, i++) if (typeof x?.data?.errorName === "string") return { name: x.data.errorName, args: Array.isArray(x.data.args) ? x.data.args : [] };
+  return null;
+};
 const toDay = (d: any): VDay => ({ depUsdc: big(d.depUsdc), depStock: big(d.depStock), redShares: big(d.redShares), priced: !!d.priced, value: big(d.value), depUsd: big(d.depUsd), sharesOut: big(d.sharesOut),
-  usdcOut: big(d.usdcOut), nav: big(d.nav), navHi: big(d.navHi), totalShares: big(d.totalShares), pricedAt: Number(d.pricedAt ?? 0) });
+  usdcOut: big(d.usdcOut), nav: big(d.nav), navHi: big(d.navHi), totalShares: big(d.totalShares), pricedAt: Number(d.pricedAt ?? 0), notBefore: big(d.notBefore ?? d[12]) });
 const poolByAddr = (a: string) => ALL_POOLS.find((p) => p.address.toLowerCase() === a.toLowerCase()) ?? null;
 /** The side fill of a tier (min(L, S) ÷ its side), from the pool's own tiers. */
 const sideFill = (st: St, isLong: boolean) => {
@@ -101,8 +123,8 @@ const sideFill = (st: St, isLong: boolean) => {
 export async function loadVault(kind: VKind, address: Address, symbol: string | null, states = new Map<string, St>()): Promise<VaultView> {
   const A = kind === "stable" ? stableAbi : stockAbi, r = (fn: string, args: unknown[] = []) => rdv(address, A, fn, args);
   const common = ["admin", "keeper", "desk", "paused", "capUsd", "tradeBoundBps", "exposureSlackBps", "turnoverBps", "usdc", "usdcDecimals", "totalShares", "queuedShares", "pendingUsdc", "pendingStock",
-    "owedUsdc", "lastNav", "lastPricedKey", "navNow", "usdcHeld", "ownUsdc", "turnoverRoom", "openKeys"];
-  const own = kind === "stable" ? ["poolCount", "memberLead"] : ["perp", "stock", "tier", "valueScale", "stockHeld", "position", "exits"];
+    "owedUsdc", "lastNav", "lastPricedKey", "navNow", "usdcHeld", "ownUsdc", "turnoverRoom", "openKeys", "maxMoveBps", "closeDelaySecs", "minDisputeSecs"];
+  const own = kind === "stable" ? ["poolCount", "memberLead", "waiting", "recoveryPending"] : ["perp", "stock", "tier", "valueScale", "stockHeld", "position", "exits"];
   const readAtStart = Date.now() / 1000;
   const [blk, chainId, reqKey, ...vals] = await Promise.all([pc.getBlock({ blockTag: "latest" }), pc.getChainId(),
     r(kind === "stable" ? "requestSession" : "requestDay").then((x: any) => big(x)).catch(() => null), ...[...common, ...own].map((f) => r(f))]);
@@ -147,6 +169,19 @@ export async function loadVault(kind: VKind, address: Address, symbol: string | 
     const expUsd = x.removed ? 0 : usdNum(usdcDec, usd(loose + unfilled + exiting)) + usdNum(usdcDec, usd(tokLo)) * lev;
     return { pool, perp: x.perp, stock: x.stock, tier: x.tier, removed: x.removed, den, st, stockHeld: x.stockHeld, tokLo, tokHi, unfilled, exits, exiting, matched, lev, posUsd, expUsd };
   }));
+  // a close the guard holds: the vault's own close, simulated, says why (CloseHeld); only while something waits for one
+  const openKeys: bigint[] = (g.openKeys ?? []).map(big);
+  let hold: Hold | null = null;
+  if (openKeys.length) {
+    // (with a `from`, viem sends it as its own eth_call: in a Multicall3 batch the revert data would come back wrapped)
+    try { await pc.simulateContract({ address, abi: A, functionName: kind === "stable" ? "closeSession" : "closeDay", args: [], account: "0x000000000000000000000000000000000000dEaD" } as any); }
+    catch (e) {
+      const r = revertOf(e);
+      if (r?.name === "CloseHeld" && Array.isArray(r.args)) hold = { pool: String(r.args[0]), reason: Number(r.args[1]), value: big(r.args[2]), until: Number(r.args[3]) };
+    }
+  }
+  const recKey = reqKey == null ? null : openKeys.includes(reqKey) || openKeys.length < MAX_OPEN ? reqKey : openKeys.reduce((a, b) => (b > a ? b : a), 0n);
+  const w = g.waiting;
   const navNow = big(g.navNow), nav = navNow + legs.reduce((s, l) => s + (l.removed ? 0n : usdOf(l.exiting, l.st?.lastValue ?? 0n, usdcDec, l.den)), 0n);
   const navUsd = usdNum(usdcDec, nav), expUsd = legs.reduce((s, l) => s + l.expUsd, 0);
   // what this page may send to: our chain; a stock vault on the pool and stock this build names for `symbol`; listed by its pools
@@ -158,8 +193,10 @@ export async function loadVault(kind: VKind, address: Address, symbol: string | 
   return {
     kind, address, symbol, admin: g.admin, keeper: g.keeper, desk: g.desk, paused: !!g.paused, capUsd: big(g.capUsd), tradeBoundBps: Number(g.tradeBoundBps), exposureSlackBps: Number(g.exposureSlackBps),
     turnoverBps: Number(g.turnoverBps), usdc: g.usdc, usdcDecimals: usdcDec, totalShares: big(g.totalShares), queuedShares: big(g.queuedShares), pendingUsdc: big(g.pendingUsdc), pendingStock: big(g.pendingStock),
-    owedUsdc: big(g.owedUsdc), lastNav: big(g.lastNav), lastPricedKey: big(g.lastPricedKey), navNow, usdcHeld: big(g.usdcHeld), ownUsdc: big(g.ownUsdc), turnoverRoom: big(g.turnoverRoom), openKeys: (g.openKeys ?? []).map(big),
-    reqKey, memberLead: kind === "stable" ? Number(g.memberLead) : (states2[0]?.userLead ?? 0), legs, nav,
+    owedUsdc: big(g.owedUsdc), lastNav: big(g.lastNav), lastPricedKey: big(g.lastPricedKey), navNow, usdcHeld: big(g.usdcHeld), ownUsdc: big(g.ownUsdc), turnoverRoom: big(g.turnoverRoom), openKeys,
+    reqKey, recKey, joined: recKey != null && reqKey != null && recKey !== reqKey,
+    maxMoveBps: Number(g.maxMoveBps ?? 0), closeDelaySecs: Number(g.closeDelaySecs ?? 0), minDisputeSecs: Number(g.minDisputeSecs ?? 0), hold,
+    waiting: kind === "stable" && w ? { sessions: Number(w[0] ?? w.sessions ?? 0), pool: String(w[1] ?? w.pool ?? ""), why: Number(w[2] ?? w.why ?? 0) } : null, recovering: kind === "stable" && g.recoveryPending === true, memberLead: kind === "stable" ? Number(g.memberLead) : (states2[0]?.userLead ?? 0), legs, nav,
     exposure: navUsd > 0 ? expUsd / navUsd : 0, now, readAt: readAtStart, problem,
   };
 }
@@ -242,9 +279,10 @@ export type MemberView = {
   shares: bigint;
   /** USDC to claim, counting a withdrawal already priced but not booked. */
   owed: bigint;
-  /** A deposit / withdrawal waiting for its close (null when none, or already priced). */
-  dep: { key: bigint; usdc: bigint; stock: bigint } | null;
-  red: { key: bigint; shares: bigint } | null;
+  /** A deposit / withdrawal waiting for its close (null when none, or already priced); `due`: the close it is really
+   *  priced at, at the earliest (its key, or a later one when it joined a key others had joined: `dueKey`). */
+  dep: { key: bigint; due: bigint; usdc: bigint; stock: bigint } | null;
+  red: { key: bigint; due: bigint; shares: bigint } | null;
   /** A priced request the contract still has to book into the member's record (Sync does it; any request or claim too). */
   unbooked: boolean;
   usdcBal: bigint; usdcAllow: bigint; stockBal: bigint; stockAllow: bigint;
@@ -266,11 +304,11 @@ export async function loadMember(v: VaultView, who: Address): Promise<MemberView
       const l = v.legs[0], mu = big(m.depUsdc) + (l ? usdOf(big(m.depStock), dd.value, v.usdcDecimals, l.den) : 0n);
       if (dd.depUsd > 0n) shares += (mu * dd.sharesOut) / dd.depUsd;
       unbooked = true;
-    } else dep = { key: depKey, usdc: big(m.depUsdc), stock: big(m.depStock) };
+    } else dep = { key: depKey, due: dueKey(depKey, dd), usdc: big(m.depUsdc), stock: big(m.depStock) };
   }
   if (redKey) {
     if (rd?.priced) { if (rd.redShares > 0n) owed += (big(m.redShares) * rd.usdcOut) / rd.redShares; unbooked = true; }
-    else red = { key: redKey, shares: big(m.redShares) };
+    else red = { key: redKey, due: dueKey(redKey, rd), shares: big(m.redShares) };
   }
   return { shares, owed, dep, red, unbooked, usdcBal: ub, usdcAllow: ua, stockBal: sb as bigint, stockAllow: sa as bigint };
 }
