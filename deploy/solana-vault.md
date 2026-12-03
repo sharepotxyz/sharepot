@@ -11,15 +11,22 @@ reach the keys that move vault money):
 | Host | Runs | Keys |
 |---|---|---|
 | VPS (`sharepot@207.180.222.242`) | the site (pm2 `sharepot-solana-perp`), the perp daily job, the demo bots | faucet, perp operator, bots — **never** the vault keeper or desk |
-| Tokyo, user `vaultkeeper` | the vault keeper + its desk, every 2 min, from the reviewed copy `/srv/vault-keeper/app` | copies in `/srv/vault-keeper/keys/` (600, its own): vault keeper, vault desk, faucet (desk top-ups), the devnet RPC URL — nothing else |
-| Tokyo, root | the cron wrapper `/root/stocklana/solana-vault-keeper-cron.sh` (runs the keeper as `vaultkeeper`, then publishes and forwards), the perp verifier | root's ssh key to the VPS, Telegram, guardian, deployer — never readable by `vaultkeeper` |
+| Tokyo, user `vaultkeeper` | the vault keeper + its desk, every 2 min, from the reviewed copy `/srv/vault-keeper/app` | copies in `/srv/vault-keeper/keys/` (600, its own): vault keeper, vault desk, the devnet RPC URL — nothing else (not the faucet) |
+| Tokyo, root | the cron wrapper `/root/stocklana/solana-vault-keeper-cron.sh` (runs the keeper as `vaultkeeper`, then restocks the desk, publishes and forwards), the perp verifier | root's ssh key to the VPS, Telegram, the faucet (desk top-ups), guardian, deployer — never readable by `vaultkeeper` |
 
 The keeper does not run as root (fix review FR-5: this host holds other projects' real-money keys): the root cron
-wrapper starts it as the unprivileged `vaultkeeper` with an empty environment, then, as root, validates the files it
-wrote (no links, size limits, JSON of the right pool: `scripts/solana-vault-publish.py`), copies them into the site's
-data dir on the VPS (scp to temporary names + one ssh rename, `/root/.ssh/sharepot_ops`, BatchMode, once per run) and
-forwards the keeper's alerts from its spool to Telegram (`/root/stocklana/tg-notify.sh`, as plain arguments, 20 a run
-at most). The site serves the files as before. A failed copy alerts (once, every 6 h, and when it recovers); the vaults
+wrapper starts it as the unprivileged `vaultkeeper` — with an empty environment down the whole command, without the
+wrapper's lock fd, in a cgroup scope (`systemd-run --scope`: MemoryMax 768M, TasksMax 96, CPUQuota 100 %) under
+`prlimit` (processes, files, file size, no core), its output cut at 2 MB a run — and kills whatever of that user is
+still running afterwards (round 3: R3-2, R3-4, R3-7). The user is in `/etc/cron.deny` and `/etc/at.deny`. Then, as
+root: it tops the desk up from the faucet key (`server/solana-vault/desk-restock.mjs`: below `DESK_MIN_*` to twice
+that, at most `DESK_DAY_MAX_*` a day, from the chain alone: R3-5), validates the files the keeper wrote for the pools
+in the reviewed config only (no links, owned by the keeper, one link, size limits, JSON of the right pool:
+`scripts/solana-vault-publish.py`, R3-6), copies them into the site's data dir on the VPS (scp to temporary names +
+one ssh rename, `/root/.ssh/sharepot_ops`, BatchMode, once per run) and forwards at most 3 of the keeper's alerts a
+run and 10 an hour to Telegram (`/root/stocklana/tg-notify.sh`, as plain arguments, throttle keys chosen by root from
+a fixed list of kinds, links defanged; what is held back is counted in one line: R3-3). A lock held for more than 3
+runs alerts. The site serves the files as before. A failed copy alerts (once, every 6 h, and when it recovers); the vaults
 keep running. The Tokyo dashboard (`/root/stocklana/dash/sperp.py`) watches `/api/health`'s `vaultKeeper` on its own:
 a stale or failing keeper, a missed gap or a keeper low on SOL turns red and goes to Telegram (`dash_alert.py`).
 
@@ -36,10 +43,11 @@ Who is who on devnet (read from the chain 2026-12-02):
 | vault desk (new, **Tokyo only**; a copy for `vaultkeeper`) | `$D/vault-desk.json` | created in step 2 |
 | platform seed (new, Tokyo) | `$D/vault-seed.json` | created in step 2; its $1,000 in each vault is never withdrawn (step 4b) |
 
-The desk restocks itself from the faucet key (on Tokyo too): USDC by minting (the faucet key is the mock USDC's mint
-authority), SPYx by transfer (the faucet holds the supply; the SPYx mint authority is the deployer = the pool admin,
-which must never be on the VPS). If the faucet's SPYx runs low the keeper alerts ("the faucet cannot stock the vault
-desk"); mint more to it from Tokyo with the deployer key. The desk trades at the live price (Yahoo's last SPY trade,
+The desk is restocked from the faucet key by the root wrapper after every keeper run: USDC by minting (the faucet key
+is the mock USDC's mint authority), SPYx by transfer (the faucet holds the supply; the SPYx mint authority is the
+deployer = the pool admin, which must never be on the VPS). If the faucet's SPYx runs low it alerts ("the faucet
+cannot stock the vault desk"); mint more to it from Tokyo with the deployer key. A trade larger than the desk holds
+waits for the next run (raise `DESK_MIN_*` in the wrapper if vaults outgrow 100,000 USDC / 200 SPYx). The desk trades at the live price (Yahoo's last SPY trade,
 read-only, ≤ 2 min old while the market is open), never beyond the program's ±3 % of the last close.
 
 ## 0. Before
@@ -170,7 +178,8 @@ The root crontab is watched by the sentinel (`/root/ops/crontab/`): one added li
   `[vault publish] <pool>: published …` and `[vault wrapper] keeper exit 0` (a `publish FAILED` means the copy to the
   site did not go through: check the ssh line of 5b; a `refused …` line means the keeper wrote something the wrapper
   would not pass on).
-- `ps -o user= -C node` while it runs shows `vaultkeeper`, never root.
+- `ps -o user= -C node` while it runs shows `vaultkeeper`, never root; `systemd-cgls` shows it in its own `run-*.scope`;
+  `crontab -l -u vaultkeeper` is refused for the user itself; `/srv/vault-keeper/keys/` has no `faucet.json`.
 - a faucet claim with `{"address": …, "token": "usdc"}` from the site gives test USDC.
 - `https://solana.sharepot.xyz/vault` loads; after the first close `/api/vault-history?s=SPY` has a row per close, and
   `/api/vault-events?s=SPY&kind=0` the vaults' own events (the site indexes each vault account every 30 s).
@@ -179,7 +188,8 @@ The root crontab is watched by the sentinel (`/root/ops/crontab/`): one added li
   (`missed` also sends a Telegram).
 - alerts the keeper sends (Tokyo's `tg-notify.sh`, keys per network): a run failing for 30 min (a run stopped at its
   100 s deadline counts), a failure inside the gap (at once), a missed close, the keeper below 0.1 SOL, an empty gap,
-  a failed copy to the site, bad settings (it refuses to start), the faucet unable to stock the desk, a trade that did
+  a failed copy to the site, bad settings (it refuses to start), the faucet unable to stock the desk, the desk's
+  top-ups at their daily cap or failing, the wrapper's lock stuck, the keeper leaving processes behind, a trade that did
   not fit the turnover cap (once per vault and perp day; the vault's `configure Turnover(bps)`, admin, 0–20000:
   setup sets the stable vault to 10000 so a full hedge entry or exit fits one gap, the stock vault keeps the
   program's 2500), and an insolvent vault. Insolvent: only the admin's `top_up` (vault program, from the

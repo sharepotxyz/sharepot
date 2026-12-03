@@ -6,8 +6,9 @@
 // run.mjs and server/solana-vault/INTERFACE.md.
 //   node server/solana-vault/keeper.mjs          one run
 //   node server/solana-vault/keeper.mjs plan     computes and prints the plan; sends nothing, writes nothing
-//   env: SOLANA_PERP_NET (devnet), CLUSTER (if set: = SOLANA_PERP_NET; the alerts' network), CLUSTER_RPC, DATA_DIR,
-//        PERP_SYMBOL, FAUCET_KEYPAIR (desk top-ups), NOTIFY_EXEC / NOTIFY_STATE (alerts) and every VAULT_* / DESK_*
+//   env: SOLANA_PERP_NET (devnet), CLUSTER (if set: = SOLANA_PERP_NET; the alerts' network), CLUSTER_RPC or
+//        CLUSTER_RPC_FILE, DATA_DIR, PERP_SYMBOL, FAUCET_KEYPAIR (desk top-ups by the keeper itself: tests only; on
+//        Tokyo the root wrapper restocks the desk), NOTIFY_SPOOL / NOTIFY_STATE (alerts) and every VAULT_* / DESK_*
 //        setting of config.mjs (keys, thresholds, budgets, the live price's age, the priority fee, the push to the site)
 import path from "node:path";
 import { guardProcess, firstLine } from "../retry.mjs";

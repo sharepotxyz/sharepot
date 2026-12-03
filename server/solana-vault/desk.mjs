@@ -6,7 +6,9 @@
 // it was not 0x on its entry day). The program bounds the price (±3 % of the last close): beyond it, no trade.
 // The desk key lives with the keeper on the Tokyo host, never on the web server (audit 清單外 D).
 //
-// It keeps itself stocked from the network's faucet key (FAUCET_KEYPAIR, the key the site's faucet pays from):
+// It is stocked from the network's faucet key (FAUCET_KEYPAIR, the key the site's faucet pays from) — on Tokyo by the
+// root wrapper after each keeper run (desk-restock.mjs; the keeper user never holds that key: fix review R3-5), in a
+// keeper given the key (tests) by the keeper itself before a trade:
 //   * mock USDC: the faucet key is the mint authority (scripts/solana-vault-init.mjs creates the mint that way): minted.
 //   * the pool's test stock (mock SPYx): the faucet key holds its supply; its mint authority is the devnet deployer
 //     (= the pool admin, which never lives on the VPS), so the desk is topped up by transfer, never by minting.
@@ -41,21 +43,13 @@ export async function openDesk({ keyFile = process.env.VAULT_DESK_KEY_FILE, fauc
 }
 
 /**
- * Instructions (and extra signers) that make sure the desk can deliver `needUsdc` USDC and `needStock` stock now, with
- * `mins` (DESK_MIN_*, raw units) left over: creates its token accounts, mints USDC / transfers stock from the faucet key.
- * `payer` pays the account rent and the fee. Throws when it cannot (no faucet key, faucet short of stock, not a test
- * network); a faucet that cannot cover the desk any more also alerts (the site's faucet hands out the same stock).
+ * Instructions that top the desk's token accounts up from the faucet key: `shortU` USDC minted (the faucet key is the
+ * mock USDC's mint authority), `shortS` stock transferred from the faucet's own (its mint authority is the deployer,
+ * never here). `desk` = { publicKey, usdc, stock, usdcMint, stockMint, usdcTp, stockTp }; `payer` pays rent and fee.
+ * Throws when the faucet cannot (not the USDC authority, short of stock — that also alerts).
  */
-export async function restock(desk, payer, { needUsdc = 0n, needStock = 0n } = {}, { usdc: MIN_USDC = 100_000n * 1_000_000n, stock: MIN_STOCK = 200n * 100_000_000n } = {}) {
-  const [hasU, hasS] = await Promise.all([balanceOf(desk.usdc), balanceOf(desk.stock)]);
-  const ixs = [], signers = [];
-  // below what it must pay now plus its minimum: topped up to that plus twice the minimum
-  const shortU = hasU < needUsdc + MIN_USDC ? needUsdc + 2n * MIN_USDC - hasU : 0n;
-  const shortS = hasS < needStock + MIN_STOCK ? needStock + 2n * MIN_STOCK - hasS : 0n;
-  if (shortU <= 0n && shortS <= 0n) return { ixs, signers, usdc: hasU, stock: hasS };
-  if (!cfg.test) throw new Error("the test desk only restocks itself on a test network");
-  if (!desk.faucet) throw new Error(`the desk is short (USDC ${hasU}, stock ${hasS}) and has no faucet key (FAUCET_KEYPAIR) to restock from`);
-  const f = desk.faucet.publicKey;
+export async function faucetIxs(desk, faucet, payer, shortU, shortS) {
+  const ixs = [], f = faucet.publicKey;
   if (shortU > 0n) {
     const mint = await withRetry(() => conn.getParsedAccountInfo(desk.usdcMint, "confirmed"), 4, "usdc mint");
     const auth = mint.value?.data?.parsed?.info?.mintAuthority;
@@ -73,8 +67,29 @@ export async function restock(desk, payer, { needUsdc = 0n, needStock = 0n } = {
     ixs.push(createAssociatedTokenAccountIdempotentInstruction(payer, desk.stock, desk.publicKey, desk.stockMint, desk.stockTp),
       createTransferCheckedInstruction(from, desk.stockMint, desk.stock, f, shortS, dec, [], desk.stockTp));
   }
-  signers.push(desk.faucet);
-  return { ixs, signers, usdc: hasU + shortU, stock: hasS + shortS };
+  return ixs;
+}
+
+/**
+ * Instructions (and extra signers) that make sure the desk can deliver `needUsdc` USDC and `needStock` stock now, with
+ * `mins` (DESK_MIN_*, raw units) left over: below that it is topped up to the need plus twice the minimum from the
+ * faucet key — when this process has it (tests). On Tokyo the keeper user does not (audit fix review R3-5: the faucet
+ * key is the mock USDC's mint authority): the root wrapper tops the desk up after every run (desk-restock.mjs), and a
+ * desk short for a trade throws `deskShort` — the trade waits for the next run.
+ */
+export async function restock(desk, payer, { needUsdc = 0n, needStock = 0n } = {}, { usdc: MIN_USDC = 100_000n * 1_000_000n, stock: MIN_STOCK = 200n * 100_000_000n } = {}) {
+  const [hasU, hasS] = await Promise.all([balanceOf(desk.usdc), balanceOf(desk.stock)]);
+  const shortU = hasU < needUsdc + MIN_USDC ? needUsdc + 2n * MIN_USDC - hasU : 0n;
+  const shortS = hasS < needStock + MIN_STOCK ? needStock + 2n * MIN_STOCK - hasS : 0n;
+  if (shortU <= 0n && shortS <= 0n) return { ixs: [], signers: [], usdc: hasU, stock: hasS };
+  if (!cfg.test) throw new Error("the test desk only restocks itself on a test network");
+  if (!desk.faucet) {
+    // without the faucet key a trade the desk cannot pay for waits; with what it has above the minimum it goes on
+    if (hasU >= needUsdc && hasS >= needStock) return { ixs: [], signers: [], usdc: hasU, stock: hasS };
+    throw Object.assign(new Error(`the desk is short for this trade (it has ${hasU} USDC / ${hasS} stock raw, needs ${needUsdc} / ${needStock}): the root wrapper tops it up after this run`), { deskShort: true });
+  }
+  const ixs = await faucetIxs(desk, desk.faucet, payer, shortU, shortS);
+  return { ixs, signers: [desk.faucet], usdc: hasU + shortU, stock: hasS + shortS };
 }
 
 /** The desk's side of a quote: what it pays out (stock on a vault's buy, USDC on its sale). */

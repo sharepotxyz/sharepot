@@ -1,27 +1,35 @@
 #!/usr/bin/env python3
 """Run by root (scripts/solana-vault-keeper-cron.sh), after the vault keeper ran as the unprivileged `vaultkeeper`
 user: takes what the keeper wrote, checks it, and acts on it with root's means, so the keeper itself never holds the
-ssh key to the web server or the Telegram config (audit 2026-12-02 fix review FR-5).
+ssh key to the web server or the Telegram config (audit 2026-12-02 fix review FR-5, round 3 R3-3 / R3-6).
 
-  1. its public files, <home>/data/perp/solana-<net>/<pool>/vault-{plan,history,status}.json: opened without
-     following links (any path component), regular files only, size-limited, parsed as JSON objects whose `pool` is
-     the directory's name; the good ones are copied to a root-only staging dir and sent to the site's data dir in one
-     scp (temporary names) and one ssh rename per pool, with short timeouts, once per run. A failure alerts when it
-     starts, every 6 h and when it recovers.
-  2. its alerts, <home>/spool/alerts.jsonl (notify.mjs NOTIFY_SPOOL): at most 20 a run, each field length-limited and
-     stripped of control characters, the key prefixed with `vaultkeeper:`, handed to the host's notifier as separate
-     arguments (never through a shell); the spool is emptied.
+  1. its public files, <home>/data/perp/solana-<net>/<pool>/vault-{plan,history,status}.json, for the pools of this
+     network in the root-owned config (--config: the reviewed app copy's server/solana-perps.json; never a pool the
+     keeper names): opened without following links (any path component), regular files owned by the keeper's data dir
+     owner with one link, size-limited, parsed as JSON objects whose `pool` is the directory's name; the good ones are
+     copied to a root-only staging dir (other pools' staging is deleted) and sent to the site's data dir in one scp
+     (temporary names) and one ssh rename per pool, short timeouts, once per run. A failure alerts when it starts,
+     every 6 h and when it recovers.
+  2. its alerts, <home>/spool/alerts.jsonl (notify.mjs NOTIFY_SPOOL): at most 3 a run and 10 an hour; the throttle key
+     is chosen here, `vaultkeeper:<chain>-<symbol>-<category>` from a fixed list of categories (anything else is
+     "other"), so the keeper cannot slip past the notifier's 30-minute throttle by varying keys; the title must be the
+     keeper's own prefix, links in the text are defanged, control characters removed, lengths cut; handed to the
+     host's notifier as separate arguments (never a shell). What is held back is counted in one summary line. The
+     spool is emptied.
 
 Nothing here prints a key or the RPC URL. Exit 0 always (a publishing problem alerts; it never fails the cron run).
-Usage: python3 -I solana-vault-publish.py --home H --net devnet --out DIR --site user@host --key FILE [--site-dir data]
-       [--scp scp] [--ssh ssh] [--notify /root/stocklana/tg-notify.sh] [--timeout 10]
+Usage: python3 -I solana-vault-publish.py --home H --net devnet --out DIR --config FILE --site user@host --key FILE
+       [--site-dir data] [--scp scp] [--ssh ssh] [--notify /root/stocklana/tg-notify.sh] [--timeout 10]
 """
 import argparse, json, os, re, stat, subprocess, sys, time
 
 FILES = {"vault-plan.json": 512 * 1024, "vault-history.json": 4 * 1024 * 1024, "vault-status.json": 64 * 1024}
 B58 = re.compile(r"^[1-9A-HJ-NP-Za-km-z]{32,44}$")
 CTRL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
-SPOOL_MAX, ALERTS_MAX = 256 * 1024, 20
+SPOOL_MAX, ALERTS_PER_RUN, ALERTS_PER_HOUR = 256 * 1024, 3, 10
+# the keeper's own alert kinds (server/solana-vault: notify keys `<net>:vault-<category>-<chain>-…`)
+CATEGORIES = ["deadline-gap", "deadline", "desk-faucet", "failing", "gapfail", "gaprun", "insolvent", "keeper-sol", "missed",
+              "nogap", "push-ok", "push", "startup", "stray", "turnover"]
 
 
 def log(*a):
@@ -44,16 +52,17 @@ def opendir(path_parts, root_fd=None):
         raise
 
 
-def read_regular(dir_fd, name, limit, write=False):
-    """The bytes of a regular file `name` in `dir_fd` (not a link, at most `limit` bytes), or None."""
+def read_regular(dir_fd, name, limit, owner, write=False):
+    """The bytes of a regular file `name` in `dir_fd` — not a link, one link only, owned by `owner` (None: any), at
+    most `limit`+1 bytes read — and its fd when `write`; (None, None) when it does not exist."""
     try:
         fd = os.open(name, (os.O_RDWR if write else os.O_RDONLY) | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
     except FileNotFoundError:
         return None, None
     st = os.fstat(fd)
-    if not stat.S_ISREG(st.st_mode):
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or (owner is not None and st.st_uid != owner):
         os.close(fd)
-        raise OSError(f"{name} is not a regular file")
+        raise OSError(f"{name} is not a plain file of the keeper's")
     data = os.read(fd, limit + 1)
     if not write:
         os.close(fd)
@@ -98,13 +107,36 @@ def write_atomic(dir_path, name, data):
     os.replace(tmp, os.path.join(dir_path, name))
 
 
+def load_json(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+def pools_of(config, net):
+    """{pool address: symbol} of this network from the root-owned config (a link or a file root does not own: none)."""
+    fd = os.open(config, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
+            raise OSError("the config is not a root-owned file only root can write")
+        cfg = json.loads(os.read(fd, 1024 * 1024).decode("utf-8")).get(net) or {}
+    finally:
+        os.close(fd)
+    out = {}
+    for p in cfg.get("pools") or []:
+        addr, sym = p.get("pool"), p.get("symbol")
+        if isinstance(addr, str) and B58.fullmatch(addr) and isinstance(sym, str) and re.fullmatch(r"[A-Z]{1,6}", sym):
+            out[addr] = sym
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--home", required=True)
-    ap.add_argument("--net", required=True)
-    ap.add_argument("--out", required=True)
-    ap.add_argument("--site", required=True)
-    ap.add_argument("--key", required=True)
+    for k in ("--home", "--net", "--out", "--config", "--site", "--key"):
+        ap.add_argument(k, required=True)
     ap.add_argument("--site-dir", default="data")
     ap.add_argument("--scp", default="scp")
     ap.add_argument("--ssh", default="ssh")
@@ -118,6 +150,15 @@ def main():
     label = f"SharePot [{a.net}] · Vaults {chain}"
     os.makedirs(a.out, mode=0o700, exist_ok=True)
     home_parts = [p for p in os.path.abspath(a.home).split("/") if p]
+    try:
+        pools = pools_of(a.config, a.net)
+    except Exception as e:
+        log("config refused:", e)
+        pools = {}
+    try:
+        owner = os.stat(os.path.join(a.home, "data"), follow_symlinks=False).st_uid   # the keeper user (setup made it so)
+    except OSError:
+        owner = -1
 
     # ---------------------------------------------------------------- 1. the public files
     staged = {}
@@ -130,8 +171,9 @@ def main():
         net_fd = None
     if net_fd is not None:
         try:
-            for pool in sorted(os.listdir(net_fd)):
-                if not B58.fullmatch(pool):
+            names = set(os.listdir(net_fd))
+            for pool in sorted(pools):
+                if pool not in names:
                     continue
                 try:
                     pfd = opendir([pool], net_fd)
@@ -141,7 +183,7 @@ def main():
                 try:
                     for name, limit in FILES.items():
                         try:
-                            data, _ = read_regular(pfd, name, limit)
+                            data, _ = read_regular(pfd, name, limit, owner)
                         except OSError as e:
                             log(f"{pool}/{name}: refused ({e})")
                             continue
@@ -156,15 +198,20 @@ def main():
                             staged.setdefault(pool, []).append(name)
                 finally:
                     os.close(pfd)
+            others = [n for n in names if n not in pools]
+            if others:
+                log(f"ignored {len(others)} director{'y' if len(others) == 1 else 'ies'} that are not this network's pools")
         finally:
             os.close(net_fd)
+    for d in os.listdir(a.out):   # staging only for the configured pools
+        if B58.fullmatch(d) and d not in pools:
+            for f in os.listdir(os.path.join(a.out, d)):
+                os.unlink(os.path.join(a.out, d, f))
+            os.rmdir(os.path.join(a.out, d))
 
     state_f = os.path.join(a.out, ".push-state.json")
-    try:
-        with open(state_f) as f:
-            state = json.load(f)
-    except Exception:
-        state = {}
+    state = load_json(state_f, {})
+    state = {k: v for k, v in state.items() if k in pools}
     ssh_opts = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "ServerAliveInterval=5", "-i", a.key]
     for pool, names in staged.items():
         remote = f"{a.site_dir}/perp/{chain}/{pool}"
@@ -189,17 +236,18 @@ def main():
             err = f"{os.path.basename(str(e.cmd[0]))} timed out after {a.timeout} s"
         now = int(time.time())
         st = state.setdefault(pool, {})
+        sym = pools[pool]
         if err:
             log(f"{pool}: publish FAILED: {str(err)[:200]}")
             if not st.get("failingSince"):
                 st["failingSince"] = now
             if now - st.get("alertedAt", 0) >= 6 * 3600:
                 st["alertedAt"] = now
-                notify(a.notify, f"{label}: the keeper's files do not reach the site", f"{str(err)[:300]}\nFailing since {time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(st['failingSince']))}. The site's plan goes stale after 15 min and /api/health reports the keeper as stale; the vaults keep running. Check ssh from Tokyo to {a.site}.", f"vaultkeeper:push-{chain}-{pool}")
+                notify(a.notify, f"{label} {sym}: the keeper's files do not reach the site", f"{str(err)[:300]}\nFailing since {time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(st['failingSince']))}. The site's plan goes stale after 15 min and /api/health reports the keeper as stale; the vaults keep running. Check ssh from Tokyo to {a.site}.", f"vaultkeeper:push-{chain}-{sym}")
         else:
             log(f"{pool}: published {', '.join(names)}")
             if st.get("failingSince"):
-                notify(a.notify, f"{label}: the keeper's files reach the site again", f"After failing since {time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(st['failingSince']))}.", f"vaultkeeper:push-ok-{chain}-{pool}")
+                notify(a.notify, f"{label} {sym}: the keeper's files reach the site again", f"After failing since {time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(st['failingSince']))}.", f"vaultkeeper:push-ok-{chain}-{sym}")
             state[pool] = {}
     write_atomic(a.out, ".push-state.json", json.dumps(state).encode())
 
@@ -211,7 +259,7 @@ def main():
         return 0
     try:
         try:
-            data, wfd = read_regular(sfd, "alerts.jsonl", SPOOL_MAX, write=True)
+            data, wfd = read_regular(sfd, "alerts.jsonl", SPOOL_MAX, owner, write=True)
         except OSError as e:
             log("spool refused:", e)
             return 0
@@ -221,7 +269,12 @@ def main():
         os.close(wfd)
     finally:
         os.close(sfd)
-    sent = dropped = 0
+    now = int(time.time())
+    astate_f = os.path.join(a.out, ".alert-state.json")
+    sent_at = [t for t in load_json(astate_f, {}).get("sent", []) if isinstance(t, int) and now - t < 3600]
+    syms = sorted(pools.values(), key=len, reverse=True)
+    prefix = f"SharePot [{a.net}] · Vaults {chain}"
+    sent = held = dropped = 0
     for line in data[:SPOOL_MAX].decode("utf-8", errors="replace").splitlines():
         try:
             x = json.loads(line)
@@ -231,19 +284,23 @@ def main():
         except Exception:
             dropped += 1
             continue
-        if sent >= ALERTS_MAX:
-            dropped += 1
+        if sent >= ALERTS_PER_RUN or len(sent_at) >= ALERTS_PER_HOUR:
+            held += 1
             continue
-        title = CTRL.sub(" ", title)[:300]
-        if not title.startswith(f"SharePot [{a.net}] · "):
-            title = f"SharePot [{a.net}] · [vault keeper] {title}"[:300]
-        body = CTRL.sub(" ", body.replace("\r", ""))[:3000]
-        key = "vaultkeeper:" + re.sub(r"[^A-Za-z0-9:._-]", "_", key)[:200]
-        notify(a.notify, title, body, key)
+        title = CTRL.sub(" ", title)[:200]
+        if not title.startswith(prefix):
+            title = f"{prefix}: [unrecognised keeper alert] {title[len(f'SharePot [{a.net}] · '):] if title.startswith(f'SharePot [{a.net}] · ') else title}"[:200]
+        body = re.sub(r"(?i)\b(https?)://", r"\1[:]//", CTRL.sub(" ", body.replace("\r", "")))[:1000]
+        k = key.split(":", 1)[-1]
+        cat = next((c for c in CATEGORIES if k.startswith(f"vault-{c}-")), "other")
+        sym = next((s for s in syms if re.search(rf"\b{s}\b", title)), "all")
+        notify(a.notify, title, body, f"vaultkeeper:{chain}-{sym}-{cat}")
         sent += 1
-    if len(data) > SPOOL_MAX or dropped:
-        notify(a.notify, f"{label}: keeper alerts dropped", f"{dropped} alert line(s) not forwarded (malformed or over {ALERTS_MAX} a run){'; the spool was larger than 256 KB' if len(data) > SPOOL_MAX else ''}.", f"vaultkeeper:dropped-{chain}")
-    log(f"forwarded {sent} alert(s){f', dropped {dropped}' if dropped else ''}")
+        sent_at.append(now)
+    write_atomic(a.out, ".alert-state.json", json.dumps({"sent": sent_at}).encode())
+    if held or dropped:
+        notify(a.notify, f"{label}: keeper alerts held back", f"{held} alert(s) over the limit ({ALERTS_PER_RUN} a run, {ALERTS_PER_HOUR} an hour) and {dropped} malformed line(s) were not forwarded; the keeper's log on Tokyo has them all.", f"vaultkeeper:{chain}-held")
+    log(f"forwarded {sent} alert(s){f', held back {held}' if held else ''}{f', dropped {dropped}' if dropped else ''}")
     return 0
 
 
