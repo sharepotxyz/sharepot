@@ -159,4 +159,45 @@ contract SharePotPerpV2Test is Test {
         (uint256[] memory ds,) = perp.pendingEntries(bob, LONG2);
         assertEq(ds.length, 0);
     }
+
+    /// Audit (Base, whitebox #3): the admin hand-over takes two steps; a wrong address cannot take the pool.
+    function test_adminHandOverTakesTwoSteps() public {
+        perp.transferAdmin(alice);
+        assertEq(perp.admin(), admin);
+        assertEq(perp.pendingAdmin(), alice);
+        vm.prank(bob);
+        vm.expectRevert(SharePotPerp.NotAdmin.selector);
+        perp.acceptAdmin();
+        vm.prank(alice);
+        perp.acceptAdmin();
+        assertEq(perp.admin(), alice);
+        assertEq(perp.pendingAdmin(), address(0));
+        vm.expectRevert(SharePotPerp.NotAdmin.selector);
+        perp.setUserLead(0);
+    }
+
+    /// Audit (Base, whitebox #3): `reschedule` never moves a cutoff later than it was scheduled (the admin could
+    /// otherwise take requests after the close); earlier, and back up to the scheduled time, is fine.
+    function test_rescheduleNeverLaterThanScheduled() public {
+        assertEq(perp.scheduledCutoff(3), cutoff(3));
+        vm.expectRevert(SharePotPerp.BadCutoff.selector);
+        perp.reschedule(3, uint64(cutoff(3) + 1));
+        perp.reschedule(3, uint64(cutoff(3) - 3 hours)); // an early close
+        perp.reschedule(3, uint64(cutoff(3))); // back, a mistake undone
+        vm.expectRevert(SharePotPerp.BadCutoff.selector);
+        perp.reschedule(3, uint64(cutoff(3) + 2 hours));
+    }
+
+    /// F030: consecutive cutoffs at least MIN_DAY_GAP (6 h) apart: the operator cannot pack the calendar.
+    function test_scheduledDaysAreAtLeastSixHoursApart() public {
+        uint64[] memory c = new uint64[](1);
+        c[0] = uint64(cutoff(10) + 6 hours - 1);
+        vm.prank(operator);
+        vm.expectRevert(SharePotPerp.BadCutoff.selector);
+        perp.schedule(c);
+        c[0] = uint64(cutoff(10) + 6 hours);
+        vm.prank(operator);
+        perp.schedule(c);
+        assertEq(perp.lastScheduled(), 11);
+    }
 }

@@ -8,6 +8,7 @@ import {StockVault} from "../src/StockVault.sol";
 import {StableVault} from "../src/StableVault.sol";
 import {VaultBase, IERC20V} from "../src/VaultBase.sol";
 import "../src/VaultMath.sol";
+import "../src/VaultPools.sol";
 
 /// Three v2 pools (NVDAc, TSLAc, METAc: 8 decimals, values with 8 decimals, $100 a token at the start) on one daily
 /// calendar, a mock USDC (6 decimals), the stock vault of pool 0 (its Long 2x tier) and the stable vault of all three
@@ -46,6 +47,10 @@ abstract contract VaultFixture is Test {
     uint256 constant SCALE = 1e8;
     /// Days scheduled at the start; `calendar()` keeps ~25 days ahead as time moves (the pool allows 30).
     uint256 constant DAYS = 29;
+    /// The pools' dispute window (as deployed); the unit tests' admin proposes and settles at once and the vaults
+    /// price a close no sooner than MIN_WAIT after its proposal (their guard's floor).
+    uint64 constant DISPUTE = 6 hours;
+    uint256 constant MIN_WAIT = 1 hours;
 
     uint256 nonce = 1;
 
@@ -58,16 +63,23 @@ abstract contract VaultFixture is Test {
             stocks[i] = new MockStock(sym[i], sym[i], 8);
             pools[i] = newPool(stocks[i]);
         }
-        sv = new StockVault(pools[0], IERC20V(address(usdc)), LONG2, SCALE, admin, keeper, desk);
         st = new StableVault(IERC20V(address(usdc)), admin, keeper, desk);
+        // the stock vault checks the pool lists it: list its address before creating it (as the deploy script does)
+        address svAt = vm.computeCreateAddress(address(this), vm.getNonce(address(this)));
         for (uint256 i = 0; i < 3; i++) {
-            st.addPool(pools[i], SCALE);
             pools[i].setTreasury(address(st));
             pools[i].setUserLead(LEAD);
             address[] memory vs = new address[](i == 0 ? 2 : 1);
             vs[0] = address(st);
-            if (i == 0) vs[1] = address(sv);
+            if (i == 0) vs[1] = svAt;
             pools[i].setVaults(vs);
+        }
+        sv = new StockVault(pools[0], IERC20V(address(usdc)), LONG2, SCALE, admin, keeper, desk);
+        require(address(sv) == svAt, "predicted address");
+        for (uint256 i = 0; i < 3; i++) st.addPool(pools[i], SCALE);
+        if (deployedParams()) {
+            setRates(10, 10);
+            st.configure(8, 10_000);
         }
         address[7] memory who = [alice, bob, carol, mallory, p1, p2, desk];
         for (uint256 k = 0; k < who.length; k++) {
@@ -96,7 +108,7 @@ abstract contract VaultFixture is Test {
         cs[1] = 1; // hedge
         cs[2] = 2; // short 1x
         cs[3] = 3; // short 2x
-        p = new SharePotPerp(address(s), admin, operator, address(0), admin, 0, 0, 0, cs, longs, HEDGE);
+        p = new SharePotPerp(address(s), admin, operator, address(0), admin, 0, 0, DISPUTE, cs, longs, HEDGE);
         uint64[] memory cutoffs = new uint64[](DAYS);
         for (uint256 i = 0; i < DAYS; i++) cutoffs[i] = uint64(T0 + (i + 1) * 1 days);
         vm.prank(operator);
@@ -110,7 +122,7 @@ abstract contract VaultFixture is Test {
     }
 
     function at(uint256 t) internal {
-        require(block.timestamp <= t, "time goes forward only");
+        require(vm.getBlockTimestamp() <= t, "time goes forward only");
         vm.warp(t);
         calendar();
     }
@@ -123,7 +135,7 @@ abstract contract VaultFixture is Test {
     function calendarOf(uint256 i) internal {
         uint256 last = pools[i].lastScheduled();
         uint256 n = 0;
-        while (cutoff(last + n + 1) < block.timestamp + 25 days) n++;
+        while (cutoff(last + n + 1) < vm.getBlockTimestamp() + 25 days) n++;
         if (n == 0) return;
         uint64[] memory cs = new uint64[](n);
         for (uint256 k = 0; k < n; k++) cs[k] = uint64(cutoff(last + k + 1));
@@ -134,13 +146,13 @@ abstract contract VaultFixture is Test {
     /// Inside day d's member window (and the pools' user window); no-op once past it.
     function atMember(uint256 d) internal {
         uint256 t = cutoff(d) - LEAD - 1 hours;
-        if (t > block.timestamp) at(t);
+        if (t > vm.getBlockTimestamp()) at(t);
     }
 
     /// In day d's keeper gap: members and pool users are closed for day d, the vaults are not.
     function atGap(uint256 d) internal {
         uint256 t = cutoff(d) - LEAD / 2;
-        if (t > block.timestamp) at(t);
+        if (t > vm.getBlockTimestamp()) at(t);
     }
 
     /// Day 1 settles at $100 in every pool with no vault activity, so every later step has a last close.
@@ -159,18 +171,30 @@ abstract contract VaultFixture is Test {
 
     // ------------------------------------------------------------------------------------------------ pools
 
+    /// The admin proposes day d's close and settles it an hour later (the vaults' floor; the admin may settle within
+    /// the pool's dispute window).
     function settle(uint256 i, uint256 d, uint256 value) internal {
-        if (block.timestamp < cutoff(d)) at(cutoff(d));
+        if (vm.getBlockTimestamp() < cutoff(d)) at(cutoff(d));
         pools[i].propose(d, value, keccak256(abi.encode(i, d, value)));
+        at(vm.getBlockTimestamp() + MIN_WAIT);
         pools[i].settle(d);
     }
 
     function settleAll(uint256 d, uint256 value) internal {
-        for (uint256 i = 0; i < 3; i++) settle(i, d, value);
+        if (vm.getBlockTimestamp() < cutoff(d)) at(cutoff(d));
+        for (uint256 i = 0; i < 3; i++) pools[i].propose(d, value, keccak256(abi.encode(i, d, value)));
+        at(vm.getBlockTimestamp() + MIN_WAIT);
+        for (uint256 i = 0; i < 3; i++) pools[i].settle(d);
+    }
+
+    /// The parameters the pools and vaults are deployed with (fee 10 bps, funding 10 bps, stable turnover 10 000):
+    /// the invariant suites; the unit tests keep fee and funding at 0 for exact numbers.
+    function deployedParams() internal pure virtual returns (bool) {
+        return false;
     }
 
     function skip(uint256 i, uint256 d) internal {
-        if (block.timestamp < cutoff(d)) at(cutoff(d));
+        if (vm.getBlockTimestamp() < cutoff(d)) at(cutoff(d));
         pools[i].skip(d);
     }
 
@@ -230,7 +254,7 @@ abstract contract VaultFixture is Test {
     /// Stock vault: the desk buys/sells as the keeper authorized.
     function buy(uint256 usdcIn, uint256 stockOut) internal {
         uint256 n = nonce++;
-        uint256 dl = block.timestamp + 600;
+        uint256 dl = vm.getBlockTimestamp() + 600;
         bytes memory sig = tradeSig(KEEPER_PK, true, usdcIn, stockOut, n, dl);
         vm.prank(desk);
         sv.trade(true, usdcIn, stockOut, n, dl, sig);
@@ -238,7 +262,7 @@ abstract contract VaultFixture is Test {
 
     function sell(uint256 stockIn, uint256 usdcOut) internal {
         uint256 n = nonce++;
-        uint256 dl = block.timestamp + 600;
+        uint256 dl = vm.getBlockTimestamp() + 600;
         bytes memory sig = tradeSig(KEEPER_PK, false, stockIn, usdcOut, n, dl);
         vm.prank(desk);
         sv.trade(false, stockIn, usdcOut, n, dl, sig);
@@ -252,13 +276,13 @@ abstract contract VaultFixture is Test {
     function exitPerp(uint256 shares) internal returns (uint256) {
         vm.prank(keeper);
         sv.perpExit(shares);
-        StockVault.PerpExit[] memory xs = sv.exits();
+        PerpExit[] memory xs = sv.exits();
         return xs.length == 0 ? 0 : xs[xs.length - 1].day;
     }
 
     function hedgeBuy(uint256 i, uint256 usdcIn, uint256 stockOut) internal {
         uint256 n = nonce++;
-        uint256 dl = block.timestamp + 600;
+        uint256 dl = vm.getBlockTimestamp() + 600;
         bytes memory sig = sigFor(
             st, KEEPER_PK, keccak256(abi.encode(st.HEDGE_BUY_TYPEHASH(), address(pools[i]), usdcIn, stockOut, n, dl))
         );
@@ -268,7 +292,7 @@ abstract contract VaultFixture is Test {
 
     function hedgeExit(uint256 i, uint256 shares) internal {
         uint256 n = nonce++;
-        uint256 dl = block.timestamp + 600;
+        uint256 dl = vm.getBlockTimestamp() + 600;
         bytes memory sig =
             sigFor(st, KEEPER_PK, keccak256(abi.encode(st.HEDGE_EXIT_TYPEHASH(), address(pools[i]), shares, n, dl)));
         vm.prank(desk);

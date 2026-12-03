@@ -45,7 +45,8 @@ def run_one(m, workdir):
         extra = ["--match-test", "|".join(must_fail)] if must_fail else []
         t0 = time.time()
         rc, out = forge(workdir, extra)
-        failed = sorted(set(re.findall(r"\[FAIL[^\]]*\] (\w+)\(", out)))
+        # the reason may itself hold brackets ("[1.3e10]"): take the name after the last "] " of the line
+        failed = sorted(set(re.findall(r"^\[FAIL.*\] (\w+)\(", out, re.M)))
         if "Compiler run failed" in out:
             return mid, desc, "CAUGHT", "does not compile"
         if must_fail:

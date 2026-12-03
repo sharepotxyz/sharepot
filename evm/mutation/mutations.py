@@ -8,6 +8,7 @@ M = "src/VaultMath.sol"
 SV = "src/StockVault.sol"
 ST = "src/StableVault.sol"
 P = "src/SharePotPerp.sol"
+VP = "src/VaultPools.sol"
 
 # ---------------------------------------------------------------------------------------- single lines
 LEDGER = (B, "        return usdcLedger < b ? usdcLedger : b;\n    }\n\n    function _ownUsdc()",
@@ -45,16 +46,15 @@ CANCEL = (SV, "    function perpCancel(uint256 amount) external nonReentrant onl
           "    function perpCancel(uint256 amount) external nonReentrant onlyKeeper {")
 HEDGEEXIT = (ST, "        if (msg.sender != admin) {\n            _useKeeperAuth(keccak256(abi.encode(HEDGE_EXIT_TYPEHASH",
              "        if (msg.sender != admin && msg.sender != keeper) {\n            _useKeeperAuth(keccak256(abi.encode(HEDGE_EXIT_TYPEHASH")
-INSYNC = (B, "            if (red != x.red || rg != x.redGen || ex != x.exempt) revert ExitClaimedElsewhere();\n        }\n    }\n\n    /// A close needs",
+INSYNC = (VP, "            if (red != x.red || rg != x.redGen || ex != x.exempt) revert ExitClaimedElsewhere();\n        }\n    }\n\n    /// A close needs",
           "        }\n    }\n\n    /// A close needs")
-NOEXITS = (B, "        uint256 n = xs.length;\n        if (n == 0) return;\n        for (uint256 i = 0; i < n; i++) {\n            (uint256 red,,) = _req(p, xs[i].day, t);",
-           "        uint256 n = xs.length;\n        if (n == n) return;\n        for (uint256 i = 0; i < n; i++) {\n            (uint256 red,,) = _req(p, xs[i].day, t);")
-ARRIVED = (B, "            if (bal - base < tokens) revert NotArrived();", "")
-DROPPED = (B, "            base = ledger > bal ? bal : ledger;\n            if (bal - base < tokens) revert NotArrived();",
+NOEXITS = (VP, "        uint256 n = xs.length;\n        if (n == 0) return;\n        for (uint256 i = 0; i < n; i++) {\n            (uint256 red,,) = request(p, xs[i].day, t);",
+           "        uint256 n = xs.length;\n        if (n == n) return;\n        for (uint256 i = 0; i < n; i++) {\n            (uint256 red,,) = request(p, xs[i].day, t);")
+ARRIVED = (VP, "            if (bal - base < tokens) revert NotArrived();", "")
+DROPPED = (VP, "            base = ledger > bal ? bal : ledger;\n            if (bal - base < tokens) revert NotArrived();",
            "            base = ledger;\n            tokens = 0;")
 EARLIER = (B, "        if (!priceableNow) return;", "        if (!priceableNow || priceableNow) return;")
-SKIPRUN = (SV, "        _noEarlierOpen(_perpCurrentDay(perp), _skipRun(perp) == 0, _lastSettled(perp));",
-           "        _noEarlierOpen(_perpCurrentDay(perp), true, _lastSettled(perp));")
+SKIPRUN = (SV, "        bool priceable = ls != 0 && _skipRun(perp) == 0;", "        bool priceable = ls != 0;")
 COMMON = (ST, "            } else if (c != S) {\n                return (false, 0);\n            }", "            }")
 REMOVED = (ST, "            PoolInfo storage P = _pools[i];\n            if (P.removed) continue;\n            uint256 ls = _lastSettled(P.perp);\n            if (ls == 0) return (false, 0);",
            "            PoolInfo storage P = _pools[i];\n            uint256 ls = _lastSettled(P.perp);\n            if (ls == 0) return (false, 0);")
@@ -74,6 +74,32 @@ OWEDCLAIM = (B, "        m.owedUsdc = 0;\n        owedUsdc -= amt;\n        usdc
              "        m.owedUsdc = 0;\n        owedUsdc -= amt;\n        usdcLedger -= amt;\n        _push(usdc, msg.sender, amt);")
 BOOKRED = (B, "                owed = d.redShares == 0 ? 0 : VaultMath.mulDiv(m.redShares, d.usdcOut, d.redShares);",
            "                owed = d.redShares == 0 ? 0 : VaultMath.mulDivUp(m.redShares, d.usdcOut, d.redShares);")
+# ---------------------------------------------------------------- the Base audit's fixes (2026-12-03)
+JOINFULL = (B, "        Day storage d = _days[last];\n        if (d.notBefore < key) d.notBefore = key;\n        emit RequestJoined(last, key);\n        return last;",
+            "        revert NothingToClose();")
+NOTBEFORE = (B, "        uint256 nb = _days[k].notBefore;\n        return nb > k ? nb : k;", "        return k;")
+GUARDOFF = (B, "        (uint8 why, uint256 v, uint256 until) = _closeHold(p, ls);\n        if (why != 0) revert CloseHeld(address(p), why, v, until);\n        return v;",
+            "        (, uint256 v,) = _closeHold(p, ls);\n        return v;")
+MOVECHK = (VP, "            if (block.timestamp < until) return (HELD_MOVED, v, until);", "")
+FLOOR = (VP, "        if (p.disputeWindowSecs() < minDispute || block.timestamp < until) return (HELD_TOO_SOON, v, until);", "")
+REJECT = (VP, "        if (g.rejected == ls) return (HELD_REJECTED, v, 0);", "")
+ACK = (B, "        Guard storage g = _guards[address(p)];\n        g.acked = ls;", "        Guard storage g = _guards[address(p)];")
+REFUPD = (SV, "        _close(c);\n        _guards[address(perp)].ref = v;", "        _close(c);")
+TRADEGUARD = (B, "        return d == 0 ? 0 : _guarded(p, d);", "        return d == 0 ? 0 : _lastValue(p);")
+REJECTWHO = (B, "        if (msg.sender != admin && (msg.sender != p.guardian() || msg.sender == address(0))) revert NotGuardian();", "")
+TWOSTEP = (P, "        if (a == address(0)) revert BadConfig();\n        pendingAdmin = a;", "        if (a == address(0)) revert BadConfig();\n        admin = a;")
+RESCHED = (P, "        if (cutoff > scheduledCutoff[day]) revert BadCutoff();\n", "")
+MINGAP = (P, "            if (c < prev + MIN_DAY_GAP || c <= block.timestamp", "            if (c <= prev || c <= block.timestamp")
+RECOVER = (ST, "        if (_recovering()) revert RecoveryPending();", "")
+REMOVEDHI = (ST, "                if (!P.abandoned) aHi += _removedValue(P);", "")
+SKIPTURN = (B, "        return key >= turnoverKey + MIN_TURNOVER_GAP;", "        return key != turnoverKey;")
+SKIPKEY = (SV, "        return _settledCutoff(perp);", "        return _cutoff(perp, _lastSettled(perp));")
+ONCE = (B, "        if (msg.sender == admin) return;\n        Guard storage g = _guards[address(p)];\n        if ((enter ? g.enterDay : g.exitDay) == day_) revert OncePerDay();",
+        "        if (msg.sender == admin) return;\n        Guard storage g = _guards[address(p)];")
+ADDCHK = (ST, "        if (!_isV2(perp) || perp.treasury() != address(this) || !perp.isVault(address(this))) revert BadConfig();\n", "")
+SVCHK = (SV, "        if (!_isV2(perp_) || !perp_.isVault(address(this))) revert BadConfig();\n", "")
+WALK = (VP, "            if (d == end) revert CalendarTooDense();\n", "")
+
 ROUNDNAV = (M, "        navHi = aHi > lLo ? aHi - lLo : 0;\n        if (navHi < nav) navHi = nav;", "        navHi = nav;\n        nav = aHi > lLo ? aHi - lLo : 0;")
 
 MUTATIONS = [
@@ -113,6 +139,15 @@ MUTATIONS = [
     ("M34", "a claim pays the caller", [OWEDCLAIM], None),
     ("M35", "a member's share of a day's withdrawals is rounded up", [BOOKRED], None),
     ("M36", "entries priced at the rounded-down NAV, exits at the rounded-up", [ROUNDNAV], None),
+    ("M37", "a request joining a full key list is priced at the joined key's own close", [NOTBEFORE], None),
+    ("M38", "a close's move from the last priced value is not checked", [MOVECHK], None),
+    ("M39", "no dispute-window floor", [FLOOR], None),
+    ("M40", "a rejected close is priced anyway", [REJECT], None),
+    ("M41", "the admin's ack is not recorded", [ACK], None),
+    ("M42", "the stock vault's guard reference never moves", [REFUPD], None),
+    ("M43", "desk trades at a held close", [TRADEGUARD], None),
+    ("M44", "anyone may reject a close", [REJECTWHO], None),
+    ("M45", "a removed pool's assets are written off for entries too", [REMOVEDHI], None),
     # ------------------------------------------------------------------ the audits' attacks on naive versions
     ("N01", "naive-inflation (balances, no virtual holder, no ZeroShares)", [LEDGER, VIRTUAL, ZEROSH],
      ["test_audit01_inflation_nextDepositorGetsZeroShares", "test_audit01b_inflation_partialWithASmallerGift"]),
@@ -135,4 +170,20 @@ MUTATIONS = [
     ("N15", "naive-insolvency (negative NAV priced as zero)", [INSOLV], ["test_rel1_navBelowZeroNeverPricesNewMoney"]),
     ("N16", "naive-multi-pool (pools at different closes price a session)", [COMMON],
      ["test_aLatePoolMakesTheSessionWait_thenItIsPricedAtTheNextCommonClose"]),
+    # the Base audit (2026-12-03): each fix's old version must fail its test
+    ("N17", "naive-full-keys (a full key list refuses requests)", [JOINFULL],
+     ["test_aLatePoolNeverFreezesTheStableVault", "test_aLatePoolNeverFreezesTheStockVault", "test_fullOpenKeys_joinTheLatest_pricedNoEarlierThanTheRequest"]),
+    ("N18", "naive-close (the vault prices whatever the pool settled)", [GUARDOFF, TRADEGUARD],
+     ["test_aFakeCloseWithinTheOperatorsCapIsHeldAndRejected", "test_aBigRealMoveIsPricedAfterTheAdminsAckOrTheDelay", "test_noCloseIsPricedUnderADisputeWindowFloor", "test_theStableVaultHoldsASessionOnOnePoolsBigMove"]),
+    ("N19", "naive-admin-transfer (the pool's admin changes in one step)", [TWOSTEP], ["test_adminHandOverTakesTwoSteps"]),
+    ("N20", "naive-reschedule (a cutoff may move later)", [RESCHED], ["test_rescheduleNeverLaterThanScheduled"]),
+    ("N21", "naive-removePool (deposits during recovery, the write-off sold cheap)", [RECOVER, REMOVEDHI],
+     ["test_removePoolDoesNotSellTheWriteOffCheap", "test_abandonPoolOpensDepositsAgain", "test_removePool_isTheWayOutOfAStuckPool"]),
+    ("N22", "naive-turnover-day (a skip starts a new day)", [SKIPTURN, SKIPKEY], ["test_aSkipDoesNotRefillTheTurnover"]),
+    ("N23", "naive-once-a-day (the keeper enters/exits at will)", [ONCE],
+     ["test_theKeeperAloneEntersAndExitsOnceADay", "test_theStableKeeperAloneEntersOnceADay"]),
+    ("N24", "naive-pool-checks (any pool listed / vaulted)", [ADDCHK, SVCHK],
+     ["test_addPool_needsAV2PoolThatMadeTheVaultItsTreasuryAndListsIt", "test_theStockVaultNeedsAV2PoolThatListsIt"]),
+    ("N25", "naive-calendar-walk (walked to the end)", [WALK], ["test_aDenseCalendarIsRefusedNotWalked"]),
+    ("N26", "naive-schedule (days any distance apart)", [MINGAP], ["test_scheduledDaysAreAtLeastSixHoursApart"]),
 ]

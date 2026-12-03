@@ -53,8 +53,34 @@
   },
   {
     "type": "function",
+    "name": "abandonPool",
+    "inputs": [
+      {
+        "name": "pool",
+        "type": "address",
+        "internalType": "address"
+      }
+    ],
+    "outputs": [],
+    "stateMutability": "nonpayable"
+  },
+  {
+    "type": "function",
     "name": "acceptAdmin",
     "inputs": [],
+    "outputs": [],
+    "stateMutability": "nonpayable"
+  },
+  {
+    "type": "function",
+    "name": "ackClose",
+    "inputs": [
+      {
+        "name": "pool",
+        "type": "address",
+        "internalType": "address"
+      }
+    ],
     "outputs": [],
     "stateMutability": "nonpayable"
   },
@@ -152,6 +178,19 @@
       }
     ],
     "stateMutability": "nonpayable"
+  },
+  {
+    "type": "function",
+    "name": "closeDelaySecs",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "uint32",
+        "internalType": "uint32"
+      }
+    ],
+    "stateMutability": "view"
   },
   {
     "type": "function",
@@ -271,6 +310,11 @@
             "name": "pricedAt",
             "type": "uint256",
             "internalType": "uint256"
+          },
+          {
+            "name": "notBefore",
+            "type": "uint256",
+            "internalType": "uint256"
           }
         ]
       }
@@ -364,7 +408,7 @@
       {
         "name": "",
         "type": "tuple[]",
-        "internalType": "struct VaultBase.PerpExit[]",
+        "internalType": "struct PerpExit[]",
         "components": [
           {
             "name": "day",
@@ -413,6 +457,52 @@
         "name": "",
         "type": "uint256",
         "internalType": "uint256"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
+    "name": "guard",
+    "inputs": [
+      {
+        "name": "pool",
+        "type": "address",
+        "internalType": "address"
+      }
+    ],
+    "outputs": [
+      {
+        "name": "",
+        "type": "tuple",
+        "internalType": "struct Guard",
+        "components": [
+          {
+            "name": "ref",
+            "type": "uint256",
+            "internalType": "uint256"
+          },
+          {
+            "name": "acked",
+            "type": "uint256",
+            "internalType": "uint256"
+          },
+          {
+            "name": "rejected",
+            "type": "uint256",
+            "internalType": "uint256"
+          },
+          {
+            "name": "enterDay",
+            "type": "uint256",
+            "internalType": "uint256"
+          },
+          {
+            "name": "exitDay",
+            "type": "uint256",
+            "internalType": "uint256"
+          }
+        ]
       }
     ],
     "stateMutability": "view"
@@ -529,6 +619,19 @@
   },
   {
     "type": "function",
+    "name": "maxMoveBps",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "uint16",
+        "internalType": "uint16"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
     "name": "member",
     "inputs": [
       {
@@ -592,6 +695,19 @@
         "name": "",
         "type": "uint256",
         "internalType": "uint256"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
+    "name": "minDisputeSecs",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "uint32",
+        "internalType": "uint32"
       }
     ],
     "stateMutability": "view"
@@ -791,6 +907,11 @@
             "internalType": "bool"
           },
           {
+            "name": "abandoned",
+            "type": "bool",
+            "internalType": "bool"
+          },
+          {
             "name": "valueScale",
             "type": "uint256",
             "internalType": "uint256"
@@ -876,6 +997,32 @@
       }
     ],
     "stateMutability": "view"
+  },
+  {
+    "type": "function",
+    "name": "recoveryPending",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "bool",
+        "internalType": "bool"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
+    "name": "rejectClose",
+    "inputs": [
+      {
+        "name": "pool",
+        "type": "address",
+        "internalType": "address"
+      }
+    ],
+    "outputs": [],
+    "stateMutability": "nonpayable"
   },
   {
     "type": "function",
@@ -1080,6 +1227,29 @@
   },
   {
     "type": "function",
+    "name": "waiting",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "sessions",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "pool",
+        "type": "address",
+        "internalType": "address"
+      },
+      {
+        "name": "why",
+        "type": "uint8",
+        "internalType": "uint8"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
     "name": "withdraw",
     "inputs": [
       {
@@ -1122,6 +1292,56 @@
       },
       {
         "name": "usdc",
+        "type": "uint256",
+        "indexed": false,
+        "internalType": "uint256"
+      }
+    ],
+    "anonymous": false
+  },
+  {
+    "type": "event",
+    "name": "CloseAcked",
+    "inputs": [
+      {
+        "name": "pool",
+        "type": "address",
+        "indexed": true,
+        "internalType": "address"
+      },
+      {
+        "name": "day",
+        "type": "uint256",
+        "indexed": true,
+        "internalType": "uint256"
+      },
+      {
+        "name": "value",
+        "type": "uint256",
+        "indexed": false,
+        "internalType": "uint256"
+      }
+    ],
+    "anonymous": false
+  },
+  {
+    "type": "event",
+    "name": "CloseRejected",
+    "inputs": [
+      {
+        "name": "pool",
+        "type": "address",
+        "indexed": true,
+        "internalType": "address"
+      },
+      {
+        "name": "day",
+        "type": "uint256",
+        "indexed": true,
+        "internalType": "uint256"
+      },
+      {
+        "name": "value",
         "type": "uint256",
         "indexed": false,
         "internalType": "uint256"
@@ -1404,6 +1624,19 @@
   },
   {
     "type": "event",
+    "name": "PoolAbandoned",
+    "inputs": [
+      {
+        "name": "pool",
+        "type": "address",
+        "indexed": true,
+        "internalType": "address"
+      }
+    ],
+    "anonymous": false
+  },
+  {
+    "type": "event",
     "name": "PoolAdded",
     "inputs": [
       {
@@ -1442,6 +1675,25 @@
         "type": "address",
         "indexed": true,
         "internalType": "address"
+      }
+    ],
+    "anonymous": false
+  },
+  {
+    "type": "event",
+    "name": "RequestJoined",
+    "inputs": [
+      {
+        "name": "key",
+        "type": "uint256",
+        "indexed": true,
+        "internalType": "uint256"
+      },
+      {
+        "name": "requestedKey",
+        "type": "uint256",
+        "indexed": false,
+        "internalType": "uint256"
       }
     ],
     "anonymous": false
@@ -1542,8 +1794,29 @@
   },
   {
     "type": "error",
-    "name": "ClaimMismatch",
-    "inputs": []
+    "name": "CloseHeld",
+    "inputs": [
+      {
+        "name": "pool",
+        "type": "address",
+        "internalType": "address"
+      },
+      {
+        "name": "reason",
+        "type": "uint8",
+        "internalType": "uint8"
+      },
+      {
+        "name": "value",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "until",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ]
   },
   {
     "type": "error",
@@ -1558,16 +1831,6 @@
   {
     "type": "error",
     "name": "EntryUnbooked",
-    "inputs": []
-  },
-  {
-    "type": "error",
-    "name": "ExitClaimedElsewhere",
-    "inputs": []
-  },
-  {
-    "type": "error",
-    "name": "ExitUnclaimed",
     "inputs": []
   },
   {
@@ -1602,12 +1865,12 @@
   },
   {
     "type": "error",
-    "name": "NotArrived",
+    "name": "NotDesk",
     "inputs": []
   },
   {
     "type": "error",
-    "name": "NotDesk",
+    "name": "NotGuardian",
     "inputs": []
   },
   {
@@ -1627,11 +1890,6 @@
   },
   {
     "type": "error",
-    "name": "NotSettled",
-    "inputs": []
-  },
-  {
-    "type": "error",
     "name": "NotYetLiquid",
     "inputs": []
   },
@@ -1643,6 +1901,11 @@
   {
     "type": "error",
     "name": "NothingToClose",
+    "inputs": []
+  },
+  {
+    "type": "error",
+    "name": "OncePerDay",
     "inputs": []
   },
   {
@@ -1667,6 +1930,11 @@
   },
   {
     "type": "error",
+    "name": "RecoveryPending",
+    "inputs": []
+  },
+  {
+    "type": "error",
     "name": "Reentrancy",
     "inputs": []
   },
@@ -1678,16 +1946,6 @@
   {
     "type": "error",
     "name": "StockIntoStable",
-    "inputs": []
-  },
-  {
-    "type": "error",
-    "name": "TooManyExits",
-    "inputs": []
-  },
-  {
-    "type": "error",
-    "name": "TooManyOpenDays",
     "inputs": []
   },
   {
@@ -1712,11 +1970,6 @@
   },
   {
     "type": "error",
-    "name": "UnknownExit",
-    "inputs": []
-  },
-  {
-    "type": "error",
     "name": "UnknownPool",
     "inputs": []
   },
@@ -1728,6 +1981,46 @@
   {
     "type": "error",
     "name": "ZeroShares",
+    "inputs": []
+  },
+  {
+    "type": "error",
+    "name": "CalendarTooDense",
+    "inputs": []
+  },
+  {
+    "type": "error",
+    "name": "ClaimMismatch",
+    "inputs": []
+  },
+  {
+    "type": "error",
+    "name": "ExitClaimedElsewhere",
+    "inputs": []
+  },
+  {
+    "type": "error",
+    "name": "ExitUnclaimed",
+    "inputs": []
+  },
+  {
+    "type": "error",
+    "name": "NotArrived",
+    "inputs": []
+  },
+  {
+    "type": "error",
+    "name": "NotSettled",
+    "inputs": []
+  },
+  {
+    "type": "error",
+    "name": "TooManyExits",
+    "inputs": []
+  },
+  {
+    "type": "error",
+    "name": "UnknownExit",
     "inputs": []
   }
 ]

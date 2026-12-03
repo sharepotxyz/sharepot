@@ -33,7 +33,11 @@ pragma solidity ^0.8.24;
 /// with `UserWindowClosed` in that gap, never moved to the next day); only the addresses in `vaults()` (the pool's
 /// registered SharePot vaults) may still request until the cutoff, so that they act on the final queue of the day.
 /// `userLeadSecs = 0` is the version 1 behaviour. Both are set by the admin (`setUserLead`, at most an hour;
-/// `setVaults`, at most MAX_VAULTS distinct non-zero addresses). Everything else is unchanged.
+/// `setVaults`, at most MAX_VAULTS distinct non-zero addresses). Hardened after the vault audit (2026-12-03): the
+/// admin hand-over takes two steps (`transferAdmin` proposes, `acceptAdmin` takes it); `reschedule` never moves a
+/// day's cutoff later than the cutoff it was scheduled with (`scheduledCutoff`: no look at the close before
+/// requesting); consecutive scheduled cutoffs are at least MIN_DAY_GAP apart (a stolen operator key cannot pack
+/// thousands of days into the calendar). Everything else is unchanged.
 interface IERC20Like {
     function balanceOf(address) external view returns (uint256);
     function transfer(address to, uint256 amount) external returns (bool);
@@ -73,6 +77,8 @@ contract SharePotPerp {
     uint64 public constant MAX_USER_LEAD_SECS = 3600;
     /// Most addresses in the vault list (a pool has one stock vault and the stable vault; room to migrate).
     uint256 public constant MAX_VAULTS = 4;
+    /// Least time between two scheduled cutoffs (NYSE sessions close at least ~21 h apart).
+    uint64 public constant MIN_DAY_GAP = 6 hours;
 
     enum EpochState { None, Scheduled, Proposed, Settled, Skipped }
 
@@ -118,6 +124,8 @@ contract SharePotPerp {
     IERC20Like public immutable token;
     uint8 public immutable hedgeTier;
     address public admin;
+    /// Proposed by `transferAdmin`, takes over with `acceptAdmin`.
+    address public pendingAdmin;
     address public operator;
     /// May only throw a proposal out (`reject`): the independent checker's key, so the host that runs the check never
     /// needs the admin's key. Zero = none (the admin can always reject).
@@ -158,6 +166,8 @@ contract SharePotPerp {
     uint64 public userLeadSecs;
     /// The pool's registered vaults (privileged requesters in the user-lead gap). Distinct, non-zero.
     address[] internal _vaults;
+    /// The cutoff each day was scheduled with: `reschedule` may move it earlier, never later than this.
+    mapping(uint256 => uint64) public scheduledCutoff;
 
     mapping(uint256 => mapping(uint256 => Batch[2])) internal _batches; // day => tier => bucket
     /// Exit requests are keyed by generation: an exit queued before a wipe must not be paid from the new pool.
@@ -315,9 +325,17 @@ contract SharePotPerp {
         emit ConfigChanged();
     }
 
+    /// Two steps: the proposed admin must `acceptAdmin` (a wrong address cannot take the pool away).
     function transferAdmin(address a) external onlyAdmin {
         if (a == address(0)) revert BadConfig();
-        admin = a;
+        pendingAdmin = a;
+        emit ConfigChanged();
+    }
+
+    function acceptAdmin() external {
+        if (msg.sender != pendingAdmin) revert NotAdmin();
+        admin = msg.sender;
+        pendingAdmin = address(0);
         emit ConfigChanged();
     }
 
@@ -349,10 +367,11 @@ contract SharePotPerp {
         uint64 prev = epochs[lastScheduled].cutoff;
         for (uint256 i = 0; i < cutoffs.length; i++) {
             uint64 c = cutoffs[i];
-            if (c <= prev || c <= block.timestamp || c > block.timestamp + MAX_AHEAD_SECS) revert BadCutoff();
+            if (c < prev + MIN_DAY_GAP || c <= block.timestamp || c > block.timestamp + MAX_AHEAD_SECS) revert BadCutoff();
             uint256 d = ++lastScheduled;
             Epoch storage ep = epochs[d];
             ep.cutoff = c;
+            scheduledCutoff[d] = c;
             ep.state = EpochState.Scheduled;
             prev = c;
             emit Scheduled(d, c);
@@ -360,7 +379,8 @@ contract SharePotPerp {
     }
 
     /// Moves the cutoff of a scheduled day that has not reached it yet (a wrong schedule, a close moved by the
-    /// exchange). The day keeps its requests; the order of days is kept: after the previous cutoff, before the next.
+    /// exchange). The day keeps its requests; the order of days is kept: after the previous cutoff, before the next;
+    /// never later than the cutoff the day was scheduled with (a later cutoff would let requests in after the close).
     function reschedule(uint256 day, uint64 cutoff) external onlyAdmin {
         Epoch storage ep = epochs[day];
         if (day == 0 || day > lastScheduled || ep.state != EpochState.Scheduled || ep.cutoff <= block.timestamp) {
@@ -370,6 +390,7 @@ contract SharePotPerp {
             revert BadCutoff();
         }
         if (day < lastScheduled && cutoff >= epochs[day + 1].cutoff) revert BadCutoff();
+        if (cutoff > scheduledCutoff[day]) revert BadCutoff();
         ep.cutoff = cutoff;
         emit Rescheduled(day, cutoff);
     }

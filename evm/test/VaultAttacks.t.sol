@@ -253,7 +253,7 @@ contract VaultAttacksTest is VaultFixture {
         // and with only its own 10 tokens the guard counts only its own USDC
         enter(10 * TOK);
         vm.expectRevert(NotOwnStock.selector);
-        this.extEnter(1);
+        sv.perpEnter(1); // (the admin: the keeper enters once a day)
     }
 
     /// F-B, the USDC half: pending USDC deposits never back the 1x guard.
@@ -503,7 +503,7 @@ contract VaultAttacksTest is VaultFixture {
         atGap(4);
         uint256 sh = pools[0].sharesOf(address(st), HEDGE);
         // a keeper authorization sent by the keeper itself is not the desk's
-        uint256 dl = block.timestamp + 60;
+        uint256 dl = vm.getBlockTimestamp() + 60;
         bytes memory sig =
             sigFor(st, KEEPER_PK, keccak256(abi.encode(st.HEDGE_EXIT_TYPEHASH(), address(pools[0]), sh, uint256(77), dl)));
         vm.prank(keeper);
@@ -618,6 +618,7 @@ contract VaultAttacksTest is VaultFixture {
         atMember(3);
         dep(sv, bob, USD, 0);
         settle(0, 3, val(40)); // −60 %: the vault is worth $400 (+ bob's dollar)
+        sv.ackClose(); // (beyond the close guard's 25 %: the admin acknowledges it)
         sv.closeDay();
         assertEq(sv.lastNav(), 401 * USD);
         assertEq(sv.flowLeft(), 401 * USD);

@@ -37,7 +37,12 @@ abstract contract HandlerBase is Test {
         address mallory;
         address[4] actors;
         address[2] users;
+        address admin;
+        address guardian;
     }
+
+    address vaultAdmin;
+    address guardian;
 
     function _roles(Roles memory r) internal {
         usdc = r.usdc;
@@ -46,6 +51,8 @@ abstract contract HandlerBase is Test {
         mallory = r.mallory;
         actors = r.actors;
         users = r.users;
+        vaultAdmin = r.admin;
+        guardian = r.guardian;
     }
 
     /// A price `o` bps off the last close (o may lie beyond the bound either way).
@@ -78,7 +85,7 @@ abstract contract HandlerBase is Test {
     function _keepCalendar(SharePotPerp p) internal {
         uint256 last = p.lastScheduled();
         uint256 n = 0;
-        while (cutoff(last + n + 1) < block.timestamp + 25 days) n++;
+        while (cutoff(last + n + 1) < vm.getBlockTimestamp() + 25 days) n++;
         if (n == 0) return;
         uint64[] memory cs = new uint64[](n);
         for (uint256 k = 0; k < n; k++) cs[k] = uint64(cutoff(last + k + 1));
@@ -86,13 +93,20 @@ abstract contract HandlerBase is Test {
         p.schedule(cs);
     }
 
-    /// The pool's next day to process: settled at a random move (−40 % … +40 %), sometimes skipped.
+    /// The pool's next day to process, as deployed: the operator proposes a random move (−40 % … +40 %, inside its
+    /// ±50 % cap) once the cutoff passed, or skips the day now and then; anyone settles once the dispute window (6 h)
+    /// passed.
     function _settleNext(SharePotPerp p, uint256 r) internal {
         uint256 d = p.lastSettled() + 1;
-        (uint64 c,,,,,) = p.epochs(d);
-        if (c == 0 || block.timestamp < c) return;
+        (uint64 c, SharePotPerp.EpochState st, uint64 at,,,) = p.epochs(d);
+        if (c == 0 || vm.getBlockTimestamp() < c) return;
+        if (st == SharePotPerp.EpochState.Proposed) {
+            if (vm.getBlockTimestamp() >= uint256(at) + p.disputeWindowSecs()) p.settle(d);
+            return;
+        }
         (uint64 cn,,,,,) = p.epochs(d + 1);
-        if (r % 9 == 0 && cn != 0 && block.timestamp < cn && p.skipRun() < 10) {
+        if (r % 9 == 0 && cn != 0 && vm.getBlockTimestamp() < cn && p.skipRun() < 10) {
+            vm.prank(operator);
             p.skip(d);
             return;
         }
@@ -102,8 +116,28 @@ abstract contract HandlerBase is Test {
         uint256 v = lv * pct / 100;
         if (v < SCALE / 100) v = SCALE / 100;
         if (v > 1e15) v = 1e15;
+        vm.prank(operator);
         p.propose(d, v, bytes32(0));
-        p.settle(d);
+    }
+
+    /// The close guard's humans: the vault's admin acknowledges a pool's current close, or the pool's guardian
+    /// rejects it (either may be refused: no settled close, nothing to do).
+    function _guardAct(VaultBase v, address pool, uint256 r, bool asAdmin) internal {
+        if (r % 2 == 0) {
+            if (vaultAdmin != address(0)) vm.prank(asAdmin ? vaultAdmin : guardian);
+            (bool ok,) = address(v).call(
+                pool == address(0) ? abi.encodeWithSignature("ackClose()") : abi.encodeWithSignature("ackClose(address)", pool)
+            );
+            if (ok) _count("ack");
+        } else {
+            vm.prank(guardian);
+            (bool ok,) = address(v).call(
+                pool == address(0)
+                    ? abi.encodeWithSignature("rejectClose()")
+                    : abi.encodeWithSignature("rejectClose(address)", pool)
+            );
+            if (ok) _count("reject");
+        }
     }
 
     function _sig(VaultBase v, bytes32 structHash) internal view returns (bytes memory) {
@@ -155,12 +189,12 @@ contract StockHandler is HandlerBase {
     /// then a skip, sometimes late) and the keeper's housekeeping claims filled exits and closes.
     function warp(uint256 secs, uint256 r) external {
         _count("warp");
-        vm.warp(block.timestamp + bound(secs, 20 minutes, 26 hours));
+        vm.warp(vm.getBlockTimestamp() + bound(secs, 20 minutes, 26 hours));
         _keepCalendar(pool);
         Bal memory b0 = _bal();
         for (uint256 k = 0; k < 3 && r % 7 != 0; k++) _settleNext(pool, r >> (8 * k));
         if (r % 5 != 0) {
-            VaultBase.PerpExit[] memory xs = sv.exits();
+            PerpExit[] memory xs = sv.exits();
             for (uint256 i = 0; i < xs.length; i++) try sv.perpClaim(xs[i].day) { _count("perpClaim"); } catch {}
         }
         _noOutflow(b0, "housekeeping moved vault tokens out");
@@ -184,7 +218,7 @@ contract StockHandler is HandlerBase {
         vm.prank(a);
         try sv.deposit(u, s) returns (uint256 key) {
             _count("deposit");
-            lastRequestAt[key] = block.timestamp;
+            lastRequestAt[key] = vm.getBlockTimestamp();
         } catch (bytes memory e) {
             _checkRevert(e);
         }
@@ -200,7 +234,7 @@ contract StockHandler is HandlerBase {
         vm.prank(a);
         try sv.withdraw(sh) returns (uint256 key) {
             _count("withdraw");
-            lastRequestAt[key] = block.timestamp;
+            lastRequestAt[key] = vm.getBlockTimestamp();
         } catch (bytes memory e) {
             _checkRevert(e);
         }
@@ -246,7 +280,7 @@ contract StockHandler is HandlerBase {
     }
 
     function perpClaim(uint256 i) external {
-        VaultBase.PerpExit[] memory xs = sv.exits();
+        PerpExit[] memory xs = sv.exits();
         if (xs.length == 0) return;
         Bal memory b0 = _bal();
         try sv.perpClaim(xs[i % xs.length].day) {
@@ -259,7 +293,7 @@ contract StockHandler is HandlerBase {
 
     /// The pool's claim is permissionless: an outsider claims the vault's exit directly (it pays the vault).
     function outsiderClaim(uint256 i) external {
-        VaultBase.PerpExit[] memory xs = sv.exits();
+        PerpExit[] memory xs = sv.exits();
         if (xs.length == 0) return;
         Bal memory b0 = _bal();
         vm.prank(mallory);
@@ -383,15 +417,16 @@ contract StockHandler is HandlerBase {
         else if (op < 83) this.perpClaim(a);
         else if (op < 86) this.outsiderClaim(a);
         else if (op < 88) this.gift(a, b);
-        else if (op < 95) this.poolUser(a, b, c);
-        else if (op < 96) this.adminCancel();
+        else if (op < 94) this.poolUser(a, b, c);
+        else if (op < 95) this.adminCancel();
+        else if (op < 96) _guardAct(sv, address(0), a, true);
         else if (op < 98) this.settleNext(a);
         else this.attacker(a, b);
     }
 
     function _trade(bool buy_, uint256 ain, uint256 aout, Pre memory p) internal {
         uint256 n = nonce++;
-        uint256 dl = block.timestamp + 600;
+        uint256 dl = vm.getBlockTimestamp() + 600;
         bytes memory sig = _sig(sv, keccak256(abi.encode(sv.TRADE_TYPEHASH(), buy_, ain, aout, n, dl)));
         vm.prank(desk);
         try sv.trade(buy_, ain, aout, n, dl, sig) {
@@ -446,8 +481,8 @@ contract StockHandler is HandlerBase {
         else if (w == 1) (ok,) = address(sv).call(abi.encodeCall(sv.perpCancel, (0)));
         else if (w == 2) (ok,) = address(sv).call(abi.encodeCall(sv.perpEnter, (amt % TOK + 1)));
         else if (w == 3) (ok,) = address(sv).call(abi.encodeCall(sv.perpExit, (1)));
-        else if (w == 4) (ok,) = address(sv).call(abi.encodeCall(sv.trade, (true, amt, 1, nonce, block.timestamp, "")));
-        else if (w == 5) (ok,) = address(sv).call(abi.encodeCall(sv.trade, (false, amt, 1, nonce, block.timestamp, new bytes(65))));
+        else if (w == 4) (ok,) = address(sv).call(abi.encodeCall(sv.trade, (true, amt, 1, nonce, vm.getBlockTimestamp(), "")));
+        else if (w == 5) (ok,) = address(sv).call(abi.encodeCall(sv.trade, (false, amt, 1, nonce, vm.getBlockTimestamp(), new bytes(65))));
         else if (w == 6) (ok,) = address(sv).call(abi.encodeCall(sv.topUp, (amt)));
         else if (w == 7) (ok,) = address(sv).call(abi.encodeCall(sv.cancelAuth, (amt)));
         else (ok,) = address(sv).call(abi.encodeCall(sv.configure, (8, 20_000)));
@@ -489,14 +524,14 @@ contract StableHandler is HandlerBase {
     /// keeper's housekeeping claims filled exits and closes the session.
     function warp(uint256 secs, uint256 r) external {
         _count("warp");
-        vm.warp(block.timestamp + bound(secs, 20 minutes, 26 hours));
+        vm.warp(vm.getBlockTimestamp() + bound(secs, 20 minutes, 26 hours));
         uint256[4] memory b0 = _bal();
         for (uint256 i = 0; i < 3; i++) {
             _keepCalendar(pools[i]);
             uint256 ri = r >> (16 * i);
             for (uint256 k = 0; k < 3 && ri % 11 != 0; k++) _settleNext(pools[i], ri >> (4 * k));
             if (ri % 5 != 0) {
-                VaultBase.PerpExit[] memory xs = st.exits(address(pools[i]));
+                PerpExit[] memory xs = st.exits(address(pools[i]));
                 for (uint256 j = 0; j < xs.length; j++) try st.perpClaim(address(pools[i]), xs[j].day) { _count("perpClaim"); } catch {}
             }
         }
@@ -519,7 +554,7 @@ contract StableHandler is HandlerBase {
         vm.prank(a);
         try st.deposit(u, 0) returns (uint256 key) {
             _count("deposit");
-            lastRequestAt[key] = block.timestamp;
+            lastRequestAt[key] = vm.getBlockTimestamp();
         } catch (bytes memory e) {
             _checkRevert(e);
         }
@@ -535,7 +570,7 @@ contract StableHandler is HandlerBase {
         vm.prank(a);
         try st.withdraw(sh) returns (uint256 key) {
             _count("withdraw");
-            lastRequestAt[key] = block.timestamp;
+            lastRequestAt[key] = vm.getBlockTimestamp();
         } catch (bytes memory e) {
             _checkRevert(e);
         }
@@ -585,7 +620,7 @@ contract StableHandler is HandlerBase {
 
     function perpClaim(uint256 i, uint256 j) external {
         address p = address(pools[i % 3]);
-        VaultBase.PerpExit[] memory xs = st.exits(p);
+        PerpExit[] memory xs = st.exits(p);
         if (xs.length == 0) return;
         uint256[4] memory b0 = _bal();
         try st.perpClaim(p, xs[j % xs.length].day) {
@@ -598,7 +633,7 @@ contract StableHandler is HandlerBase {
 
     function outsiderClaim(uint256 i, uint256 j) external {
         SharePotPerp p = pools[i % 3];
-        VaultBase.PerpExit[] memory xs = st.exits(address(p));
+        PerpExit[] memory xs = st.exits(address(p));
         if (xs.length == 0) return;
         uint256[4] memory b0 = _bal();
         vm.prank(mallory);
@@ -648,7 +683,8 @@ contract StableHandler is HandlerBase {
         else if (op < 83) this.perpClaim(a, b);
         else if (op < 86) this.outsiderClaim(a, b);
         else if (op < 88) this.gift(a, b, c);
-        else if (op < 95) this.poolUser(a, b, c, op);
+        else if (op < 94) this.poolUser(a, b, c, op);
+        else if (op < 95) _guardAct(st, address(pools[a % 3]), b, true);
         else if (op < 98) this.settleOne(a, b);
         else this.attacker(a, b);
     }
@@ -656,7 +692,7 @@ contract StableHandler is HandlerBase {
     function _hedgeBuy(uint256 i, uint256 u, uint256 g, uint256 lv) internal {
         address p = address(pools[i]);
         uint256 n = nonce++;
-        uint256 dl = block.timestamp + 600;
+        uint256 dl = vm.getBlockTimestamp() + 600;
         bytes memory sig = _sig(st, keccak256(abi.encode(st.HEDGE_BUY_TYPEHASH(), p, u, g, n, dl)));
         uint256[4] memory b0 = _bal();
         uint256 need = st.owedUsdc() + st.pendingUsdc();
@@ -683,7 +719,7 @@ contract StableHandler is HandlerBase {
         uint256 sh = p.sharesOf(address(st), 1) * bound(pct, 1, 100) / 100;
         if (sh == 0) return;
         uint256 n = nonce++;
-        uint256 dl = block.timestamp + 600;
+        uint256 dl = vm.getBlockTimestamp() + 600;
         bytes memory sig = _sig(st, keccak256(abi.encode(st.HEDGE_EXIT_TYPEHASH(), address(p), sh, n, dl)));
         uint256[4] memory b0 = _bal();
         vm.prank(desk);
@@ -749,8 +785,8 @@ contract StableHandler is HandlerBase {
         if (w == 0) (ok,) = address(st).call(abi.encodeCall(st.configure, (1, uint256(uint160(mallory)))));
         else if (w == 1) (ok,) = address(st).call(abi.encodeCall(st.perpCancel, (p, 0)));
         else if (w == 2) (ok,) = address(st).call(abi.encodeCall(st.perpEnter, (p, 1)));
-        else if (w == 3) (ok,) = address(st).call(abi.encodeCall(st.hedgeExit, (p, 1, nonce, block.timestamp, "")));
-        else if (w == 4) (ok,) = address(st).call(abi.encodeCall(st.hedgeBuy, (p, amt, 1, nonce, block.timestamp, new bytes(65))));
+        else if (w == 3) (ok,) = address(st).call(abi.encodeCall(st.hedgeExit, (p, 1, nonce, vm.getBlockTimestamp(), "")));
+        else if (w == 4) (ok,) = address(st).call(abi.encodeCall(st.hedgeBuy, (p, amt, 1, nonce, vm.getBlockTimestamp(), new bytes(65))));
         else if (w == 5) (ok,) = address(st).call(abi.encodeCall(st.deskSell, (p, 1, amt)));
         else if (w == 6) (ok,) = address(st).call(abi.encodeCall(st.removePool, (p)));
         else (ok,) = address(st).call(abi.encodeCall(st.addPool, (SharePotPerp(p), 1)));
@@ -767,14 +803,20 @@ abstract contract StockInvBase is VaultFixture {
     StockHandler h;
     address[4] actors;
 
+    /// As deployed: fee 10 bps, funding 10 bps, dispute window 6 h, stock vault turnover 2 500.
+    function deployedParams() internal pure override returns (bool) {
+        return true;
+    }
+
     function _roles() internal returns (HandlerBase.Roles memory r) {
-        r = HandlerBase.Roles(usdc, keeper, desk, operator, mallory, actors, [p1, makeAddr("p3")]);
+        r = HandlerBase.Roles(usdc, keeper, desk, operator, mallory, actors, [p1, makeAddr("p3")], address(0), makeAddr("guardian")); // (the handler is the vault's admin)
     }
 
     function setUp() public override {
         super.setUp();
         actors = [alice, bob, carol, p2];
         opened();
+        pools[0].setGuardian(makeAddr("guardian"));
         h = new StockHandler(sv, pools[0], stocks[0], _roles());
         address p3 = makeAddr("p3");
         stocks[0].mint(p3, 10_000_000 * TOK);
@@ -782,6 +824,8 @@ abstract contract StockInvBase is VaultFixture {
         stocks[0].approve(address(pools[0]), type(uint256).max);
         // the handler proposes and settles as the pools' admin; it is not the vaults' admin (that stays this test)
         pools[0].transferAdmin(address(h));
+        vm.prank(address(h));
+        pools[0].acceptAdmin();
         sv.configure(2, uint256(uint160(address(h))));
         vm.prank(address(h));
         sv.acceptAdmin();
@@ -856,14 +900,20 @@ abstract contract StableInvBase is VaultFixture {
     StableHandler h;
     address[4] actors;
 
+    /// As deployed: fee 10 bps, funding 10 bps, dispute window 6 h, stable vault turnover 10 000.
+    function deployedParams() internal pure override returns (bool) {
+        return true;
+    }
+
     function _roles() internal returns (HandlerBase.Roles memory r) {
-        r = HandlerBase.Roles(usdc, keeper, desk, operator, mallory, actors, [p1, makeAddr("p3")]);
+        r = HandlerBase.Roles(usdc, keeper, desk, operator, mallory, actors, [p1, makeAddr("p3")], admin, makeAddr("guardian"));
     }
 
     function setUp() public override {
         super.setUp();
         actors = [alice, bob, carol, p2];
         opened();
+        for (uint256 i = 0; i < 3; i++) pools[i].setGuardian(makeAddr("guardian"));
         h = new StableHandler(st, pools, stocks, _roles());
         address p3 = makeAddr("p3");
         for (uint256 i = 0; i < 3; i++) {
@@ -871,6 +921,8 @@ abstract contract StableInvBase is VaultFixture {
             vm.prank(p3);
             stocks[i].approve(address(pools[i]), type(uint256).max);
             pools[i].transferAdmin(address(h));
+            vm.prank(address(h));
+            pools[i].acceptAdmin();
         }
         targetContract(address(h));
         bytes4[] memory sel = new bytes4[](1);

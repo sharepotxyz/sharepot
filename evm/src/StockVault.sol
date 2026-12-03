@@ -45,6 +45,8 @@ contract StockVault is VaultBase {
     constructor(SharePotPerp perp_, IERC20V usdc_, uint8 tier_, uint256 valueScale_, address admin_, address keeper_, address desk_)
         VaultBase(usdc_, admin_, keeper_, desk_)
     {
+        // a version 2 pool that lists this vault (deploy: setVaults with the vault's address before creating it)
+        if (!_isV2(perp_) || !perp_.isVault(address(this))) revert BadConfig();
         if (tier_ >= perp_.tierCount()) revert BadConfig();
         SharePotPerp.Tier memory t = perp_.tierInfo(tier_);
         if (!t.isLong || t.c != 1) revert BadConfig();
@@ -67,15 +69,12 @@ contract StockVault is VaultBase {
     /// processed one and settled; every entry of the vault filled (no entry for a later day); every exit brought
     /// home (`perpClaim`).
     function closeDay() external nonReentrant {
-        uint256 ls = _lastSettled(perp);
-        if (ls == 0) revert NotLatestClose();
-        (SharePotPerp.EpochState st,) = _state(perp, ls);
-        if (st != SharePotPerp.EpochState.Settled) revert NotLatestClose();
+        uint256 ls = _lastSettledDay(perp);
         _requireDue(ls);
         Pos memory p = _positionOf(perp, tier);
         if (p.unfilled != 0) revert EntryUnbooked();
         _requireNoExits(perp, tier, _pexits);
-        uint256 v = _lastValue(perp);
+        uint256 v = _guarded(perp, ls);
         uint256 u = _usdcHeld();
         uint256 l = pendingUsdc + owedUsdc;
         CloseIn memory c = CloseIn({key: ls, value: v, aLo: u, aHi: u, lLo: l, lHi: l});
@@ -88,6 +87,17 @@ contract StockVault is VaultBase {
         if (s + p.tokHi >= ps) c.aHi += _usd(s + p.tokHi - ps, v, true);
         else c.lLo += _usd(ps - s - p.tokHi, v, false);
         _close(c);
+        _guards[address(perp)].ref = v;
+    }
+
+    /// Admin: price at the pool's current close although it moved more than `maxMoveBps` (see `CloseHeld`).
+    function ackClose() external {
+        _ackClose(perp);
+    }
+
+    /// The admin or the pool's guardian: never price at the pool's current close; the vault waits for the next.
+    function rejectClose() external {
+        _rejectClose(perp);
     }
 
     /// Brings the vault's filled perp exit of `day_` home and books its tokens: claims it if it is still in the pool
@@ -104,7 +114,7 @@ contract StockVault is VaultBase {
     /// pending stock; the vault's exposure after it stays ≤ 1x (+ slack).
     function perpEnter(uint256 amount) external nonReentrant onlyKeeper {
         if (amount == 0) revert Zero();
-        _checkPerpAction();
+        _onceADay(perp, _checkPerpAction(), true);
         if (amount > _ownStock()) revert NotOwnStock();
         _exposureGuard(amount);
         (, uint256 sent) = _perpDeposit(perp, tier, stock, amount);
@@ -114,7 +124,7 @@ contract StockVault is VaultBase {
     /// Keeper: queues `shares` of the vault's position to exit at the current perp day's close.
     function perpExit(uint256 shares) external nonReentrant onlyKeeper {
         if (shares == 0) revert Zero();
-        _checkPerpAction();
+        _onceADay(perp, _checkPerpAction(), false);
         uint256 d = perp.requestRedeem(tier, shares);
         _mirror(perp, tier, _pexits, d);
         emit PerpExitRequested(address(perp), d, shares);
@@ -146,7 +156,7 @@ contract StockVault is VaultBase {
         _useKeeperAuth(
             keccak256(abi.encode(TRADE_TYPEHASH, buyStock, amountIn, amountOut, nonce, deadline)), nonce, deadline, keeperSig
         );
-        uint256 lv = _lastValue(perp);
+        uint256 lv = _tradeValue(perp);
         if (lv == 0) revert NoPrice();
         if (amountIn == 0 || amountOut == 0) revert Zero();
         uint256 nav = _navNow();
@@ -235,7 +245,11 @@ contract StockVault is VaultBase {
     }
 
     function _turnoverKey() internal view override returns (uint256) {
-        return _lastSettled(perp);
+        return _settledCutoff(perp);
+    }
+
+    function _beforeDeposit() internal override {
+        _captureRef(perp);
     }
 
     /// Books (USDC, stock) + the position at the pool's last close (booked/filled shares, entries not filled yet)
@@ -276,7 +290,7 @@ contract StockVault is VaultBase {
     /// worth at most its own USDC (held − owed − pending) × (1 + slack), at the last close. Holding X in Long 2x and
     /// X in USDC is exactly 1x.
     function _exposureGuard(uint256 amount) internal view {
-        uint256 lv = _lastValue(perp);
+        uint256 lv = _tradeValue(perp);
         if (lv == 0) revert NoPrice();
         Pos memory p = _positionOf(perp, tier);
         uint256 exposure = _usd(p.tokHi + p.unfilled + amount, lv, true);
@@ -287,8 +301,13 @@ contract StockVault is VaultBase {
     /// the request goes into is one closeDay could price right now (the pool's last processed day is settled and
     /// covers it). Days it cannot price yet (not settled, rolled by a skip, or settled but followed by a skip) do
     /// not block: they are priced together with the next settled day.
-    function _checkPerpAction() internal view {
+    function _checkPerpAction() internal view returns (uint256 cur) {
         _exitsInSync(perp, tier, _pexits);
-        _noEarlierOpen(_perpCurrentDay(perp), _skipRun(perp) == 0, _lastSettled(perp));
+        cur = _perpCurrentDay(perp);
+        uint256 ls = _lastSettled(perp);
+        bool priceable = ls != 0 && _skipRun(perp) == 0;
+        uint8 why;
+        if (priceable) (why,,) = _closeHold(perp, ls);
+        _noEarlierOpen(cur, priceable && why == 0, ls);
     }
 }

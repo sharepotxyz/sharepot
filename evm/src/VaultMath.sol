@@ -13,7 +13,6 @@ error CapReached();
 error StockIntoStable();
 error NoDayScheduled();
 error PendingOtherDay();
-error TooManyOpenDays();
 error DayAlreadyPriced();
 error InsufficientShares();
 error NothingToClaim();
@@ -46,6 +45,11 @@ error BadSignature();
 error UnknownPool();
 error PoolIsRemoved();
 error TooManyPools();
+error CloseHeld(address pool, uint8 reason, uint256 value, uint256 until);
+error OncePerDay();
+error CalendarTooDense();
+error RecoveryPending();
+error NotGuardian();
 
 /// The money math of the vaults: a 512-bit mulDiv (every product of the pricing goes through it), the share pricing
 /// with the virtual holder, and the price bounds. Pure functions on plain numbers, shared by both vaults.

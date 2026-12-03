@@ -14,6 +14,15 @@ contract StableVaultTest is VaultFixture {
 
     // ---------------------------------------------------------------------------------------------- pools
 
+    /// A pool the stable vault may list: version 2, the vault its treasury and in its vault list.
+    function ready(SharePotPerp p) internal returns (SharePotPerp) {
+        p.setTreasury(address(st));
+        address[] memory vs = new address[](1);
+        vs[0] = address(st);
+        p.setVaults(vs);
+        return p;
+    }
+
     function test_addPool_checks_andOnePoolPerToken() public {
         assertEq(st.poolCount(), 3);
         StableVault.PoolInfo memory p = st.poolAt(1);
@@ -23,24 +32,43 @@ contract StableVaultTest is VaultFixture {
         assertFalse(p.removed);
         vm.expectRevert(BadConfig.selector);
         st.addPool(pools[0], SCALE); // listed already
-        SharePotPerp again = newPool(stocks[0]);
+        SharePotPerp again = ready(newPool(stocks[0]));
         vm.expectRevert(BadConfig.selector);
         st.addPool(again, SCALE); // one pool per stock token
-        SharePotPerp onUsdc = newPool(usdc);
+        SharePotPerp onUsdc = ready(newPool(usdc));
         vm.expectRevert(BadConfig.selector);
         st.addPool(onUsdc, SCALE);
         MockStock m = new MockStock("M", "M", 8);
-        SharePotPerp pm = newPool(m);
+        SharePotPerp pm = ready(newPool(m));
         vm.expectRevert(BadConfig.selector);
         st.addPool(pm, 0);
         vm.prank(keeper);
         vm.expectRevert(NotAdmin.selector);
         st.addPool(pm, SCALE);
-        for (uint256 i = 3; i < 10; i++) st.addPool(newPool(new MockStock("X", "X", 8)), SCALE);
+        for (uint256 i = 3; i < 10; i++) st.addPool(ready(newPool(new MockStock("X", "X", 8))), SCALE);
         vm.expectRevert(TooManyPools.selector);
         st.addPool(pm, SCALE);
         vm.expectRevert(UnknownPool.selector);
         st.removePool(address(pm));
+    }
+
+    /// Audit (Base, whitebox #4 of the lows): only a version 2 pool whose treasury is this vault and that lists it.
+    function test_addPool_needsAV2PoolThatMadeTheVaultItsTreasuryAndListsIt() public {
+        MockStock m = new MockStock("M", "M", 8);
+        SharePotPerp pm = newPool(m);
+        vm.expectRevert(BadConfig.selector); // treasury: the admin, not the vault
+        st.addPool(pm, SCALE);
+        pm.setTreasury(address(st));
+        vm.expectRevert(BadConfig.selector); // not in its vault list (refused in the user lead)
+        st.addPool(pm, SCALE);
+        address[] memory vs = new address[](1);
+        vs[0] = address(st);
+        pm.setVaults(vs);
+        FakeV1 v1 = new FakeV1(address(m), address(st));
+        vm.expectRevert(BadConfig.selector); // a version 1 pool (no VERSION, no user lead)
+        st.addPool(SharePotPerp(address(v1)), SCALE);
+        st.addPool(pm, SCALE);
+        assertEq(st.poolCount(), 4);
     }
 
     function test_stockDepositsRefused_usdcOnly() public {
@@ -75,7 +103,10 @@ contract StableVaultTest is VaultFixture {
         cs[0] = 1;
         longs[0] = true;
         cs[1] = 1;
-        SharePotPerp late = new SharePotPerp(address(m), admin, operator, address(0), address(st), 0, 0, 0, cs, longs, 1);
+        SharePotPerp late = new SharePotPerp(address(m), admin, operator, address(0), address(st), 0, 0, DISPUTE, cs, longs, 1);
+        address[] memory vs = new address[](1);
+        vs[0] = address(st);
+        late.setVaults(vs);
         uint64[] memory cut = new uint64[](20);
         for (uint256 i = 0; i < 20; i++) cut[i] = uint64(cutoff(i + 2)); // its day 1 closes with the others' day 2
         late.schedule(cut);
@@ -89,7 +120,8 @@ contract StableVaultTest is VaultFixture {
         assertFalse(ok); // the new pool has not settled its day 1 (= cutoff(2))
         vm.expectRevert(NotLatestClose.selector);
         st.closeSession();
-        late.propose(1, val(50), bytes32(0));
+        late.propose(1, val(100), bytes32(0));
+        at(vm.getBlockTimestamp() + MIN_WAIT);
         late.settle(1);
         (bool ok2, uint256 S) = st.commonClose();
         assertTrue(ok2);
@@ -121,7 +153,7 @@ contract StableVaultTest is VaultFixture {
         assertEq(S, cutoff(3));
         // session 3 can be priced now: no keeper action into day 4 of any pool before it is
         uint256 n = nonce++;
-        uint256 dl = block.timestamp + 600;
+        uint256 dl = vm.getBlockTimestamp() + 600;
         bytes memory sig =
             sigFor(st, KEEPER_PK, keccak256(abi.encode(st.HEDGE_BUY_TYPEHASH(), address(pools[1]), 100 * USD, TOK, n, dl)));
         vm.prank(desk);
@@ -153,7 +185,8 @@ contract StableVaultTest is VaultFixture {
     }
 
     /// The admin's way out when one pool is stuck for good: remove it. It stops gating sessions; its assets count
-    /// zero from then on (written off); what comes back from it later is booked when it arrives; one-way.
+    /// zero for those leaving (written off) and their last value for deposits still to be priced; what comes back from
+    /// it later is booked when it arrives; one-way.
     function test_removePool_isTheWayOutOfAStuckPool() public {
         opened();
         atMember(2);
@@ -177,8 +210,9 @@ contract StableVaultTest is VaultFixture {
         vm.expectRevert(BadConfig.selector);
         st.addPool(pools[2], SCALE); // one-way
         st.closeSession();
-        assertEq(st.day(cutoff(4)).nav, 500 * USD); // pool 2's $500 written off
-        assertApproxEqRel(sharesOf(st, bob), 2 * sharesOf(st, alice), 1e10); // bob's $1,000 at alice's $500
+        assertEq(st.day(cutoff(4)).nav, 500 * USD); // pool 2's $500 written off for those leaving
+        assertEq(st.day(cutoff(4)).navHi, 1_000 * USD); // still worth its last value for those entering
+        assertApproxEqRel(sharesOf(st, bob), sharesOf(st, alice), 1e10); // bob's $1,000 buys what alice's $1,000 is
         // no new entries into it; its hedge can still come apart (admin alone) and come home
         atGap(5);
         vm.prank(keeper);
@@ -238,7 +272,7 @@ contract StableVaultTest is VaultFixture {
         uint256 psh = pools[0].sharesOf(address(st), HEDGE);
         vm.prank(keeper);
         vm.expectRevert(NotDesk.selector); // the keeper alone cannot
-        st.hedgeExit(address(pools[0]), psh * 7 / 10, 1, block.timestamp + 60, "");
+        st.hedgeExit(address(pools[0]), psh * 7 / 10, 1, vm.getBlockTimestamp() + 60, "");
         hedgeExit(0, psh * 7 / 10);
         settleAll(6, val(93));
         vm.expectRevert(ExitUnclaimed.selector);
@@ -299,8 +333,8 @@ contract StableVaultTest is VaultFixture {
         uint256 sh = pools[0].sharesOf(address(st), HEDGE);
         vm.prank(keeper);
         vm.expectRevert(NotDesk.selector);
-        st.hedgeExit(address(pools[0]), sh, 1, block.timestamp + 60, "");
-        uint256 dl = block.timestamp + 60;
+        st.hedgeExit(address(pools[0]), sh, 1, vm.getBlockTimestamp() + 60, "");
+        uint256 dl = vm.getBlockTimestamp() + 60;
         bytes memory deskOwn =
             sigFor(st, OTHER_PK, keccak256(abi.encode(st.HEDGE_EXIT_TYPEHASH(), address(pools[0]), sh, uint256(999), dl)));
         vm.prank(desk);
@@ -309,7 +343,7 @@ contract StableVaultTest is VaultFixture {
         assertEq(st.exits(address(pools[0])).length, 0);
         hedgeExit(0, sh / 2);
         st.hedgeExit(address(pools[0]), sh / 4, 0, 0, ""); // the admin alone; same day: merged
-        StableVault.PerpExit[] memory xs = st.exits(address(pools[0]));
+        PerpExit[] memory xs = st.exits(address(pools[0]));
         assertEq(xs.length, 1);
         assertEq(xs[0].red, sh / 2 + sh / 4);
     }
@@ -370,11 +404,16 @@ contract StableVaultTest is VaultFixture {
         settle(0, 2, val(100));
         settle(1, 2, val(50));
         settle(2, 2, val(200));
+        // −50 % and +100 % from the value at the first deposit: held by the close guard until acknowledged
+        vm.expectRevert(abi.encodeWithSelector(CloseHeld.selector, address(pools[1]), uint8(2), val(50), cutoff(2) + 1 hours + 24 hours));
+        st.closeSession();
+        st.ackClose(address(pools[1]));
+        st.ackClose(address(pools[2]));
         st.closeSession();
         atGap(3);
         // pool 1's stock is worth $50: paying $100 a token is far out of its bound
         uint256 n = nonce++;
-        uint256 dl = block.timestamp + 600;
+        uint256 dl = vm.getBlockTimestamp() + 600;
         bytes memory sig =
             sigFor(st, KEEPER_PK, keccak256(abi.encode(st.HEDGE_BUY_TYPEHASH(), address(pools[1]), 1_000 * USD, 10 * TOK, n, dl)));
         vm.prank(desk);
@@ -398,7 +437,7 @@ contract StableVaultTest is VaultFixture {
         atMember(2);
         dep(st, alice, 1_000 * USD, 0);
         atGap(2);
-        uint256 dl = block.timestamp + 600;
+        uint256 dl = vm.getBlockTimestamp() + 600;
         bytes memory sig =
             sigFor(st, KEEPER_PK, keccak256(abi.encode(st.HEDGE_BUY_TYPEHASH(), address(pools[0]), 100 * USD, TOK, uint256(1), dl)));
         vm.prank(desk);
@@ -448,5 +487,21 @@ contract StableVaultTest is VaultFixture {
 
     function extHedgeBuy(uint256 i, uint256 u, uint256 s) external {
         hedgeBuy(i, u, s);
+    }
+}
+
+/// A pool without VERSION (version 1): the vaults refuse it.
+contract FakeV1 {
+    address public token;
+    address public treasury;
+    uint8 public hedgeTier = 1;
+
+    constructor(address t, address tr) {
+        token = t;
+        treasury = tr;
+    }
+
+    function isVault(address) external pure returns (bool) {
+        return true;
     }
 }

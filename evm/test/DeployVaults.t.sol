@@ -10,7 +10,7 @@ import {StableVault} from "../src/StableVault.sol";
 
 /// The deploy script, run in the local test EVM only (mock stock tokens put at the Base Sepolia addresses): three v2
 /// pools with the stable vault as treasury and in their vault list next to their stock vault, the user lead, the
-/// turnover setting, and the admin handed over (pools at once, vaults after acceptAdmin).
+/// turnover setting, and the admin handed over in two steps (each pool and each vault after acceptAdmin).
 contract DeployVaultsTest is Test {
     function test_deployScriptWiresPoolsAndVaults() public {
         MockStock m = new MockStock("x", "x", 8);
@@ -27,6 +27,7 @@ contract DeployVaultsTest is Test {
         vm.setEnv("KEEPER", vm.toString(keeper));
         vm.setEnv("DESK", vm.toString(desk));
         vm.setEnv("ADMIN", vm.toString(finalAdmin));
+        vm.setEnv("GUARDIAN", vm.toString(makeAddr("guardian")));
         DeployVaults s = new DeployVaults();
         vm.recordLogs();
         s.run();
@@ -48,7 +49,11 @@ contract DeployVaultsTest is Test {
             assertEq(pool.VERSION(), 2);
             assertEq(pool.treasury(), address(st));
             assertEq(pool.userLeadSecs(), 1_200);
+            assertEq(pool.pendingAdmin(), finalAdmin);
+            vm.prank(finalAdmin);
+            pool.acceptAdmin();
             assertEq(pool.admin(), finalAdmin);
+            assertEq(pool.guardian(), makeAddr("guardian"));
             assertEq(pi.tier, pool.hedgeTier());
             address[] memory vs = pool.vaults();
             assertEq(vs.length, 2);

@@ -9,6 +9,10 @@ solc_version = "0.8.28"
 optimizer = true
 optimizer_runs = 200
 evm_version = "cancun"
+# The vaults only fit EIP-170 through the IR pipeline (StableVault ~22 KB): this is the profile that deploys
+# (forge script) and the one the final test runs use. `FOUNDRY_PROFILE=dev` builds the legacy way, faster, for
+# development and the mutation pass (its vaults are larger than 24 KB, so it lifts the test EVM's size limit).
+via_ir = true
 
 [rpc_endpoints]
 robinhood_testnet = "${ROBINHOOD_TESTNET_RPC}"
@@ -19,7 +23,23 @@ robinhood = "${ROBINHOOD_RPC}"
 runs = 32
 depth = 200
 
-# The mutation pass (evm/mutation/run.sh): the same build, shorter invariant campaigns.
+[profile.dev]
+via_ir = false
+code_size_limit = 4000000
+out = "out/dev"
+cache_path = "cache/dev"
+
+[profile.dev.invariant]
+runs = 32
+depth = 200
+
+# The mutation pass (evm/mutation/run.sh): the dev build, shorter invariant campaigns.
+[profile.mutation]
+via_ir = false
+code_size_limit = 4000000
+out = "out/dev"
+cache_path = "cache/dev"
+
 [profile.mutation.invariant]
 runs = 6
 depth = 150

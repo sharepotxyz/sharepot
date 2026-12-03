@@ -16,9 +16,10 @@ import {IERC20V} from "../src/VaultBase.sol";
 ///
 /// Environment:
 ///   OPERATOR, KEEPER, DESK   addresses (required; KEEPER ≠ DESK: two keys, two hosts)
-///   GUARDIAN                 the pools' reject-only checker (default: none)
-///   ADMIN                    final admin of pools and vaults (default: the broadcaster). The pools take it at once;
-///                            each vault only proposes it (two steps): ADMIN must call acceptAdmin() on each vault
+///   GUARDIAN                 the pools' reject-only checker (required: it is also the one who may reject a close for
+///                            the vaults, `rejectClose`)
+///   ADMIN                    final admin of pools and vaults (required). Every pool and every vault only proposes it
+///                            (two steps): ADMIN must call acceptAdmin() on each pool and each vault
 ///   USDC                     the USDC token; if unset a mock USDC is deployed (6 decimals, anyone may mint
 ///                            MOCK_USDC_MINT_CAP a call, default 1,000,000)
 ///   TOKENS                   the stock tokens, space-separated (default: the Base Sepolia NVDAc, TSLAc, METAc mocks
@@ -54,10 +55,10 @@ contract DeployVaults is Script {
         Cfg memory c = Cfg({
             me: address(0),
             operator: vm.envAddress("OPERATOR"),
-            guardian: vm.envOr("GUARDIAN", address(0)),
+            guardian: vm.envAddress("GUARDIAN"),
             keeper: vm.envAddress("KEEPER"),
             desk: vm.envAddress("DESK"),
-            admin: vm.envOr("ADMIN", address(0)),
+            admin: vm.envAddress("ADMIN"),
             scale: vm.envOr("VALUE_SCALE", uint256(1e8)),
             fee: uint16(vm.envOr("FEE_BPS", uint256(10))),
             funding: uint16(vm.envOr("FUNDING_BPS", uint256(10))),
@@ -70,7 +71,6 @@ contract DeployVaults is Script {
 
         vm.startBroadcast();
         (, c.me,) = vm.readCallers(); // the broadcaster
-        if (c.admin == address(0)) c.admin = c.me;
         address usdc = vm.envOr("USDC", address(0));
         if (usdc == address(0)) {
             MockStock m = new MockStock("USD Coin (SharePot testnet mock)", "USDC", 6);
@@ -95,8 +95,9 @@ contract DeployVaults is Script {
         vm.stopBroadcast();
     }
 
-    /// A version 2 pool (long 2x, hedge, short 1x, short 2x; the stable vault its treasury), its stock vault, the
-    /// user lead and the vault list.
+    /// A version 2 pool (long 2x, hedge, short 1x, short 2x; the stable vault its treasury), the user lead, the vault
+    /// list [stable vault, stock vault] (the stock vault's address is computed first: it checks the pool lists it) and
+    /// the stock vault.
     function _pool(Cfg memory c, address token, address usdc, address stable) internal returns (SharePotPerp pool, StockVault sv) {
         uint8[] memory cs = new uint8[](4);
         bool[] memory longs = new bool[](4);
@@ -106,13 +107,14 @@ contract DeployVaults is Script {
         cs[2] = 2;
         cs[3] = 3;
         pool = new SharePotPerp(token, c.me, c.operator, c.guardian, stable, c.fee, c.funding, c.window, cs, longs, 1);
-        sv = new StockVault(pool, IERC20V(usdc), 0, c.scale, c.me, c.keeper, c.desk);
-        if (c.cap != 0) sv.configure(5, c.cap);
         pool.setUserLead(c.lead);
         address[] memory vs = new address[](2);
         vs[0] = stable;
-        vs[1] = address(sv);
+        vs[1] = vm.computeCreateAddress(c.me, vm.getNonce(c.me) + 1); // after this setVaults transaction
         pool.setVaults(vs);
+        sv = new StockVault(pool, IERC20V(usdc), 0, c.scale, c.me, c.keeper, c.desk);
+        require(address(sv) == vs[1], "stock vault address");
+        if (c.cap != 0) sv.configure(5, c.cap);
         console.log("token", token);
         console.log("  SharePotPerp v2", address(pool));
         console.log("  StockVault", address(sv));

@@ -219,7 +219,11 @@ contract StockVaultTest is VaultFixture {
         pools[0].propose(2, val(100), bytes32(0));
         vm.expectRevert(NothingToClose.selector);
         sv.closeDay();
+        // the admin settles at once: the vault still waits an hour after the proposal (its guard's floor)
         pools[0].settle(2);
+        vm.expectRevert(abi.encodeWithSelector(CloseHeld.selector, address(pools[0]), uint8(1), val(100), cutoff(2) + 1 hours));
+        sv.closeDay();
+        at(cutoff(2) + 1 hours);
         sv.closeDay();
         assertTrue(sv.day(2).priced);
         assertFalse(sv.day(3).priced);
@@ -276,22 +280,32 @@ contract StockVaultTest is VaultFixture {
         assertEq(sv.day(2).pricedAt, 3);
     }
 
-    function test_tooManyOpenDays() public {
+    /// Audit (Base, reliability #1): a pool late for days used to fill the four open keys and refuse every request
+    /// (TooManyOpenDays). Now a request joins the latest open key, which is then priced no earlier than the request's
+    /// own day: never refused, never priced at a close known when it was made.
+    function test_fullOpenKeys_joinTheLatest_pricedNoEarlierThanTheRequest() public {
         opened();
         address[4] memory us = [alice, bob, carol, mallory];
         for (uint256 d = 2; d <= 5; d++) {
             atMember(d);
-            dep(sv, us[d - 2], 10 * USD, 0);
-            skip(0, d); // no close: every day stays open
+            dep(sv, us[d - 2], 10 * USD, 0); // the pool settles none of these days in time
         }
         atMember(6);
-        vm.expectRevert(TooManyOpenDays.selector);
-        dep(sv, p1, 10 * USD, 0);
+        vm.expectEmit(true, false, false, true, address(sv));
+        emit VaultBase.RequestJoined(5, 6);
+        assertEq(dep(sv, p1, 10 * USD, 0), 5); // joins day 5, priced no earlier than day 6
+        assertEq(sv.day(5).notBefore, 6);
+        // the late days settle: day 5's close was already known when p1 asked, so day 5 is not priced at it
+        for (uint256 d = 2; d <= 5; d++) settle(0, d, val(100));
+        sv.closeDay();
+        assertTrue(sv.day(4).priced);
+        assertFalse(sv.day(5).priced);
+        assertEq(sv.openKeys().length, 1);
         settle(0, 6, val(100));
         sv.closeDay();
-        assertEq(sv.openKeys().length, 0);
-        atMember(7);
-        dep(sv, p1, 10 * USD, 0);
+        assertEq(sv.day(5).pricedAt, 6);
+        assertEq(sharesOf(sv, p1), 10 * USD * 1e6);
+        assertEq(sharesOf(sv, mallory), 10 * USD * 1e6);
     }
 
     // ------------------------------------------------------------------------------------------- 1x guard
@@ -308,11 +322,10 @@ contract StockVaultTest is VaultFixture {
         vm.expectRevert(ExposureTooHigh.selector);
         sv.perpEnter(10 * TOK + TOK / 2 + 1);
         enter(6 * TOK);
-        // unfilled entries count: 6 + 4.5 tokens = $1,050 = the limit
-        vm.prank(keeper);
+        // unfilled entries count: 6 + 4.5 tokens = $1,050 = the limit (the admin enters: the keeper once a day)
         vm.expectRevert(ExposureTooHigh.selector);
         sv.perpEnter(4 * TOK + TOK / 2 + 1);
-        enter(4 * TOK + TOK / 2);
+        sv.perpEnter(4 * TOK + TOK / 2);
         // filled tokens count the same way
         settle(0, 3, val(100));
         atMember(4);
@@ -415,7 +428,7 @@ contract StockVaultTest is VaultFixture {
         settle(0, 2, val(100));
         sv.closeDay();
         atGap(3);
-        uint256 dl = block.timestamp + 600;
+        uint256 dl = vm.getBlockTimestamp() + 600;
         bytes memory sig = tradeSig(KEEPER_PK, true, 100 * USD, TOK, 7, dl);
         // the keeper alone (or anyone but the desk) cannot send it
         address[3] memory notDesk = [keeper, admin, mallory];
@@ -444,7 +457,7 @@ contract StockVaultTest is VaultFixture {
         vm.expectRevert(AuthExpired.selector);
         sv.trade(true, 100 * USD, TOK, 7, dl, sig);
         // the real one, once
-        dl = block.timestamp + 600;
+        dl = vm.getBlockTimestamp() + 600;
         sig = tradeSig(KEEPER_PK, true, 100 * USD, TOK, 7, dl);
         vm.prank(desk);
         sv.trade(true, 100 * USD, TOK, 7, dl, sig);
@@ -466,7 +479,7 @@ contract StockVaultTest is VaultFixture {
     /// A signature made for another vault (domain), or the high-s twin of a valid one, does not authorize.
     function test_authorizationIsBoundToTheVault_andNotMalleable() public {
         openedWithAlice();
-        uint256 dl = block.timestamp + 600;
+        uint256 dl = vm.getBlockTimestamp() + 600;
         // a signature for another vault (domain) does not work here
         bytes32 sh = keccak256(abi.encode(sv.TRADE_TYPEHASH(), true, 100 * USD, TOK, uint256(7), dl));
         bytes memory sig = sigFor(st, KEEPER_PK, sh);
@@ -490,7 +503,7 @@ contract StockVaultTest is VaultFixture {
     /// The admin's signature also authorizes (it may do what the keeper does); the keeper can cancel a nonce.
     function test_adminSignsToo_keeperCancelsANonce() public {
         openedWithAlice();
-        uint256 dl = block.timestamp + 600;
+        uint256 dl = vm.getBlockTimestamp() + 600;
         uint256 adminPk = 0xAD;
         sv.configure(2, uint256(uint160(vm.addr(adminPk))));
         vm.prank(vm.addr(adminPk));
@@ -662,7 +675,7 @@ contract StockVaultTest is VaultFixture {
         exitPerp(one);
         vm.prank(admin);
         sv.perpExit(2 * one); // the admin may act as the keeper; same day: merged, as in the pool
-        StockVault.PerpExit[] memory xs = sv.exits();
+        PerpExit[] memory xs = sv.exits();
         assertEq(xs.length, 1);
         assertEq(xs[0].day, 4);
         assertEq(xs[0].red, 3 * one);
@@ -713,9 +726,12 @@ contract StockVaultTest is VaultFixture {
         assertEq(sv.stockHeld(), s0 + TOK);
         assertEq(sv.stockLedger(), stocks[0].balanceOf(address(sv)));
         // an entry for a later day blocks the close (its tokens are neither in the vault nor in the tier)
-        enter(2 * TOK);
+        vm.prank(keeper);
+        vm.expectRevert(OncePerDay.selector); // the keeper entered today already
+        sv.perpEnter(2 * TOK);
+        sv.perpEnter(2 * TOK); // the admin is not limited
         vm.expectRevert(NotOwnStock.selector);
-        this.extEnter(10 * TOK); // only the vault's own stock
+        sv.perpEnter(10 * TOK); // only the vault's own stock
         settle(0, 3, val(100));
         sv.closeDay(); // the day-3 entry is filled: counted
         assertEq(sv.position().unfilled, 0);
@@ -785,6 +801,9 @@ contract StockVaultTest is VaultFixture {
         atMember(3);
         dep(sv, bob, 1_000 * USD, 0);
         settle(0, 3, 1); // admin propose: the stock is worth (almost) nothing
+        vm.expectRevert(abi.encodeWithSelector(CloseHeld.selector, address(pools[0]), uint8(2), uint256(1), cutoff(3) + 24 hours));
+        sv.closeDay(); // the guard holds a −100 % close …
+        sv.ackClose(); // … until the admin acknowledges it
         vm.expectRevert(Insolvent.selector);
         sv.closeDay();
     }
@@ -814,22 +833,22 @@ contract StockVaultTest is VaultFixture {
         usdc.mint(alice, 1e30);
         stocks[0].mint(alice, 1e27);
         vm.startPrank(alice);
-        try sv.deposit(1e18 / 2, 0) {} catch (bytes memory e) { assertTrue(e.length == 4); }
-        try sv.deposit(1, 1) {} catch (bytes memory e) { assertTrue(e.length == 4); }
-        try sv.deposit(1e30, 1e27) {} catch (bytes memory e) { assertTrue(e.length == 4); }
+        try sv.deposit(1e18 / 2, 0) {} catch (bytes memory e) { assertTrue(e.length >= 4 && bytes4(e) != 0x4e487b71); }
+        try sv.deposit(1, 1) {} catch (bytes memory e) { assertTrue(e.length >= 4 && bytes4(e) != 0x4e487b71); }
+        try sv.deposit(1e30, 1e27) {} catch (bytes memory e) { assertTrue(e.length >= 4 && bytes4(e) != 0x4e487b71); }
         vm.stopPrank();
         settle(0, 2, 1e36);
-        try sv.closeDay() {} catch (bytes memory e) { assertTrue(e.length == 4); }
+        try sv.closeDay() {} catch (bytes memory e) { assertTrue(e.length >= 4 && bytes4(e) != 0x4e487b71); }
         atMember(3);
         uint256 sh = sharesOf(sv, alice);
         vm.startPrank(alice);
         if (sh != 0) sv.withdraw(sh);
-        try sv.withdraw(type(uint256).max) {} catch (bytes memory e) { assertTrue(e.length == 4); }
+        try sv.withdraw(type(uint256).max) {} catch (bytes memory e) { assertTrue(e.length >= 4 && bytes4(e) != 0x4e487b71); }
         vm.stopPrank();
         settle(0, 3, 1);
-        try sv.closeDay() {} catch (bytes memory e) { assertTrue(e.length == 4); }
-        try sv.claim(alice) {} catch (bytes memory e) { assertTrue(e.length == 4); }
-        try sv.navNow() {} catch (bytes memory e) { assertTrue(e.length == 4); }
+        try sv.closeDay() {} catch (bytes memory e) { assertTrue(e.length >= 4 && bytes4(e) != 0x4e487b71); }
+        try sv.claim(alice) {} catch (bytes memory e) { assertTrue(e.length >= 4 && bytes4(e) != 0x4e487b71); }
+        try sv.navNow() {} catch (bytes memory e) { assertTrue(e.length >= 4 && bytes4(e) != 0x4e487b71); }
     }
 
     /// An empty vault whose only assets are members' pending stock deposits is worth exactly 0, also when the
