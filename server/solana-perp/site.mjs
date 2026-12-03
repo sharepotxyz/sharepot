@@ -25,15 +25,16 @@
 // the program's events from their logs — also those the perp emits inside the vault program's CPIs (the vaults' own
 // entries and exits). With vaults on, each vault account is indexed the same way into vault-events.jsonl (the vault
 // program's events: members' requests and claims, closes, trades, its perp actions), bounded (audit 2026-12-02 清單外
-// C, reliability I12: anyone can call sync_member on anyone's membership for a fee): a MemberSynced that booked
-// nothing is not kept, each vault keeps its newest VAULT_EVENTS_MAX rows and each address its newest
-// VAULT_ROWS_PER_ADDRESS member rows (older ones dropped; the file is rewritten in one rename when that happens), and
-// one round reads at most VAULT_SYNC_MAX_TX of a vault's new transactions (the rest next round). The keeper's files
+// C, reliability I12, fix review FR-6): a MemberSynced that booked nothing is not kept; the vaults' own events keep
+// their newest VAULT_EVENTS_MAX per vault in a bucket of their own; members' rows keep their newest
+// VAULT_ROWS_PER_ADDRESS per address, and past VAULT_MEMBER_ROWS_MAX for the pool the longest histories shrink first
+// (the file is rewritten in one rename when anything is dropped); one round reads at most VAULT_SYNC_MAX_TX of a
+// vault's new transactions (the rest next round). The keeper's files
 // (vault-plan.json, vault-history.json, vault-status.json) are copied into DATA_DIR by the keeper from its own host
 // (server/solana-vault/push.mjs). No US block: this site has no such rule (the Base contest had one).
 //   env: PORT (5045), SOLANA_PERP_NET (devnet), CLUSTER_RPC, STATIC_DIR, DATA_DIR, FAUCET_KEYPAIR, FAUCET_RPC,
 //        FAUCET_SOL (0.05), FAUCET_TOKENS (5), FAUCET_USDC (5000), FAUCET_DAILY (300, per token),
-//        VAULT_EVENTS_MAX (5000 per vault), VAULT_ROWS_PER_ADDRESS (200), VAULT_SYNC_MAX_TX (500 a round),
+//        VAULT_EVENTS_MAX (5000 per vault), VAULT_ROWS_PER_ADDRESS (200), VAULT_MEMBER_ROWS_MAX (50000), VAULT_SYNC_MAX_TX (500 a round),
 //        VAULT_KEEPER_STALE_SECS (600)
 import http from "node:http";
 import fs from "node:fs";
@@ -138,24 +139,36 @@ const appendRows = (file, rows, seen, list) => { fs.appendFileSync(file, rows.ma
 const emptySync = (r) => r.ev === "MemberSynced" && String(r.a?.shares ?? "0") === "0" && String(r.a?.owed ?? "0") === "0";
 const vaultEventsOf = (logs) => (vprogram ? eventRows(decodeEvents(VAULT_PROGRAM_ID.toBase58(), vprogram.coder.events, logs)).filter((r) => !emptySync(r)) : []);
 const VAULT_EVENTS_MAX = Number(process.env.VAULT_EVENTS_MAX ?? 5000), ROWS_PER_ADDRESS = Number(process.env.VAULT_ROWS_PER_ADDRESS ?? 200), VAULT_SYNC_MAX_TX = Number(process.env.VAULT_SYNC_MAX_TX ?? 500);
+const MEMBER_ROWS_MAX = Number(process.env.VAULT_MEMBER_ROWS_MAX ?? 50_000);
 const MEMBER_EVENTS = new Set(["Deposited", "WithdrawRequested", "Claimed", "MemberSynced"]);
-/** Keeps a pool's vault index bounded: the newest VAULT_EVENTS_MAX rows per vault and the newest ROWS_PER_ADDRESS member
- *  rows per address (no empty MemberSynced at all); when that drops anything the file is rewritten (tmp + rename). */
+/** Keeps a pool's vault index bounded without letting anyone push out other people's history (audit fix review FR-6):
+ *  - the vault's own events (closes, trades, its perp actions, sweeps …) are a bucket of their own per vault: the
+ *    newest VAULT_EVENTS_MAX each; members' requests never count against it;
+ *  - members' rows: the newest ROWS_PER_ADDRESS per address; and when all members' rows of the pool are over
+ *    VAULT_MEMBER_ROWS_MAX, the allowance per address shrinks until they fit, so the longest histories (a flood from
+ *    many addresses) lose their oldest rows first and a member with a few rows keeps them;
+ *  - no MemberSynced that booked nothing.
+ *  When anything is dropped the file is rewritten (tmp + rename). */
 function boundVaultIndex(S) {
-  const keep = S.vEvents.map(() => true), perKind = new Map(), perUser = new Map();
-  for (let i = S.vEvents.length - 1; i >= 0; i--) {   // newest last
-    const r = S.vEvents[i];
+  const rows = S.vEvents, keep = rows.map(() => true), perKind = new Map(), perUser = new Map();
+  const userOf = (r) => (MEMBER_EVENTS.has(r.ev) && typeof r.a?.user === "string" ? r.a.user : null);
+  for (let i = rows.length - 1; i >= 0; i--) {   // newest last
+    const r = rows[i], u = userOf(r);
     if (emptySync(r)) { keep[i] = false; continue; }
-    const nk = (perKind.get(r.kind) ?? 0) + 1;
-    if (nk > VAULT_EVENTS_MAX) { keep[i] = false; continue; }
-    if (MEMBER_EVENTS.has(r.ev) && r.a?.user) {
-      const nu = (perUser.get(r.a.user) ?? 0) + 1; perUser.set(r.a.user, nu);
-      if (nu > ROWS_PER_ADDRESS) { keep[i] = false; continue; }
-    }
-    perKind.set(r.kind, nk);
+    if (u) { const n = (perUser.get(u) ?? 0) + 1; perUser.set(u, n); if (n > ROWS_PER_ADDRESS) keep[i] = false; continue; }
+    const n = (perKind.get(r.kind) ?? 0) + 1; perKind.set(r.kind, n); if (n > VAULT_EVENTS_MAX) keep[i] = false;
+  }
+  // water-filling: the largest allowance m with Σ min(rows of a member, m) ≤ MEMBER_ROWS_MAX
+  const counts = [...perUser.values()].map((n) => Math.min(n, ROWS_PER_ADDRESS)).sort((x, y) => x - y);
+  let m = ROWS_PER_ADDRESS;
+  if (counts.reduce((a, n) => a + n, 0) > MEMBER_ROWS_MAX) {
+    let room = MEMBER_ROWS_MAX;
+    for (let i = 0; i < counts.length; i++) { const left = counts.length - i; if (counts[i] * left > room) { m = Math.floor(room / left); break; } room -= counts[i]; }
+    const seen = new Map();
+    for (let i = rows.length - 1; i >= 0; i--) { const u = userOf(rows[i]); if (!u || !keep[i]) continue; const n = (seen.get(u) ?? 0) + 1; seen.set(u, n); if (n > m) keep[i] = false; }
   }
   if (keep.every(Boolean)) return false;
-  S.vEvents = S.vEvents.filter((_, i) => keep[i]);
+  S.vEvents = rows.filter((_, i) => keep[i]);
   S.vSeen.clear(); for (const r of S.vEvents) S.vSeen.add(rowKey(r));   // the same Set: a sync in progress holds it
   const tmp = `${S.vEventsFile}.tmp${process.pid}`;
   fs.writeFileSync(tmp, S.vEvents.map((r) => JSON.stringify(r) + "\n").join(""));

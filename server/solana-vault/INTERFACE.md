@@ -146,9 +146,12 @@ pool.
   treasury; `"0"` for the stock vault); `*Usd` = those at that close's value (USDC raw, signed). Raw units as decimal
   strings. A vault not in the pool at that close has zeros; `null` = the vault did not exist; a close the keeper did not
   see the pool before has `"note"` and both vaults `null`.
-- The site's index of the vaults' events is bounded (S, 2026-12-03, audit 清單外 C): a `MemberSynced` that booked
-  nothing (`shares` and `owed` both 0 — anyone may send those for anyone's membership) is not kept, each vault keeps
-  its newest 5,000 rows and each address its newest 200 member rows (older ones dropped).
+- The site's index of the vaults' events is bounded (S, 2026-12-03, audit 清單外 C and fix review FR-6): a
+  `MemberSynced` that booked nothing (`shares` and `owed` both 0 — anyone may send those for anyone's membership) is
+  not kept; the vault's own events (closes, trades, its perp actions, sweeps …) keep their newest 5,000 per vault in a
+  bucket members' requests never count against; members' rows keep their newest 200 per address, and past 50,000 for
+  the pool the longest histories lose their oldest rows first (a flood from many addresses cannot push out a member
+  with a few rows).
 - `GET /api/vault-events?s=SYM&kind=0|1` (`max-age=15`) — one vault's own events, newest first (≤ 300): `{ pool, symbol,
   kind, vault, indexedAt, rows: [{ ev, ts, tx, a }] }` with `ev` ∈ the vault program's events (`Deposited`,
   `WithdrawRequested`, `Claimed`, `MemberSynced`, `DayPriced`, `DayClosed`, `PerpEntered`, `PerpExitRequested`,

@@ -42,7 +42,7 @@ const poolAddr = PublicKey.findProgramAddressSync([Buffer.from("pool"), mint.toB
 const freePort = () => new Promise((r) => { const s = net.createServer().listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => r(p)); }); });
 let site, hang, base;
 const inFlight = new AbortController();
-const victim = Keypair.generate().publicKey.toBase58(), other = Keypair.generate().publicKey.toBase58();
+const victim = Keypair.generate().publicKey.toBase58(), other = Keypair.generate().publicKey.toBase58(), quiet = Keypair.generate().publicKey.toBase58();
 const dataPool = () => path.join(tmp, "data", "perp", "solana-localnet", poolAddr.toBase58());
 const vaultK0 = () => PublicKey.findProgramAddressSync([Buffer.from("vault"), poolAddr.toBuffer(), Buffer.from([0])], new PublicKey(VAULT_PROGRAM))[0].toBase58();
 
@@ -60,11 +60,15 @@ test.before(async () => {
   for (let i = 0; i < 400; i++) rows.push(row(i, "MemberSynced", { user: victim, shares: "0", owed: "0" }));
   for (let i = 400; i < 660; i++) rows.push(row(i, "Deposited", { user: victim, day: "3", usdc: "1000000", stock: "0" }));
   rows.push(row(660, "MemberSynced", { user: other, shares: "5000", owed: "0" }), row(661, "Claimed", { user: other, usdc: "77" }), row(662, "DayClosed", { settledDay: "3" }));
+  // FR-6: a quiet member and the vault's own events long before a flood of 60 addresses x 30 deposits, and 30 trades
+  rows.unshift(row(-2, "Deposited", { user: quiet, day: "1", usdc: "5000000", stock: "0" }), row(-1, "DayClosed", { settledDay: "1" }));
+  for (let a = 0; a < 60; a++) { const who = Keypair.generate().publicKey.toBase58(); for (let i = 0; i < 30; i++) rows.push(row(1000 + a * 30 + i, "Deposited", { user: who, day: "4", usdc: "1000000", stock: "0" })); }
+  for (let i = 0; i < 30; i++) rows.push(row(3000 + i, "Traded", { buyStock: true, paid: "1", received: "1" }));
   fs.mkdirSync(dataPool(), { recursive: true });
   fs.writeFileSync(path.join(dataPool(), "vault-events.jsonl"), rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
   site = spawn(process.execPath, [new URL("./site.mjs", import.meta.url).pathname], { env: { ...process.env, SOLANA_PERPS_FILE: path.join(tmp, "perps.json"), SOLANA_PERP_NET: "localnet", CLUSTER_RPC: rpc, PORT: String(port),
     DATA_DIR: path.join(tmp, "data"), STATIC_DIR: path.join(tmp, "static"), FAUCET_KEYPAIR: path.join(tmp, "faucet.json"), FAUCET_DAILY: "12", SYNC_SECS: "3600",
-    VAULT_EVENTS_MAX: "40", VAULT_ROWS_PER_ADDRESS: "30",
+    VAULT_EVENTS_MAX: "40", VAULT_ROWS_PER_ADDRESS: "30", VAULT_MEMBER_ROWS_MAX: "1000",
     TELEGRAM_CONFIG: "/nonexistent/telegram.json", NOTIFY_EXEC: "", NOTIFY_STATE: path.join(tmp, "notify.json") }, stdio: ["ignore", "pipe", "pipe"] });
   let out = ""; site.stderr.on("data", (b) => { out += b; });
   await new Promise((ok, fail) => {
@@ -223,26 +227,33 @@ test("event index: the perp's events inside another program's CPI are kept (the 
   assert.equal(C.eventsOfLogs([`Program ${P} invoke [1]`, data, `Program ${P} failed: custom program error: 0x1`, `Program ${T} invoke [1]`, data, `Program ${T} success`]).length, 1);
 });
 
-test("vault index bounded (audit 清單外 C): empty MemberSynced dropped, the newest rows per address and per vault kept, the file rewritten", async () => {
+test("vault index bounded (audit 清單外 C, fix review FR-6): no empty syncs; a flood from many addresses cannot push out a quiet member or the vault's own events", async () => {
   const lines = fs.readFileSync(path.join(dataPool(), "vault-events.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
   assert.equal(lines.filter((r) => r.ev === "MemberSynced" && r.a.shares === "0" && r.a.owed === "0").length, 0, "a sync that booked nothing is not kept");
-  assert.ok(lines.length <= 40, `${lines.length} rows on disk for one vault (VAULT_EVENTS_MAX=40)`);
-  assert.equal(lines.filter((r) => r.a.user === victim).length, 30, "one address keeps its newest VAULT_ROWS_PER_ADDRESS rows");
-  assert.ok(lines.some((r) => r.a.user === other && r.ev === "Claimed") && lines.some((r) => r.ev === "DayClosed"), "others' rows and the vault's own stay");
-  assert.equal(Math.min(...lines.filter((r) => r.a.user === victim).map((r) => r.ts)), 1_800_000_000 + 630, "the oldest were dropped");
+  const members = lines.filter((r) => r.a.user), per = new Map(); for (const r of members) per.set(r.a.user, (per.get(r.a.user) ?? 0) + 1);
+  assert.ok(members.length <= 1000, `${members.length} member rows (VAULT_MEMBER_ROWS_MAX=1000)`);
+  assert.ok([...per.values()].every((n) => n <= 30), "no address over VAULT_ROWS_PER_ADDRESS");
+  // 63 members: the quiet one (1 row) and `other` (2) keep everything; the 61 long histories share what is left (16 each)
+  assert.equal(per.get(quiet), 1, "the quiet member's one deposit, before the flood, is still there");
+  assert.equal(per.get(other), 2);
+  assert.equal(per.get(victim), 16); assert.ok([...per.values()].filter((n) => n === 16).length === 61);
+  assert.equal(Math.min(...lines.filter((r) => r.a.user === victim).map((r) => r.ts)), 1_800_000_000 + 644, "the oldest were dropped");
+  const vaultRows = lines.filter((r) => !r.a.user);
+  assert.ok(vaultRows.some((r) => r.ev === "DayClosed" && r.a.settledDay === "1"), "the vault's first close, before the flood, is still there");
+  assert.equal(vaultRows.length, 32, "the vault's own events (32, under its own VAULT_EVENTS_MAX=40): 1,800 member rows did not push one out");
   const ev = JSON.parse((await get("/api/vault-events?s=SPY&kind=0")).text);
-  assert.equal(ev.rows.length, lines.length); assert.equal(ev.rows[0].tx, "tx662", "newest first");
+  assert.ok(ev.rows.length <= 300); assert.equal(ev.rows[0].tx, "tx3029", "newest first");
 });
 
 test("vault activity pages: limit (≤ 200), offset, next and total", async () => {
   const page = async (q) => JSON.parse((await get(`/api/vault-activity/${victim}${q}`)).text);
-  const p1 = await page("?limit=20");
-  assert.equal(p1.total, 30); assert.equal(p1.rows.length, 20); assert.equal(p1.next, 20); assert.equal(p1.rows[0].tx, "tx659");
-  const p2 = await page("?limit=20&offset=20");
-  assert.equal(p2.rows.length, 10); assert.equal(p2.next, null); assert.equal(p2.rows[9].tx, "tx630");
-  assert.equal((await page("?limit=100000")).rows.length, 30, "limit is capped, not refused");
-  assert.equal((await page("")).rows.length, 30);
-  assert.equal((await page("?limit=abc")).rows.length, 30);
+  const p1 = await page("?limit=10");
+  assert.equal(p1.total, 16); assert.equal(p1.rows.length, 10); assert.equal(p1.next, 10); assert.equal(p1.rows[0].tx, "tx659");
+  const p2 = await page("?limit=10&offset=10");
+  assert.equal(p2.rows.length, 6); assert.equal(p2.next, null); assert.equal(p2.rows[5].tx, "tx644");
+  assert.equal((await page("?limit=100000")).rows.length, 16, "limit is capped, not refused");
+  assert.equal((await page("")).rows.length, 16);
+  assert.equal((await page("?limit=abc")).rows.length, 16);
   assert.ok((await page("")).rows.every((r) => r.ev === "Deposited"), "her flood of empty syncs is gone");
   assert.equal(JSON.parse((await get(`/api/vault-activity/${other}`)).text).rows.map((r) => r.ev).join(","), "Claimed,MemberSynced");
 });
