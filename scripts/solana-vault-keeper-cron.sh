@@ -79,6 +79,6 @@ if "$PKILL" -KILL -u "$U" >/dev/null 2>&1; then say "killed what the keeper user
   RESTOCK_STATE="$OUT/desk-restock.json" NOTIFY_EXEC="$NOTIFY" NOTIFY_STATE="$OUT/notify-state.json" TELEGRAM_CONFIG=/nonexistent \
   /usr/bin/timeout -k 5 40 "$NODE" "$H/app/server/solana-vault/desk-restock.mjs" 2>&1 | head -c 100000
 timeout -k 5 60 python3 -I "$PUB" --home "$H" --net "$NET" --out "$OUT" --config "$H/app/server/solana-perps.json" --site "$SITE" --key "$SITE_KEY" --site-dir "$SITE_DIR" \
-  --scp "$SCP" --ssh "$SSH" --notify "$NOTIFY" --timeout 10
+  --scp "$SCP" --ssh "$SSH" --notify "$NOTIFY" --timeout "${PUBLISH_TIMEOUT:-45}"
 say "keeper exit $rc"
 exit "$rc"
