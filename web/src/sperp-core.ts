@@ -1,7 +1,8 @@
 // SharePot Perp on Solana: the Solana build's stand-in for perp-core.ts (vite.sperp.config.ts resolves every
 // "./perp-core" import to this file), with the same exports so the Base site's pages run unchanged: the strings (the
 // Base ones with a Solana overlay from sperp-i18n/), the formatting, the pools, the chain reads and the pool arithmetic.
-// The formatting and arithmetic are copies of perp-core.ts (kept identical on purpose; change both).
+// The formatting and arithmetic are copies of perp-core.ts (kept identical on purpose; change both), except
+// amountProblem's words for a negative amount or one that is not a number (black-box 12-03 #10; Base unchanged).
 import { PublicKey } from "@solana/web3.js";
 import { getAssociatedTokenAddressSync } from "@solana/spl-token";
 import { LANG, LANGS } from "./i18n";
@@ -44,7 +45,7 @@ export const MIN_AMOUNT = ONE / 100n;
 export function amountProblem(s: string): string | null {
   const t = s.trim();
   if (!t) return null;
-  if (!/^\d*(\.\d*)?$/.test(t) || t === ".") return "ord.badAmt";
+  if (!/^\d*(\.\d*)?$/.test(t) || t === ".") return t.includes(",") ? "ord.badAmt" : /^[-−]/.test(t) ? "ord.amtNeg" : "ord.amtNotNum";
   const [i, f = ""] = t.split("."), v = parseAmount(`${i}.${f.slice(0, DEC)}`);
   if (!v || v < MIN_AMOUNT) return "ord.amtMin";
   return f.length > DEC ? "ord.amtDecimals" : null;

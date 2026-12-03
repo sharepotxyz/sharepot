@@ -92,7 +92,7 @@ function marketCard(s: St) {
   const tile = (label: string, value: string, sub: string, sub2 = "") => `<div class="ptile"><span>${esc(label)}</span><b>${esc(value)}</b>${sub ? `<small>${esc(sub)}</small>` : ""}${sub2 ? `<small>${esc(sub2)}</small>` : ""}</div>`;
   const tiles = `<div class="ptiles">
     ${!s.open ? tile(pt("mk.nextClose"), pt("mk.noneScheduled"), "") : tile(pt("mk.nextClose"), s.open.cutoff > now ? left(s.open.cutoff, now) : fmtTime(s.open.cutoff), s.open.cutoff > now ? fmtTime(s.open.cutoff) : "", s.open.cutoff > now ? ext.deadlineNote(s.open.cutoff, now) : "")}
-    ${s.settled ? tile(pt("mk.lastClose"), usd(px), fmtDate(s.settled.cutoff)) : tile(pt("mk.lastClose"), "—", pt("mk.noCloseYet"))}
+    ${s.settled ? ((lc) => tile(lc?.label ?? pt("mk.lastClose"), usd(px), lc?.sub ?? fmtDate(s.settled!.cutoff), lc?.sub2 ?? ""))(ext.lastCloseTile(s)) : tile(pt("mk.lastClose"), "—", pt("mk.noCloseYet"))}
     ${tile(pt("mk.funding"), pt("mk.fundDay", { pct: pct(Math.abs(f), 3) }), pt("mk.fundYear", { who, pct: pct(Math.abs(f) * 252, 1) }))}
   </div>`;
   const chips = [
@@ -160,7 +160,7 @@ function orderCard(s: St) {
     ${actsLong ? `<div class="note warn pacts"><b>${esc(pt("ord.actsLong", { tier: pt(tierKey(t)), sym: S, x: k.toFixed(2) }))}</b> ${esc(pt("ord.actsLongWhy", { pct: pct(f, 0), tok: T, tier: pt(tierKey(t)) }))}</div>` : ""}
     <div class="pprev">
       ${scenarioChart(S, k, kFull, net > 0n ? (Number(net) / 1e8) * price(s) : 0)}
-      ${why && !actsLong ? `<div class="note pwarn">${esc(why)}</div>` : ""}
+      ${why && !actsLong ? `<div class="note pwarn">${esc(why)}</div>` : ""}${ext.previewAlt(s, t, net)}
       <div class="ptiles sm">${tile(pt("ord.funding"), funding)}${tile(pt("ord.zero"), zero)}${tile(pt("ord.fee"), pt("ord.feeVal", { pct: pct(s.feeBps / 1e4, 1), n: tok(fee, 8), tok: s.pool.tokenSymbol }))}</div>
       ${s.open ? `<div class="note">${esc(pt("ord.priceShort", { time: fmtTime(s.open.cutoff) }))}${!locked && ext.deadlineNote(s.open.cutoff, Date.now() / 1000) ? `<br>${esc(ext.deadlineNote(s.open.cutoff, Date.now() / 1000))}` : ""}</div>${Math.abs(k) > 1.05 ? `<details class="pdecay"${decayOpen ? " open" : ""}><summary>${esc(pt("ord.decayShort"))} ⓘ</summary><div class="note">${esc(pt("ord.decay"))}</div></details>` : ""}` : ""}
     </div>

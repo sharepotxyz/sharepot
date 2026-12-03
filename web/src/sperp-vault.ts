@@ -47,7 +47,17 @@ function parseUnits(s: string, dec: number): bigint | null {
   const v = BigInt(m[1] || "0") * 10n ** BigInt(dec) + BigInt((m[2] ?? "").padEnd(dec, "0") || "0");
   return v > 0n ? v : null;
 }
-const badNum = (s: string, dec: number) => !!s.trim() && parseUnits(s, dec) == null;
+/** Why `s` is not an amount to send, in the words of what was typed ("" when it is one, or when nothing is typed):
+ *  black-box 12-03 #10, −5 and 0 were told about commas. */
+function amountWhy(s: string, dec: number): string {
+  const t = s.trim();
+  if (!t || parseUnits(t, dec) != null) return "";
+  if (t.includes(",")) return pt("ord.badAmt");
+  if (/^[-−]/.test(t)) return pt("va.err.negative");
+  const m = t.match(/^(\d*)(?:\.(\d*))?$/);
+  if (m && (m[1] || m[2])) return (m[2] ?? "").length > dec ? pt("va.err.decimals", { n: dec }) : pt("va.err.zero");
+  return pt("va.err.notNumber");
+}
 
 /** The close a request of day `d` is priced at (after skipped days), from what was read. */
 function closeDayOf(d: number): RDay | null {
@@ -115,7 +125,7 @@ function youCard(w: VaultView) {
   const m = members[kind];
   if (!m) return `<section class="card pvyou">${h}<div class="note">…</div></section>`;
   const lastClose = vs!.pool.lastSettled ? closes.get(vs!.pool.lastSettled) : undefined;
-  const at = lastClose ? pt("va.you.at", { date: fmtDate(lastClose.cutoff), sym: SYM, px: usd(pxOf()) }) : pt("va.you.atNone", { sym: SYM, px: usd(pxOf()) });
+  const at = lastClose ? pt("va.you.at", { date: fmtDate(lastClose.cutoff), tok: TOK, px: usd(pxOf()) }) : pt("va.you.atNone", { tok: TOK, px: usd(pxOf()) });
   const rows: string[] = [];
   if (m.dep) {
     const d = closeDayOf(m.dep.day), val = m.dep.usdc + usdOf(w.v, m.dep.stock, vs!.pool.lastValue);
@@ -133,6 +143,15 @@ function youCard(w: VaultView) {
   const big = m.shares === 0n ? `<div class="note">${esc(pt(rows.length ? "va.you.noShares" : "va.you.none"))}</div>`
     : `<div class="pvbig">${esc(usd(usdNum(w.v, worth(w, m.shares))))}</div><div class="pvbigsub">${esc(pt("va.you.shares", { n: sh(w, m.shares), at }))}</div>`;
   return `<section class="card pvyou">${h}${big}${rows.length ? `<div class="pvrows">${rows.join("")}</div>` : ""}${msgs.you ? `<div class="note pmsg">${msgs.you}</div>` : ""}</section>`;
+}
+
+/** How far that sentence can be trusted (black-box 12-03 #06, #11): the plan's age, and whether the queue it read can
+ *  still change (entries can be taken back until the user deadline; the vault decides from the final queue). */
+function planNote() {
+  if (!plan) return "";
+  const now = chainNow(), age = Math.max(0, now - plan.at), a = age < 60 ? pt("vx.ago0") : pt("vx.agoM", { m: Math.floor(age / 60) });
+  const txt = plan.final ? pt("va.planPlaced", { age: a }) : now >= plan.userCutoff ? pt("va.planGap", { age: a }) : pt("va.planQueue", { age: a, when: deadlineText(plan.userCutoff) });
+  return `<p class="note pvplan">${esc(txt)}${age > 300 ? ` <span class="warn">${esc(pt("va.planOld", { m: Math.floor(age / 60) }))}</span>` : ""}</p>`;
 }
 
 /** The vault's exposure and why, in one sentence: the plan's action for this close in our words, or, without a plan,
@@ -175,7 +194,7 @@ function vaultCard(w: VaultView) {
   const reason = plan?.vaults[n]?.reason;
   return `<section class="card pvv"><div class="pmkh"><h2>${esc(pt(`va.name.${n}`))}</h2>${v.paused ? `<span class="pill warnp">${esc(pt("va.paused"))}</span>` : ""}</div>
     <div class="ptiles">${priceTile}${totalTile}${expTile}</div>
-    <p class="pvwhy">${esc(whyLine(w))}</p>
+    <p class="pvwhy">${esc(whyLine(w))}</p>${planNote()}
     <dl class="pkv pvkv">${rows.map(([k, val]) => `<dt>${esc(k)}</dt><dd>${val}</dd>`).join("")}</dl>
     <details class="pdecay"><summary>${esc(pt("va.how"))}</summary><div class="note">${pt(`va.howVault.${n}`, { tok: esc(TOK) })}${reason ? `<br>${esc(pt("va.keeperSays", { r: reason }))}` : ""}</div></details>
   </section>`;
@@ -216,13 +235,13 @@ function historyCard(w: VaultView) {
     const p = byDay.get(d), c = closes.get(d), chg = p && p.prev ? p.px / p.prev - 1 : null;
     const inn = p ? usdNum(w.v, priced.filter((q) => q.vd.pricedAtDay === d).reduce((s, q) => s + q.vd.depUsd, 0n)) : 0;
     const out = p ? usdNum(w.v, priced.filter((q) => q.vd.pricedAtDay === d).reduce((s, q) => s + q.vd.usdcOut, 0n)) : 0;
-    return `<tr><td data-l="">${esc(dateOf(d))}</td><td class="num" data-l="${esc(pt("va.h.close", { sym: SYM }))}">${c ? esc(usd(c.value)) : "—"}</td>
+    return `<tr><td data-l="">${esc(dateOf(d))}</td><td class="num" data-l="${esc(pt("va.h.close", { tok: TOK }))}">${c ? esc(usd(c.value)) : "—"}</td>
       <td class="num" data-l="${esc(pt("va.h.px"))}">${p ? esc(usd4(p.px)) : `<span class="note">${esc(pt("va.h.notPriced"))}</span>`}${chg != null ? ` <span class="note">${esc((chg >= 0 ? "+" : "−") + pct(Math.abs(chg), 2))}</span>` : ""}</td>
       <td class="num" data-l="${esc(pt("va.h.flows"))}">${p ? esc(pt("va.h.flowsVal", { inn: usd(inn), out: usd(out) })) : "—"}</td>
       <td data-l="${esc(pt("va.h.did"))}">${esc((a.get(d) ?? []).join(" · ") || pt("va.h.didNothing"))}</td></tr>`;
   }).join("");
   return `<section class="card pvhist">${title}<p class="note">${esc(pt("va.h.sub"))}</p>${chart(w, pts)}
-    <div class="ptbl"><table><thead><tr><th>${esc(pt("va.h.date"))}</th><th class="num">${esc(pt("va.h.close", { sym: SYM }))}</th><th class="num">${esc(pt("va.h.px"))}</th><th class="num">${esc(pt("va.h.flows"))}</th><th>${esc(pt("va.h.did"))}</th></tr></thead><tbody>${rows}</tbody></table></div></section>`;
+    <div class="ptbl"><table><thead><tr><th>${esc(pt("va.h.date"))}</th><th class="num">${esc(pt("va.h.close", { tok: TOK }))}</th><th class="num">${esc(pt("va.h.px"))}</th><th class="num">${esc(pt("va.h.flows"))}</th><th>${esc(pt("va.h.did"))}</th></tr></thead><tbody>${rows}</tbody></table></div></section>`;
 }
 
 function trustCard(w: VaultView) {
@@ -260,7 +279,8 @@ function actionCard(w: VaultView) {
       + (kind === STOCK ? box("pvstock", stockStr, TOK, m ? m.stockBal : null, m ? tok(m.stockBal) : "") : "");
     const pend = v.pendingUsdc + usdOf(v, v.pendingStock, P.lastValue), room = v.capUsd > 0n ? v.capUsd - v.lastNav - pend : null;
     const pendOther = m?.dep && d && m.dep.day !== d.day ? closeDayOf(m.dep.day) : null;
-    problem = !session ? pt("ord.connect") : v.paused ? pt("va.err.paused") : badNum(usdcStr, v.usdcDecimals) || (kind === STOCK && badNum(stockStr, 8)) ? pt("ord.badAmt")
+    const bad = amountWhy(usdcStr, v.usdcDecimals) || (kind === STOCK ? amountWhy(stockStr, 8) : "");
+    problem = !session ? pt("ord.connect") : v.paused ? pt("va.err.paused") : bad ? bad
       : !d ? pt("va.err.noDay") : pendOther ? pt("va.err.pendDep", { time: fmtTime(pendOther.cutoff) })
       : s > 0n && P.lastValue === 0n ? pt("perr.NoPrice")
       : m && (u > m.usdcBal || s > m.stockBal) ? pt("ord.tooBig") : val > 0n && val < 10n ** BigInt(v.usdcDecimals) ? pt("va.err.min")
@@ -277,7 +297,8 @@ function actionCard(w: VaultView) {
       + (wBy === "pct" ? `<div class="pvpcts">${[25, 50, 75, 100].map((p) => `<button class="${wPct === p ? "on" : ""}" data-pct="${p}">${p}%</button>`).join("")}</div>`
         : `<label class="pamt"><span>${esc(pt("va.wAmount"))} <small class="note">${m ? esc(pt("va.wHave", { usd: usd(usdNum(v, value)) })) : ""}</small></span><span class="pin"><input id="pvwusd" inputmode="decimal" autocomplete="off" placeholder="0.00" value="${esc(wUsdStr)}"><span class="unit">USD</span></span></label>`);
     const pendOther = m?.red && d && m.red.day !== d.day ? closeDayOf(m.red.day) : null;
-    problem = !session ? pt("ord.connect") : mine === 0n ? pt("va.err.noShares") : wBy === "usd" && badNum(wUsdStr, v.usdcDecimals) ? pt("ord.badAmt")
+    const bad = wBy === "usd" ? amountWhy(wUsdStr, v.usdcDecimals) : "";
+    problem = !session ? pt("ord.connect") : mine === 0n ? pt("va.err.noShares") : bad ? bad
       : !d ? pt("va.err.noDay") : pendOther ? pt("va.err.pendRed", { time: fmtTime(pendOther.cutoff) }) : "";
     can = !problem && shares > 0n && !busy && !noSend();
     label = pt("va.withdrawBtn");
