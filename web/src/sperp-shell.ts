@@ -117,9 +117,10 @@ function renderWallet() {
       ${health.usdcMint ? `<div class="pwbal"><span>USDC${TESTNET ? ` <small>${esc(pt("wallet.testTok"))}</small>` : ""}</span><b>${esc(bal(usdcBal, (x) => (Number(x) / 1e6).toLocaleString("en-US", { maximumFractionDigits: 2 })))}</b></div>` : ""}
       <div class="pwbal"><span>SOL <small>${esc(pt("wallet.forFees"))}</small></span><b>${esc(bal(eth, (x) => (Number(x) / 1e9).toFixed(4)))}</b></div>
       ${TESTNET ? `<a class="mi" href="/faucet">${esc(pt("wallet.faucet"))}</a>` : ""}<hr>
-      <button id="pwcopy">${esc(pt("wallet.copy"))}</button><a class="mi" href="/me">${esc(pt("nav.me"))}</a><button id="pwdis">${esc(pt("wallet.disconnect"))}</button></div>` : ""}`;
+      <button id="pwcopy">${esc(pt("wallet.copy"))}</button>${session.exportKey ? `<button id="pwexport">${esc(pt("wallet.export"))}</button>` : ""}<a class="mi" href="/me">${esc(pt("nav.me"))}</a><button id="pwdis">${esc(pt("wallet.disconnect"))}</button></div>` : ""}`;
     const cp = el.querySelector<HTMLButtonElement>("#pwcopy"); if (cp) cp.onclick = async (e) => { e.stopPropagation(); try { await navigator.clipboard.writeText(a); cp.textContent = pt("wallet.copied"); } catch { cp.textContent = a; } };
     const dis = el.querySelector<HTMLButtonElement>("#pwdis"); if (dis) dis.onclick = async () => { await session?.disconnect(); setSession(null); };
+    const ex = el.querySelector<HTMLButtonElement>("#pwexport"); if (ex) ex.onclick = () => { open = null; renderMenus(); openKeyBox(); };
   }
   el.querySelector<HTMLButtonElement>("#pwbtn")!.onclick = (e) => { e.stopPropagation(); toggleMenu("wallet"); if (isOpen("wallet")) refreshWallet(); };
 }
@@ -180,7 +181,7 @@ export function mountShell(page: PageName) {
       <div class="navmorebox" id="pnavbox"><button class="navmore" id="pnavbtn" aria-label="${esc(pt("nav.menu"))}" aria-expanded="false">☰</button></div>
       <div class="pchainbox" id="pchainbox"><button class="piconbtn pchainbtn" id="pchainbtn" aria-label="${esc(pt("nav.chain"))}: ${esc(HERE.name)}" title="${esc(pt("nav.chain"))}: ${esc(HERE.name)}" aria-expanded="false">${HERE.icon()}<span class="pcaret" aria-hidden="true">▾</span></button></div>
       <div class="plangbox" id="plangbox"><button class="piconbtn" id="plangbtn" aria-label="${esc(pt("lang.label"))}" title="${esc(pt("lang.label"))}: ${esc(PLANGS.find(([k]) => k === PL)?.[1] ?? PL)}" aria-expanded="false">${ICON_GLOBE}</button></div>
-      <span class="netbadge">${esc(TESTNET ? pt("net.test") : pt("net.main"))}</span>
+      <span class="netbadge" title="${esc(TESTNET ? pt("net.test") : pt("net.main"))}"><span class="nbfull">${esc(TESTNET ? pt("net.test") : pt("net.main"))}</span><span class="nbshort">${esc(TESTNET ? pt("net.testShort") : pt("net.mainShort"))}</span></span>
       <div id="pwallet" class="walletbox"></div>
     </nav></div>`;
   document.getElementById("plangbtn")!.onclick = (e) => { e.stopPropagation(); toggleMenu("lang"); };
@@ -202,6 +203,36 @@ export function mountShell(page: PageName) {
     else if (last) setTimeout(async () => { const w = listWallets().find((x) => x.name === last); if (w) try { setSession(await connectWallet(w)); } catch {} }, 300);
   } catch {}
   setInterval(() => { if (document.visibilityState === "visible") refreshWallet(); }, 60_000);
+}
+
+// ---------------------------------------------------------------- the test wallet's backup
+/** The browser test wallet lives only in this browser's storage: clearing it loses the wallet and what it holds. This
+ *  box shows its secret key so it can be kept, behind a warning, only after a second click; the key is put in the page
+ *  only then, is never logged or sent, and leaves the page with the box. */
+function openKeyBox() {
+  const s = session; if (!s?.exportKey || document.getElementById("pkeybox")) return;
+  const box = document.createElement("div"); box.id = "pkeybox"; box.className = "fbbox pkeybox"; box.setAttribute("role", "dialog"); box.setAttribute("aria-labelledby", "pkeyh");
+  box.innerHTML = `<div class="fbhead"><b id="pkeyh">${esc(pt("wallet.exportTitle"))}</b><button class="ghost" id="pkeyx" aria-label="${esc(pt("fb.close"))}">✕</button></div>
+    <p class="note warn pkeywarn">${esc(pt("wallet.exportWarn"))}</p><p class="note">${esc(pt("wallet.exportHow"))}</p>
+    <div class="pkeyout" id="pkeyout"></div>
+    <div class="fbrow"><button class="ghost" id="pkeyclose">${esc(pt("fb.close"))}</button><button class="primary" id="pkeyshow">${esc(pt("wallet.exportShow"))}</button></div>`;
+  document.body.appendChild(box);
+  const close = () => box.remove();
+  box.querySelector<HTMLButtonElement>("#pkeyx")!.onclick = close;
+  box.querySelector<HTMLButtonElement>("#pkeyclose")!.onclick = close;
+  const show = box.querySelector<HTMLButtonElement>("#pkeyshow")!;
+  box.querySelector<HTMLButtonElement>("#pkeyclose")!.focus();   // not "show": a stray Enter must not reveal it
+  show.onclick = () => {
+    if (session !== s) return close();   // another wallet meanwhile
+    const out = box.querySelector<HTMLDivElement>("#pkeyout")!;
+    out.innerHTML = `<textarea id="pkeytext" class="mono" rows="3" readonly spellcheck="false" autocomplete="off" aria-label="${esc(pt("wallet.exportTitle"))}"></textarea><button id="pkeycopy">${esc(pt("wallet.exportCopy"))}</button>`;
+    const ta = out.querySelector<HTMLTextAreaElement>("#pkeytext")!;
+    ta.value = s.exportKey!();
+    ta.onfocus = () => ta.select();
+    const cp = out.querySelector<HTMLButtonElement>("#pkeycopy")!;
+    cp.onclick = async () => { try { await navigator.clipboard.writeText(ta.value); cp.textContent = pt("wallet.copied"); } catch { ta.focus(); ta.select(); } };
+    show.remove();
+  };
 }
 
 // ---------------------------------------------------------------- feedback

@@ -59,3 +59,42 @@
 .pvseg button,.fcard button,.fcard a.btn,.pfaucetcta{min-height:44px}
 .fcard a.btn{display:flex;align-items:center;justify-content:center}
 .pvv .pdecay summary,.pfc .pdecay summary{display:inline-flex;align-items:center;min-height:44px}
+
+/* contrast (black-box 12-03 #09): the grey and the red and green text reach 4.5:1 on every light card background
+   (the grey was 4.35 on the tiles, the red 3.91 on white); charts keep their colours, dark mode keeps its own */
+:root{--dim:#5f6673;--drop-t:#c2292e;--gain-t:#0d7a3e}
+@media(prefers-color-scheme:dark){:root{--dim:#9aa3b2;--drop-t:#f06a6a;--gain-t:#3ccf7e}}
+.warn{color:var(--drop-t)}.drop{color:var(--drop-t)}.gain{color:var(--gain-t)}
+.ptier.l.on b,.tc-l{color:var(--gain-t)}.ptier.s.on b,.tc-s{color:var(--drop-t)}.pill.ok{color:var(--gain-t)}
+
+/* tap targets of at least 24 px: the links inside chips ("list →", "vault →") and the footer's links */
+.pchip a{display:inline-block;padding:5px 2px;margin:-5px 0}
+.foot a{display:inline-block;padding:3px 0}
+.fsteps a{padding:4px 0}
+
+/* the top bar on phones: a short network badge, so the logo keeps its place on the bar's one line */
+.netbadge .nbshort{display:none}
+@media(max-width:640px){.netbadge .nbfull{display:none}.netbadge .nbshort{display:inline}}
+
+/* pool page: the forecast beside what is certain (entries waiting can still be taken back) and the vaults' plan */
+.pfcalt{margin-top:10px;font-size:13px;line-height:1.45}
+.pfcbox{padding:9px 12px;border-radius:10px;border:1px dashed var(--line);display:grid;gap:2px}.pfcbox b{font-weight:600}
+.pord .pfcalt{margin:6px 0 0}
+.pfcplan{margin-top:12px}.pfcplan>p{margin:0}.pfcplan .pfcv{margin-top:6px}.pfcplan .warn{margin-top:6px}
+/* vaults page: the plan's age under its sentence */
+.pvplan{margin:-8px 0 14px}
+
+/* faucet (no inline styles: the site's CSP) */
+.fprowtop{margin-top:8px}.fmsg{margin-top:0}
+
+/* /me: the wallet's money in the vaults */
+.pmevault .pvrow .note{display:block}
+.pmevault .pvrow a.btn{min-height:44px;display:inline-flex;align-items:center}
+
+/* the test wallet's backup box */
+.pkeybox{max-width:440px}
+.pkeybox .pkeywarn{font-weight:600}
+.pkeybox .pkeyout{display:grid;gap:8px;margin:8px 0}
+.pkeybox textarea{width:100%;font-size:12.5px;word-break:break-all;resize:none}
+.pkeybox button{min-height:44px}
+.pkeybox p{margin:0}

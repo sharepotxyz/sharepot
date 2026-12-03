@@ -22,6 +22,9 @@ export type Session = {
   disconnect: () => Promise<void>;
   /** for the faucet page: sign nothing, only say which key */
   publicKey: PublicKey;
+  /** The browser test wallet only: its secret key (base58, as Phantom and Solflare import it), for the backup the
+   *  wallet menu shows on request (black-box 12-03 #18). Never logged, never sent anywhere. */
+  exportKey?: () => string;
 };
 const chain = CLUSTER === "mainnet" ? "solana:mainnet" : CLUSTER === "devnet" ? "solana:devnet" : "solana:localnet";
 
@@ -145,5 +148,5 @@ export function devWallet(): Session | null {
       catch (e: any) { if (i >= 4 || !/429|rate limit/i.test(String(e?.message ?? e))) throw e; await new Promise((r) => setTimeout(r, 800 * 2 ** i)); }
     }
   };
-  return sessionFor("Test wallet (browser)", kp.publicKey, signAndSend, async () => {});
+  return { ...sessionFor("Test wallet (browser)", kp.publicKey, signAndSend, async () => {}), exportKey: () => enc58(kp.secretKey) };
 }

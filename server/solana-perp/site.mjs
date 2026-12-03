@@ -20,6 +20,11 @@
 //   /api/faucet (POST)        {address}: devnet SOL for fees and test stock tokens; {address, token: "usdc"}: SOL and
 //                             test USDC (minted: the faucet key is the mock USDC's mint authority). Test networks only.
 //   /api/feedback (POST)      free-text feedback
+// Every page is served with a Content-Security-Policy (black-box 12-03 #07: the browser test wallet's key sits in
+// localStorage, so an injected script must not run): scripts only from this site (plus the sha256 of any inline
+// script the page itself has: none today), no plugins, no <base>, requests only to this site and the Solana RPC the
+// pages are built for (the entry's public `rpc`, SITE_CONNECT_SRC adds origins), no framing. API answers and assets get
+// "default-src 'none'". The 404 page allows only its own inline style, by its hash.
 // The event index (DATA_DIR/perp/solana-<net>/<pool>/events.jsonl) is kept by this process: every 30 s it reads the
 // pool's new transactions (getSignaturesForAddress on the pool account, which every instruction touches) and parses
 // the program's events from their logs — also those the perp emits inside the vault program's CPIs (the vaults' own
@@ -35,7 +40,8 @@
 //   env: PORT (5045), SOLANA_PERP_NET (devnet), CLUSTER_RPC, STATIC_DIR, DATA_DIR, FAUCET_KEYPAIR, FAUCET_RPC,
 //        FAUCET_SOL (0.05), FAUCET_TOKENS (5), FAUCET_USDC (5000), FAUCET_DAILY (300, per token),
 //        VAULT_EVENTS_MAX (5000 per vault), VAULT_ROWS_PER_ADDRESS (200), VAULT_MEMBER_ROWS_MAX (50000), VAULT_SYNC_MAX_TX (500 a round),
-//        VAULT_KEEPER_STALE_SECS (600)
+//        VAULT_KEEPER_STALE_SECS (600), SITE_CONNECT_SRC (more origins the pages may call, space separated)
+import crypto from "node:crypto";
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
@@ -66,7 +72,21 @@ const clientIp = (req) => String(req.headers["cf-connecting-ip"] ?? req.socket.r
 const NOT_FOUND_HTML = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SharePot Perp · Page not found</title><link rel="icon" href="/favicon.svg">
 <style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#f6f7f9;color:#111827;font:16px/1.5 system-ui,-apple-system,Segoe UI,sans-serif}main{text-align:center;padding:24px}h1{font-size:28px;margin:0 0 8px}a{color:#5b4bdb;font-weight:600}</style></head>
 <body><main><h1>Page not found</h1><p>This address is not a page of SharePot Perp.</p><p><a href="/">Go to the pool</a> · <a href="/docs">How it works</a></p></main></body></html>`;
-const SEC = { "content-security-policy": "frame-ancestors 'none'", "x-frame-options": "DENY", "x-content-type-options": "nosniff", "referrer-policy": "strict-origin-when-cross-origin" };
+const SEC = { "content-security-policy": "default-src 'none'; frame-ancestors 'none'", "x-frame-options": "DENY", "x-content-type-options": "nosniff", "referrer-policy": "strict-origin-when-cross-origin" };
+const sha256 = (s) => `'sha256-${crypto.createHash("sha256").update(s, "utf8").digest("base64")}'`;
+const NOT_FOUND_SEC = { ...SEC, "content-security-policy": `default-src 'none'; style-src ${sha256(NOT_FOUND_HTML.match(/<style>([\s\S]*?)<\/style>/)[1])}; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'` };
+const originOf = (u) => { try { const x = new URL(String(u)); return /^(https?|wss?):$/.test(x.protocol) ? x.origin : null; } catch { return null; } };
+/** Where the pages send requests: this site, the RPC they are built for (the public one in solana-perps.json; the
+ *  web3.js client polls it over HTTP, no websocket), and SITE_CONNECT_SRC. */
+const CONNECT_SRC = [...new Set(["'self'", originOf(cfg.rpc), ...String(process.env.SITE_CONNECT_SRC ?? "").split(/\s+/).filter(Boolean).map(originOf)].filter(Boolean))];
+/** A page's policy; `html` is the page, whose inline scripts (none in a Vite build today) are allowed by their hashes.
+ *  Styles: files from this site only (style-src-elem); style="…" attributes stay allowed (style-src-attr): the charts
+ *  set their bars' widths that way, and with images and requests limited to this site a style cannot send anything out. */
+function pageCsp(html) {
+  const inline = [...new Set([...html.matchAll(/<script\b(?![^>]*\bsrc\s*=)[^>]*>([\s\S]*?)<\/script>/gi)].map((m) => m[1]).filter((x) => x.trim()).map(sha256))];
+  return ["default-src 'none'", `script-src 'self'${inline.map((h) => " " + h).join("")}`, "style-src 'self' 'unsafe-inline'", "style-src-elem 'self'", "style-src-attr 'unsafe-inline'",
+    "img-src 'self'", "media-src 'self'", "manifest-src 'self'", `connect-src ${CONNECT_SRC.join(" ")}`, "object-src 'none'", "base-uri 'none'", "form-action 'self'", "frame-ancestors 'none'"].join("; ");
+}
 const json = (res, code, body, extra = {}) => { res.writeHead(code, { "content-type": "application/json", "cache-control": "no-store", ...SEC, ...extra }); res.end(JSON.stringify(body)); };
 const readBody = (req, max = 2048) => new Promise((ok, err) => { let b = ""; req.on("data", (c) => { b += c; if (b.length > max) { err(Object.assign(new Error("body too large"), { status: 413 })); req.destroy(); } }); req.on("end", () => ok(b)); req.on("error", err); });
 const log = (...a) => console.log(new Date().toISOString(), ...a);
@@ -416,10 +436,10 @@ function serveStatic(req, res, p) {
   if (PAGES[rel]) rel = "/" + PAGES[rel];
   const file = path.resolve(STATIC, "." + rel), ext = path.extname(file).toLowerCase();
   if (!rel || rel.includes("\0") || !file.startsWith(STATIC + path.sep) || (ext === ".html" && !HTML_OK.has(path.basename(file))) || !fs.existsSync(file) || !fs.statSync(file).isFile()) {
-    if (!ext || ext === ".html") { res.writeHead(404, { "content-type": TYPES[".html"], "cache-control": "no-store", ...SEC }); return res.end(NOT_FOUND_HTML); }
+    if (!ext || ext === ".html") { res.writeHead(404, { "content-type": TYPES[".html"], "cache-control": "no-store", ...NOT_FOUND_SEC }); return res.end(NOT_FOUND_HTML); }
     res.writeHead(404, { "content-type": "text/plain", "cache-control": "no-store", ...SEC }); return res.end("not found");
   }
-  if (ext === ".html") { res.writeHead(200, { "content-type": TYPES[".html"], "cache-control": "public, max-age=0, s-maxage=60", ...SEC }); return res.end(fs.readFileSync(file)); }
+  if (ext === ".html") { const html = fs.readFileSync(file); res.writeHead(200, { "content-type": TYPES[".html"], "cache-control": "public, max-age=0, s-maxage=60", ...SEC, "content-security-policy": pageCsp(html.toString("utf8")) }); return res.end(html); }
   res.writeHead(200, { "content-type": TYPES[ext] ?? "application/octet-stream", "cache-control": rel.startsWith("/assets/") ? "public, max-age=31536000, immutable" : "no-cache", ...SEC });
   fs.createReadStream(file).pipe(res);
 }
