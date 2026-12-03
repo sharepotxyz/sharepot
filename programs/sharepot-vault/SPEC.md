@@ -54,7 +54,8 @@ tier, and the desk at a bounded price. It can never send anything anywhere else.
     stock_held − pending_stock` (floored at 0): members' unpriced deposits are theirs until the close prices them.
   - `turnover_bps: u16` (≤ 20 000, default 2 500), `turnover_day: u64`, `turnover_used: u64`, `flow_left: u64` — the
     desk-trade turnover cap (see `trade`): `turnover_used` = what the current perp day took from its daily part,
-    `flow_left` = the flow allowance (priced deposits, carried until used, capped at the NAV after each close)
+    `flow_left` = the flow allowance (priced deposits net of priced withdrawals, carried until used, capped at the
+    NAV after each close)
 - Authority — `[b"auth", vault]`, **no data**, system-owned. Owns both token accounts and is the `user`/owner of the
   vault's perp position (`[b"pos", pool, authority, &[tier]]` in the perp program). Signs perp CPIs with its seeds.
 - `usdc_account` — `[b"usdc", vault]`, token account of `usdc_mint` (classic SPL Token on devnet), authority = Authority.
@@ -134,7 +135,7 @@ Anyone:
     almost no shares, and gifts into the token accounts do not count at all)
   - then `total_shares += Σ shares_out − Σ red`, `queued_shares −= Σ red`, `owed_usdc += Σ usdc_out`,
     `pending_* −= Σ dep_*`, store the results in each `VaultDay`, drop them from `open_days`, set `last_*`
-    (`flow_left = min(flow_left + Σ dep_usd, NAV after the close)`).
+    (`flow_left = min(max(flow_left + Σ dep_usd − Σ usdc_out, 0), NAV after the close)`).
   - `INITIAL_SHARES = 1_000_000` shares per USDC raw unit.
 
 Keeper (signer == `vault.keeper` or `vault.admin`):
@@ -353,8 +354,9 @@ Fix review (second audit round, 2026-12-03, `fix-review/security.md`, `fix-revie
 19. **The flow allowance counts priced deposits only, is carried until used, and is capped at the NAV after each
     close** (R-7, R-11): a skip right after a close used to strand that close's allowance (with a cap below 50 % the
     stock vault could not buy the half of a big deposit for days); withdrawals no longer add to it (they are paid by
-    exempt sales; counting them let a leaked keeper with capital pump the allowance by depositing and withdrawing),
-    and the cap at the NAV keeps a big deposit that leaves again from leaving its allowance behind.
+    exempt sales; counting them let a leaked keeper with capital pump the allowance by depositing and withdrawing).
+    The cap at the NAV alone did not stop a deposit that leaves again from leaving its allowance behind (up to the
+    NAV): since round 3 the withdrawals of a close take it back (24).
 20. **A sale paying what is owed may round up by one stock unit** (R-4): when every member had left and the stock had
     risen a little, the sale covering the debt to the last raw unit exceeded the exemption by a few raw units and
     the cap (0 for an empty vault) refused it: the last claimer was stuck for $0.000003. The keeper should round such
@@ -379,3 +381,17 @@ Known and accepted for devnet (documented, not changed):
 - **An exempt sale may still be done at the bottom of the price bound** (FR-4 / F034): a withdrawal priced at the
   close is paid by stock sold later, up to 3 % below the last close by a leaked keeper + desk; one-way and bounded by
   the withdrawals. Redesign (pay withdrawals from the assets as they are, not a fixed USDC amount) before mainnet.
+
+Third audit round (2026-12-03, `fix-review/round3.md`):
+
+24. **The flow allowance is net of the close's withdrawals** (R3-1): `flow_left = min(max(flow_left + Σ dep_usd −
+    Σ usdc_out, 0), NAV after the close)`, carried across perp days and skips until used. Before, a deposit added
+    its amount and its withdrawal took nothing back, so a deposit/withdraw cycle by the attacker refilled the
+    allowance to the NAV every other day; draining only while the cycling money was pending (not at risk) left the
+    other members 82.6 % after 10 perp days. Now 93.4 % (test r3_a_deposit_withdraw_cycle_does_not_refill_the_allowance).
+    What remains by design: a priced deposit X adds X of allowance while it is in the vault (it needs trading), so a
+    leaked keeper + desk can lose up to bound / (1 − bound) of it that day, borne pro rata by everyone in the vault,
+    the depositor included; an attacker cycling his own money through that loses his share and takes the rest from
+    the others (r3_draining_while_the_cycling_money_is_in_costs_the_attacker_too: alice 83.1 % after 10 days with an
+    attacker as big as the vault depositing every other day). Capping the allowance at a fraction of the existing
+    members' NAV would bound that too, at the cost of trading big deposits over several days.

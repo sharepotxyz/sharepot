@@ -103,9 +103,9 @@ pub struct Vault {
     /// USDC notional of the counted desk trades (trade, hedge_buy, desk_sell) taken from the daily part since
     /// `turnover_day` became the pool's last settled day.
     pub turnover_used: u64,
-    /// Flow allowance left (USDC raw): the USD value of deposits priced by close_day, added at each close (capped at
-    /// the vault's NAV after that close) and used by counted trades beyond the daily part. Carried across perp days
-    /// (and skips) until used.
+    /// Flow allowance left (USDC raw): at each close `min(max(flow_left + Σ dep_usd − Σ usdc_out, 0), NAV after the
+    /// close)` (priced deposits add to it, priced withdrawals take it back); used by counted trades beyond the daily
+    /// part. Carried across perp days (and skips) until used.
     pub flow_left: u64,
 }
 

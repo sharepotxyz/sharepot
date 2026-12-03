@@ -467,9 +467,12 @@ pub fn close_day(
     v.last_nav = u64::try_from(after).unwrap_or(u64::MAX);
     v.last_priced_day = s.day;
     v.last_value = val;
-    // the flow allowance: priced deposits (withdrawals are paid by exempt sales), carried until used, never above
-    // the vault's NAV after this close (so it cannot be pumped up over many closes)
-    v.flow_left = u64::try_from(add(v.flow_left as u128, dep_usd_sum)?.min(after)).unwrap_or(u64::MAX);
+    // the flow allowance: the net of this close's priced deposits and withdrawals (floored at 0), carried until
+    // used, never above the vault's NAV after this close. Withdrawals take it back (they are paid by exempt sales
+    // and need none): a deposit that leaves again leaves no allowance behind, so a deposit/withdraw cycle cannot
+    // refill it.
+    let net = add(v.flow_left as u128, dep_usd_sum)?.saturating_sub(owed_add);
+    v.flow_left = u64::try_from(net.min(after)).unwrap_or(u64::MAX);
     Ok(Closed {
         day: s.day,
         value: val,

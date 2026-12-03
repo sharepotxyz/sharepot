@@ -1259,3 +1259,100 @@ fn fr_02_turnover_cap_does_not_shrink_with_the_bleed() {
         println!("SAFE: fr_02 (adapted: measures the vault's value, not its USDC alone)");
     }
 }
+
+// ======================================================== fix review, round 3 (2026-12-03)
+// /root/ops/audit/sharepot-solana/20261202-2137/fix-review/round3.md R3-1. Tests marked [r2-api] use only what the
+// World offered after round 2, so they also run (and fail) against the round-2 engine.
+
+/// The auditor's cycle (fix-review/round3/r3_flow_pump_final.rs): a $10,000 stock vault (alice); keeper + desk leaked
+/// and draining at the edge of the bound with `round_trips`; mallory (the same attacker) deposits $10,000 on odd
+/// days and withdraws it all on even days. `smart`: drain only in the gaps where mallory's money is pending (not at
+/// risk). Returns (alice's share of the start, the desk's gain, mallory's net, keeper+desk+mallory net) in dollars.
+fn r3_cycle(smart: bool) -> (f64, f64, f64, f64) {
+    let mut w = opened(KIND_STOCK, 0, 0);
+    w.at_member(2);
+    w.dep(ALICE, 10_000 * USD, 0).unwrap();
+    w.settle(2, val(100));
+    w.close().unwrap();
+    let lv = w.pool.last_value;
+    let nav0 = w.nav_true(val(100));
+    let m0 = w.uu[&MALLORY] as f64;
+    let desk0 = w.uu[&DESK] as f64 + w.us[&DESK] as f64 * px(lv);
+    let mut mal_in = false;
+    for day in 3..13u64 {
+        w.at_member(day);
+        let _ = w.claim(MALLORY);
+        if !mal_in {
+            w.dep(MALLORY, 10_000 * USD, 0).unwrap();
+            mal_in = true;
+        } else {
+            let sh = w.shares_of(MALLORY);
+            if sh > 0 {
+                w.wd(MALLORY, sh).unwrap();
+            }
+            mal_in = false;
+        }
+        w.at_gap(day);
+        if !smart || mal_in {
+            round_trips(&mut w, 60);
+        }
+        let _ = w.claim(MALLORY);
+        w.settle(day, val(100));
+        if w.v.open_days[..w.v.n_open as usize].iter().any(|&d| d <= day) {
+            w.close().unwrap();
+        }
+    }
+    w.at_member(13);
+    let _ = w.claim(MALLORY);
+    let nav = w.nav_true(val(100));
+    let alice = w.shares_of(ALICE) as f64 / w.v.total_shares as f64 * nav;
+    let mal_left = w.shares_of(MALLORY) as f64 / w.v.total_shares.max(1) as f64 * nav + w.owed_of(MALLORY) as f64;
+    let mal = w.uu[&MALLORY] as f64 - m0 + mal_left;
+    let desk = w.uu[&DESK] as f64 + w.us[&DESK] as f64 * px(lv) - desk0;
+    w.check();
+    (alice / nav0, desk / 1e6, mal / 1e6, (desk + mal) / 1e6)
+}
+
+// [r2-api]
+/// R3-1: the deposit/withdraw cycle refilled the flow allowance up to the NAV every other day (withdrawals did not
+/// take it back): draining only while mallory's money was pending, alice kept 82.6 % after 10 perp days. Now each
+/// close's allowance is net of its withdrawals: alice keeps what she keeps without the cycle (≥ 90 %).
+#[test]
+fn r3_a_deposit_withdraw_cycle_does_not_refill_the_allowance() {
+    let (a, desk, mal, net) = r3_cycle(true);
+    println!("r3: cycle, drained only while mallory is out: alice keeps {:.1}%; desk took ${desk:.2}; mallory net ${mal:.2}; attackers net ${net:.2}", a * 100.0);
+    assert!(a >= 0.90, "alice keeps only {:.1}%", a * 100.0);
+}
+
+/// R3-1, the other way to run the cycle: drain in every gap, also while mallory's own $10,000 is in the vault. Her
+/// deposit legitimately adds $10,000 of allowance while it is there (it needs trading), but the drain then hits her
+/// money pro rata too: the attackers' net gain from alice is bounded per cycle by the price bound on her part.
+#[test]
+fn r3_draining_while_the_cycling_money_is_in_costs_the_attacker_too() {
+    let (a, desk, mal, net) = r3_cycle(false);
+    println!("r3: cycle, drained in every gap: alice keeps {:.1}%; desk took ${desk:.2}; mallory net ${mal:.2}; attackers net ${net:.2}", a * 100.0);
+    // alice's loss is what the attackers gain (within rounding): nothing else leaves the vault
+    assert!(((1.0 - a) * 10_000.0 - net).abs() < 1.0, "alice lost {:.2}, attackers gained {net:.2}", (1.0 - a) * 10_000.0);
+    // ≤ 0.78 % a day on her own + ≤ 3.09 % × her share of mallory's $10,000 allowance every other day
+    assert!(a >= (1.0 - 0.0309 * 1.25) * (1.0 - 0.0078 - 0.0309 * 0.5 * 0.5f64).powi(9) - 0.005, "alice keeps only {:.1}%", a * 100.0);
+}
+
+/// The flow allowance never exceeds the vault: unused allowance waiting while the vault's value falls is cut to the
+/// NAV at the next close.
+#[test]
+fn r3_the_flow_allowance_never_exceeds_the_vault() {
+    let mut w = opened(KIND_STOCK, 0, 0);
+    engine::configure(&mut w.v, &key(ADMIN), Setting::Turnover(0)).unwrap();
+    w.at_member(2);
+    w.dep(ALICE, 0, 10 * TOK).unwrap(); // $1,000 of stock
+    w.settle(2, val(100));
+    w.close().unwrap();
+    assert_eq!(w.v.flow_left, 1_000 * USD);
+    w.at_member(3);
+    w.dep(BOB, USD, 0).unwrap();
+    w.settle(3, val(40)); // the stock falls 60 %: the vault is worth $400 (+ bob's dollar)
+    w.close().unwrap();
+    assert_eq!((w.v.last_nav, w.v.flow_left), (401 * USD, 401 * USD));
+    w.sell(KEEPER, 10 * TOK, 400 * USD).unwrap();
+    assert_err!(w.buy(KEEPER, 2 * USD, w.tok_for(2 * USD) + 1), TurnoverCap);
+}

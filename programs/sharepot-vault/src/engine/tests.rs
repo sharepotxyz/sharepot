@@ -1957,7 +1957,7 @@ fn fuzz_members_keeper_and_closes() {
             if w.stock != 0 {
                 // sell it all if the cap allows, else just what members are owed (exempt from the cap; rounded up)
                 let s = w.stock;
-                let r = w.sell(KEEPER, s, w.usd_for(s).max(1));
+                let r = w.sell(KEEPER, s, ((s as f64 * px(w.pool.last_value)).ceil() as u64).max(1)); // the desk rounds up
                 if is_verr(&r, VaultError::TurnoverCap) {
                     let short = (w.v.owed_usdc + w.v.pending_usdc).saturating_sub(w.usdc.min(w.v.usdc_ledger));
                     if short != 0 {
