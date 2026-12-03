@@ -30,7 +30,7 @@ function dayCard(d: Day, prevSettled: Day | undefined, now: number) {
   const v = Number(d.value) / 1e8, ev = d.evidence, TOK = pool!.tokenSymbol;
   const rows: string[] = [];
   const row = (k: string, val: string) => rows.push(`<dt>${esc(pt(k))}</dt><dd>${val}</dd>`);
-  if (d.state === SCHEDULED && d.cutoff > now) row("h.closesAt", esc(pt("h.closesAtVal", { time: fmtTime(d.cutoff), left: left(d.cutoff, now) })) + (ext.deadlineNote(d.cutoff, now) ? `<br><span class="note">${esc(ext.deadlineNote(d.cutoff, now))}</span>` : ""));
+  if (d.state === SCHEDULED && d.cutoff > now) row("h.closesAt", esc(pt("h.closesAtVal", { time: fmtTime(d.cutoff), left: left(d.cutoff, now) })) + (ext.deadlineNote(d.cutoff, now, pool!) ? `<br><span class="note">${esc(ext.deadlineNote(d.cutoff, now, pool!))}</span>` : ""));
   if (d.state === SCHEDULED && d.cutoff <= now) row("h.status", esc(pt("h.waitingNote")));
   if (d.state === SKIPPED) row("h.status", esc(pt("h.skippedNote", { day: d.rolledTo ?? "?" })));
   if (ev?.sessions?.length) {

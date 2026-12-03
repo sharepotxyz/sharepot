@@ -52,9 +52,10 @@ export const deadlineText = (ts: number) => {
   const here = d.toLocaleTimeString(LOCALE, { ...o, timeZoneName: "shortOffset" }).replace(/\[(GMT[^\]]*)\]/, "$1");
   return pt("vx.when", { ny, here });
 };
-export const requestEnd = (cutoff: number) => cutoff - (lead ?? 0);
+/** (`_pool`: the pool of that close; Solana's pools share one lead, so it is not needed here.) */
+export const requestEnd = (cutoff: number, _pool?: { address: string; retired?: boolean }) => cutoff - (lead ?? 0);
 /** (`_now` is the caller's clock; the deadline is checked on the chain's, see `offset`.) */
-export const deadlineNote = (cutoff: number, _now: number) => {
+export const deadlineNote = (cutoff: number, _now: number, _pool?: { address: string; retired?: boolean }) => {
   if (lead == null) { askLead(); return ""; }
   if (!lead) return "";
   const end = cutoff - lead;

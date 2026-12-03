@@ -33,7 +33,7 @@ const SHOWN = 20;   // history rows before "show all"
 type Cat = "mine" | "fill" | "close";
 const CATS: Cat[] = ["mine", "fill", "close"];
 /** One history row; `hay` is its searchable text (what it shows, its date as 11/18 and 2026-11-18, its tx hash). */
-type H = { ts: number; order: number; v: PoolView; tier: number; what: string; detail: string; tx: string | null; cat: Cat; hay: string; place?: string };
+type H = { ts: number; order: number; v: PoolView; tier: number; what: string; detail: string; tx: string | null; cat: Cat; hay: string; place?: string; /** listed whichever stock is picked */ anyPool?: boolean };
 let hist: H[] = [], q = "", fPool = "", fCat: Cat | "" = "";
 /** What the chain's site adds for this wallet (Solana: its vaults; nothing on Base), for the wallet it was read for. */
 let extra: { who: string; card: string; rows: ext.MeRow[] } | null = null;
@@ -46,7 +46,7 @@ const poolKey = (v: PoolView) => v.pool.address.toLowerCase();
 const terms = () => norm(q).split(" ").filter(Boolean);
 /** Does the row pass the box and the chips (all but one chip row, to count what that row's chips would show)? */
 const passes = (h: H, t: string[], skip?: "pool" | "cat") =>
-  (skip === "pool" || !fPool || poolKey(h.v) === fPool) && (skip === "cat" || !fCat || h.cat === fCat) && t.every((w) => h.hay.includes(w));
+  (skip === "pool" || !fPool || poolKey(h.v) === fPool || !!h.anyPool) && (skip === "cat" || !fCat || h.cat === fCat) && t.every((w) => h.hay.includes(w));
 const label = (v: PoolView, tier: number) => { const t = v.st.tiers[tier]; return `${esc(poolLabel(v.pool))} · <b class="tc-${t ? tierCls(t) : ""}">${esc(t ? pt(tierKey(t)) : `#${tier}`)}</b>`; };
 
 async function load() {
@@ -135,7 +135,7 @@ function render() {
       if (!p.shares && !p.pending.length && !ex.length) return "";
       const lines = [
         p.shares ? `<b>${esc(pt("me.hold"))}</b> ${money(p.tokens)}${effBlock(t, fillOf(t, e), p.tokens, px, v.pool.symbol, v.pool.tokenSymbol)}` : "",
-        ...p.pending.map((q) => `<b>${esc(pt("me.waitIn"))}</b> ${tok(q.amount)} ${T} <span class="note">· ${esc(fmtTime(q.cutoff))}</span>${!other && v.st.open && q.day === v.st.open.day && ext.requestEnd(q.cutoff) > v.st.now ? ` <a href="${href(v.pool)}">${esc(pt("me.cancelLink"))}</a>${ext.deadlineNote(q.cutoff, v.st.now) ? ` <span class="note">${esc(ext.deadlineNote(q.cutoff, v.st.now))}</span>` : ""}` : ""}${why(waitWhy(q.ep, "in", v.st.now, v.st.dispute))}`),
+        ...p.pending.map((q) => `<b>${esc(pt("me.waitIn"))}</b> ${tok(q.amount)} ${T} <span class="note">· ${esc(fmtTime(q.cutoff))}</span>${!other && v.st.open && q.day === v.st.open.day && ext.requestEnd(q.cutoff, v.pool) > v.st.now ? ` <a href="${href(v.pool)}">${esc(pt("me.cancelLink"))}</a>${ext.deadlineNote(q.cutoff, v.st.now, v.pool) ? ` <span class="note">${esc(ext.deadlineNote(q.cutoff, v.st.now, v.pool))}</span>` : ""}` : ""}${why(waitWhy(q.ep, "in", v.st.now, v.st.dispute))}`),
         ...ex.map((x) => x.ready ? `<b>${esc(pt("me.ready"))}</b> ${tok(x.tokens)} ${T} <a href="${href(v.pool)}">${esc(pt("me.withdraw"))}</a>`
           : `<b>${esc(pt("me.waitOut"))}</b> ${esc(pt("me.about"))} ${tok(x.tokens)} ${T} <span class="note">· ${esc(fmtTime(x.cutoff))}</span>${why(waitWhy(x.ep, "out", v.st.now, v.st.dispute))}`)].filter(Boolean);
       const r = result[t.i];
@@ -151,7 +151,7 @@ function render() {
   // ---- history: the wallet's own requests and what each close did to it, newest first
   const byPool = new Map(views.map((v) => [v.pool.address.toLowerCase(), v]));
   hist = [];
-  const add = (h: Omit<H, "hay">) => hist.push({ ...h, hay: norm([fmtTime(h.ts), dateKeys(h.ts), h.v.pool.tokenSymbol, plain(h.place ?? label(h.v, h.tier)), plain(h.what), plain(h.detail), h.tx ?? ""].join(" ")) });
+  const add = (h: Omit<H, "hay">) => hist.push({ ...h, hay: norm([fmtTime(h.ts), dateKeys(h.ts), h.anyPool ? "" : h.v.pool.tokenSymbol, plain(h.place ?? label(h.v, h.tier)), plain(h.what), plain(h.detail), h.tx ?? ""].join(" ")) });
   for (const r of rows) {
     const v = byPool.get(r.pool.toLowerCase()); if (!v) continue;
     const T = esc(v.pool.tokenSymbol), n = (x: string | null) => tok(BigInt(x ?? "0"));
@@ -171,9 +171,10 @@ function render() {
   }
   // the chain's own additions (Solana: the vaults' deposits, withdrawals and claims), with what they name instead of a tier
   const xr = extra && extra.who === who ? extra : null;
-  for (const r of xr?.rows ?? []) { const v = byPool.get(r.pool.toLowerCase()); if (v) add({ ts: r.ts, order: 0, v, tier: -1, what: r.what, detail: r.detail, tx: r.tx, cat: "mine", place: r.place }); }
+  // (a row of pool "*" belongs to every pool, e.g. one vault for all of them: it is listed whichever stock is picked)
+  for (const r of xr?.rows ?? []) { const any = r.pool === "*", v = any ? views[0] : byPool.get(r.pool.toLowerCase()); if (v) add({ ts: r.ts, order: 0, v, tier: -1, what: r.what, detail: r.detail, tx: r.tx, cat: "mine", place: r.place, anyPool: any }); }
   hist.sort((a, b) => b.ts - a.ts || b.order - a.order);
-  if (fPool && !hist.some((h) => poolKey(h.v) === fPool)) fPool = "";   // a stock this wallet has no rows in
+  if (fPool && !hist.some((h) => !h.anyPool && poolKey(h.v) === fPool)) fPool = "";   // a stock this wallet has no rows in
   const idx = `<p class="note" id="pmeidx">${actErr && hist.length ? `<span class="warn">${esc(pt("me.histStale"))}</span> ` : ""}${act.indexedAt ? esc(pt("me.indexed", { time: fmtTime(act.indexedAt) })) : ""}</p>`;
   const bar = `<div class="pmefbar"><label class="pmeq"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>`
     + `<input type="search" id="pmeq" value="${esc(q)}" placeholder="${esc(pt("me.f.q"))}" aria-label="${esc(pt("me.f.q"))}" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="search"></label>`
@@ -198,11 +199,11 @@ function chipsHtml() {
   const t = terms();
   const chip = (attr: "fpool" | "fcat", val: string, on: boolean, text: string, n: number, title = "") =>
     `<button type="button" class="pfchip${on ? " on" : ""}${n ? "" : " zero"}" data-${attr}="${esc(val)}" aria-pressed="${on}"${title ? ` title="${esc(title)}"` : ""}>${esc(text)} <span>${n}</span></button>`;
-  const pools = ALL_POOLS.filter((p) => hist.some((h) => h.v.pool.address === p.address));
+  const pools = ALL_POOLS.filter((p) => hist.some((h) => !h.anyPool && h.v.pool.address === p.address));
   const forPool = hist.filter((h) => passes(h, t, "pool")), forCat = hist.filter((h) => passes(h, t, "cat"));
   const poolRow = pools.length < 2 ? "" : `<div class="pfrow">${chip("fpool", "", !fPool, pt("me.f.allPools"), forPool.length)}${pools.map((p) => {
     const k = p.address.toLowerCase();
-    return chip("fpool", k, fPool === k, poolLabel(p), forPool.filter((h) => poolKey(h.v) === k).length);
+    return chip("fpool", k, fPool === k, poolLabel(p), forPool.filter((h) => poolKey(h.v) === k || h.anyPool).length);
   }).join("")}</div>`;
   const catRow = `<div class="pfrow">${chip("fcat", "", !fCat, pt("me.f.allCats"), forCat.length)}${CATS.map((c) =>
     chip("fcat", c, fCat === c, pt(`me.f.${c}`), forCat.filter((h) => h.cat === c).length, pt(`me.f.${c}.d`))).join("")}</div>`;

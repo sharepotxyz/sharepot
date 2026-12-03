@@ -1,0 +1,24 @@
+/* SharePot Perp on Base: the vaults page and the vault parts of the shared pages (pool forecast, /me, faucet). The
+   Solana site's vault styles (sperp.css: tabs, the member's money, deposit / withdraw, the chart, contrast and tap
+   targets of the 12-03 black-box fixes) are taken as they are; below, what Base adds. No inline styles: CSP-safe. */
+@import "./sperp.css";
+
+/* vaults: the stable vault and one tab per stock vault (four in a row; two by two on phones) */
+.pvtabs4{grid-template-columns:repeat(4,minmax(0,1fr));max-width:none}
+@media(max-width:640px){.pvtabs4{grid-template-columns:repeat(2,minmax(0,1fr))}}
+
+/* the stable vault: one block per pool (its hedge, someone across, funding, the keeper's word) */
+.pvlegs{display:grid;gap:8px;margin:0 0 12px}
+.pvleg{padding:10px 12px;border-radius:10px;background:var(--surface2)}
+.pvlegh{display:flex;align-items:baseline;gap:8px}.pvlegh a{font-size:13px;display:inline-block;padding:4px 0}
+.pvleg .pvwhy{margin:4px 0 6px;font-size:13.5px}
+.pvlegl{margin:0;padding-left:18px;display:grid;gap:3px;font-size:13px;color:var(--dim)}
+
+/* pool page: the retired pools (exits only) under the live ones */
+.pretired{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:-6px 0 16px;max-width:620px}
+.pretired .note{margin-right:2px}
+.pretired a.pchip{color:var(--fg);text-decoration:none;display:inline-flex;align-items:center;min-height:28px}
+.pretired a.pchip.on{background:var(--accent-bg);color:var(--accent);font-weight:600}
+
+/* faucet: the test USDC card (the vaults take USDC) */
+.fprowtop{margin-top:8px}
