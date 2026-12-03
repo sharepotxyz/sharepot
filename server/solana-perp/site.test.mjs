@@ -9,6 +9,7 @@
 // says whether the vault keeper (on its own host) is running.
 import test from "node:test";
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import net from "node:net";
@@ -209,6 +210,37 @@ test("pages: /vault serves the vault page", async () => {
   fs.writeFileSync(path.join(tmp, "static", "sperp-vault.html"), "<!doctype html><title>vaults</title>");
   const r = await get("/vault");
   assert.equal(r.status, 200); assert.match(r.text, /<title>vaults<\/title>/);
+});
+
+// black-box 12-03 #07: a real CSP on the pages (the browser test wallet's key is in localStorage)
+const cspOf = (h) => Object.fromEntries(String(h ?? "").split(";").map((d) => d.trim().split(/\s+/)).filter((d) => d[0]).map(([k, ...v]) => [k, v]));
+test("pages: a CSP with scripts from this site only, no plugins, no <base>, requests to this site and the pool's RPC, no framing", async () => {
+  fs.writeFileSync(path.join(tmp, "static", "sperp.html"), `<!doctype html><title>pool</title><script type="module" crossorigin src="/assets/sperp-abc.js"></script><link rel="stylesheet" href="/assets/sperp.css">`);
+  const r = await fetch(base + "/", { signal: inFlight.signal }), c = cspOf(r.headers.get("content-security-policy"));
+  assert.equal(r.status, 200);
+  assert.deepEqual(c["default-src"], ["'none'"]);
+  assert.deepEqual(c["script-src"], ["'self'"], "no 'unsafe-inline' / 'unsafe-eval' / other hosts for scripts");
+  assert.deepEqual(c["object-src"], ["'none'"]); assert.deepEqual(c["base-uri"], ["'none'"]); assert.deepEqual(c["frame-ancestors"], ["'none'"]);
+  const rpc = new URL(JSON.parse(fs.readFileSync(path.join(tmp, "perps.json"), "utf8")).localnet.rpc).origin;
+  assert.deepEqual(c["connect-src"], ["'self'", rpc], "requests: this site and the RPC the pages are built for");
+  assert.deepEqual(c["style-src-elem"], ["'self'"], "no injected <style> elements");
+  assert.deepEqual(c["img-src"], ["'self'"]);
+  assert.equal(r.headers.get("x-frame-options"), "DENY");
+  // an inline script the page itself has is allowed by its hash, and only that one
+  const js = "window.x = 1;";
+  fs.writeFileSync(path.join(tmp, "static", "sperp-history.html"), `<!doctype html><title>h</title><script>${js}</script><script src="/assets/a.js"></script>`);
+  const h = cspOf((await fetch(base + "/history", { signal: inFlight.signal })).headers.get("content-security-policy"));
+  assert.deepEqual(h["script-src"], ["'self'", `'sha256-${crypto.createHash("sha256").update(js).digest("base64")}'`]);
+});
+
+test("CSP elsewhere: API answers and assets allow nothing; the 404 page only its own inline style (by hash)", async () => {
+  const api = await fetch(base + "/api/vault-history", { signal: inFlight.signal });
+  assert.equal(api.headers.get("content-security-policy"), "default-src 'none'; frame-ancestors 'none'");
+  const nf = await fetch(base + "/no-such-page", { signal: inFlight.signal }), html = await nf.text(), c = cspOf(nf.headers.get("content-security-policy"));
+  assert.equal(nf.status, 404);
+  const style = html.match(/<style>([\s\S]*?)<\/style>/)[1];
+  assert.deepEqual(c["style-src"], [`'sha256-${crypto.createHash("sha256").update(style).digest("base64")}'`]);
+  assert.deepEqual(c["default-src"], ["'none'"]); assert.ok(!c["script-src"], "no scripts at all on the 404 page");
 });
 
 test("event index: the perp's events inside another program's CPI are kept (the vaults' own entries and exits)", async () => {
