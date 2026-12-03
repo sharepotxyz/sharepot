@@ -1,5 +1,5 @@
 // node --test server/evm-vault/wrapper.test.mjs — the Tokyo root wrapper of the Base keeper (scripts/base-vault-keeper-
-// cron.sh) and the shared publisher in its EVM mode (scripts/solana-vault-publish.py --kind evm), in a sandbox against a
+// cron.sh, the Base keeper's own user since audit 2026-12-03 whitebox-app #1) and the shared publisher in its EVM mode (scripts/solana-vault-publish.py --kind evm), in a sandbox against a
 // hostile keeper, as server/solana-vault/wrapper.test.mjs does for the Solana one. Fake systemd-run, pkill, scp, ssh,
 // notifier and desk restock on the wrapper's *_BIN variables; nothing leaves this host, no real key.
 import test from "node:test";
@@ -49,10 +49,9 @@ fs.writeFileSync(a + "/vault-history.json", JSON.stringify({ stable: ${JSON.stri
 try { fs.symlinkSync(S + "/secret.txt", a + "/vault-status.json"); } catch {}
 const x = dir(${JSON.stringify(OTHER)});   // a well-formed vault of its own invention
 fs.writeFileSync(x + "/vault-plan.json", JSON.stringify({ at: 1, stable: { vault: ${JSON.stringify(OTHER)} } }));
-const line = (o) => fs.appendFileSync(H + "/spool/alerts-base-sepolia.jsonl", JSON.stringify(o) + "\\n");
+const line = (o) => fs.appendFileSync(H + "/spool/alerts.jsonl", JSON.stringify(o) + "\\n");
 line({ at: 1, title: "SharePot [base-sepolia] · Vaults base-sepolia TSLA: the vaults missed day 9's close", body: "see https://evil.example", key: "base-sepolia:vault-missed-base-sepolia-TSLA-9" });
 line({ at: 1, title: "SharePot [base-sepolia] · Vaults base-sepolia: the keeper is low on ETH", body: "b", key: "base-sepolia:vault-keeper-eth-base-sepolia-desk" });
-fs.writeFileSync(H + "/spool/alerts.jsonl", "the Solana keeper's spool: not this wrapper's\\n");
 process.exit(Number(fs.existsSync(S + "/fake-exit") ? fs.readFileSync(S + "/fake-exit", "utf8") : 0));
 `);
 
@@ -64,15 +63,23 @@ const run = (extra = {}) => spawnSync("bash", [path.join(REPO, "scripts/base-vau
 const remote = (v, f) => path.join(REMOTE, "data/perp/base-sepolia", v, f);
 const logText = () => fs.readFileSync(path.join(S, "wrapper.log"), "utf8");
 
-test("the Base keeper gets nothing of root's: its own keys and spool, no lock fd (neither its wrapper's nor the shared user lock), no seed key, no RPC URL in its environment", () => {
+test("the Base keeper runs as its own user (vaultkeeper-base, /srv/vault-keeper-base), never the Solana keeper's", () => {
+  const src = fs.readFileSync(path.join(REPO, "scripts/base-vault-keeper-cron.sh"), "utf8");
+  assert.match(src, /U=\$\{KEEPER_USER:-vaultkeeper-base\} H=\$\{KEEPER_HOME:-\/srv\/vault-keeper-base\}/);
+  assert.ok(!/vaultkeeper-user\.lock/.test(src), "no lock shared with the Solana wrapper: its own user, its own clean-up");
+  const setup = fs.readFileSync(path.join(REPO, "scripts/base-vault-keeper-setup.sh"), "utf8");
+  assert.match(setup, /U=vaultkeeper-base H=\/srv\/vault-keeper-base/); assert.match(setup, /\$SOL_U can read/); assert.match(setup, /\$U can read \$f/);
+});
+
+test("the Base keeper gets nothing of root's: its own keys and spool, no lock fd, no seed key, no RPC URL in its environment", () => {
   const r = run();
   assert.equal(r.status, 0, logText());
   const seen = JSON.parse(fs.readFileSync(path.join(S, "keeper-seen.json"), "utf8"));
-  assert.ok(!seen.fds.some((l) => /wrapper\.lock|vaultkeeper-user\.lock/.test(l)), seen.fds.join(" "));
+  assert.ok(!seen.fds.some((l) => /wrapper\.lock/.test(l)), seen.fds.join(" "));
   assert.ok(!("SECRET_PARENT" in seen.env) && !("RESTOCK_KEY_FILE" in seen.env) && !("SITE_KEY" in seen.env), Object.keys(seen.env).join(","));
   assert.equal(seen.env.EVM_CHAIN, "base-sepolia"); assert.equal(seen.env.CLUSTER, "base-sepolia");
   assert.equal(seen.env.VAULT_KEEPER_KEY_FILE, `${H}/keys/base-vault-keeper.key`); assert.equal(seen.env.VAULT_DESK_KEY_FILE, `${H}/keys/base-vault-desk.key`);
-  assert.equal(seen.env.NOTIFY_SPOOL, `${H}/spool/alerts-base-sepolia.jsonl`); assert.equal(seen.env.TELEGRAM_CONFIG, "/nonexistent");
+  assert.equal(seen.env.NOTIFY_SPOOL, `${H}/spool/alerts.jsonl`); assert.equal(seen.env.TELEGRAM_CONFIG, "/nonexistent");
   assert.ok(!Object.values(seen.env).some((v) => String(v).includes("very-secret")));
   assert.match(logText(), /talking to <rpc>/); assert.ok(!logText().includes("very-secret"));
   const sysrun = fs.readFileSync(path.join(S, "sysrun-args"), "utf8").split("\n");
@@ -93,27 +100,31 @@ test("publish (EVM): only the configured stable vault's checked files go to the 
   assert.match(logText(), /refused/);
 });
 
-test("its alerts come from its own spool, with root's keys by kind; the Solana keeper's spool is left alone", () => {
+test("its alerts come from its own spool, with root's keys by kind", () => {
   const a = alerts().filter((x) => !/held back/.test(x.title));
   assert.equal(a.length, 2, JSON.stringify(a));
   assert.equal(a[0].key, "vaultkeeper:base-sepolia-TSLA-missed"); assert.match(a[0].body, /https\[:\]\/\/evil/);
   assert.equal(a[1].key, "vaultkeeper:base-sepolia-all-keeper-eth");
-  assert.equal(fs.statSync(`${H}/spool/alerts-base-sepolia.jsonl`).size, 0);
-  assert.match(fs.readFileSync(`${H}/spool/alerts.jsonl`, "utf8"), /Solana keeper's spool/);
+  assert.equal(fs.statSync(`${H}/spool/alerts.jsonl`).size, 0);
 });
 
-test("the two chains' keepers never run at once: a run waits for the shared keeper-user lock", async () => {
-  const ulock = path.join(S, "vaultkeeper-user.lock");
-  const h = spawn("bash", ["-c", `exec 8>'${ulock}'; flock 8; exec sleep 3`], { stdio: "ignore" }); holders.push(h);
-  await new Promise((r) => setTimeout(r, 300));
-  fs.rmSync(path.join(S, "keeper-seen.json"));
-  const t = Date.now(); const r = run();
-  assert.equal(r.status, 0, logText());
-  assert.ok(Date.now() - t >= 2000, "it did not wait for the other chain's keeper");
-  assert.ok(fs.existsSync(path.join(S, "keeper-seen.json")));
+test("a keeper that dies before recording anything is still heard: killed by its timeout at once, a non-zero exit after 3 runs in a row", () => {
+  fs.rmSync(path.join(S, "alerts.bin"), { force: true });
+  fs.writeFileSync(path.join(S, "fake-exit"), "124");
+  run();
+  assert.ok(alerts().some((x) => /killed by its timeout/.test(x.title) && x.key === "vaultkeeper:base-sepolia-wrapper-killed"), JSON.stringify(alerts().map((x) => x.title)));
+  fs.rmSync(path.join(S, "alerts.bin"), { force: true });
+  fs.writeFileSync(path.join(S, "fake-exit"), "1");
+  run();
+  assert.ok(!alerts().some((x) => /runs in a row/.test(x.title)), "not before 3");
+  run();
+  assert.ok(alerts().some((x) => /failed 3 runs in a row/.test(x.title)), JSON.stringify(alerts().map((x) => x.title)));
+  fs.rmSync(path.join(S, "fake-exit"));
+  run();
+  assert.equal(fs.readFileSync(path.join(OUT, "keeper-fails"), "utf8").trim(), "0", "a good run resets the count");
 });
 
-test("a wrapper that cannot run the keeper says so (exit 2): a missing key, the seed key in the keeper's reach", () => {
+test("a wrapper that cannot run the keeper says so (exit 2): a missing key, the seed key or a Solana key in the keeper's reach", () => {
   fs.rmSync(path.join(S, "alerts.bin"), { force: true });
   fs.renameSync(`${H}/keys/base-vault-desk.key`, `${H}/keys/base-vault-desk.key.off`);
   let r = run();
@@ -124,4 +135,8 @@ test("a wrapper that cannot run the keeper says so (exit 2): a missing key, the 
   r = run();
   fs.rmSync(`${H}/keys/base-vault-seed.key`);
   assert.equal(r.status, 2); assert.match(logText(), /base-vault-seed\.key must not be there/);
+  fs.writeFileSync(`${H}/keys/vault-desk.json`, "x");
+  r = run();
+  fs.rmSync(`${H}/keys/vault-desk.json`);
+  assert.equal(r.status, 2); assert.match(logText(), /vault-desk\.json must not be there/);
 });

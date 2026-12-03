@@ -21,8 +21,8 @@ Nothing here prints a key or the RPC URL. Exit 0 always (a publishing problem al
 Usage: python3 -I solana-vault-publish.py --home H --net devnet --out DIR --config FILE --site user@host --key FILE
        [--site-dir data] [--scp scp] [--ssh ssh] [--notify /root/stocklana/tg-notify.sh] [--timeout 10]
 
-The Base keeper (scripts/base-vault-keeper-cron.sh, server/evm-vault) is published by the same code with
-`--kind evm --net base-sepolia --chain base-sepolia --spool alerts-base-sepolia.jsonl --config <app>/server/evm/chains.json`:
+The Base keeper (scripts/base-vault-keeper-cron.sh, server/evm-vault; its own user and home) is published by the same
+code with `--kind evm --net base-sepolia --chain base-sepolia --config <app>/server/evm/chains.json`:
 its files are one set for the chain, in a directory named by the chain's stable vault (chains.json `stableVault`; the
 only directory taken), and each file must name that vault (`stable`: the address, or an object whose `vault` is it).
 """
@@ -35,7 +35,7 @@ CTRL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 SPOOL_MAX, ALERTS_PER_RUN, ALERTS_PER_HOUR = 256 * 1024, 3, 10
 # the keeper's own alert kinds (server/solana-vault: notify keys `<net>:vault-<category>-<chain>-…`)
 CATEGORIES = ["deadline-gap", "deadline", "desk-faucet", "desk-noprice", "failing", "gapfail", "gaprun", "insolvent", "keeper-sol", "keeper-eth",
-              "missed", "nogap", "push-ok", "push", "startup", "stray", "stuck", "turnover"]
+              "missed", "nogap", "push-ok", "push", "sessions", "startup", "stray", "stuck", "turnover"]
 
 
 def log(*a):

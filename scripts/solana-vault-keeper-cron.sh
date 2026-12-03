@@ -21,16 +21,12 @@
 # CPU limits (systemd-run; prlimit when there is no systemd), and anything of the keeper user still alive after the
 # run is killed; a lock held for more than 3 runs alerts instead of "skipping" quietly; the desk's top-ups are done
 # here, as root, with the faucet key the keeper user no longer holds (server/solana-vault/desk-restock.mjs).
-# Since the Base keeper runs as the same user (scripts/base-vault-keeper-cron.sh), both wrappers hold one shared lock
-# (vaultkeeper-user.lock, next to this wrapper's own) from starting their keeper to killing what that user left behind:
-# one chain's clean-up must never kill the other chain's keeper mid-run. A run waits up to 110 s for it.
 set -uo pipefail
 NET=devnet CHAIN=solana-devnet
 U=${KEEPER_USER:-vaultkeeper} H=${KEEPER_HOME:-/srv/vault-keeper}
 NODE=${KEEPER_NODE:-/opt/node22/bin/node}
 LOG=${KEEPER_LOG:-/root/stocklana/logs/vault-keeper-solana-devnet.log}
 LOCK=${KEEPER_LOCK:-/root/stocklana/locks/vault-keeper-solana-devnet.lock}
-ULOCK=${USER_LOCK:-$(dirname "$LOCK")/vaultkeeper-user.lock}
 OUT=${PUBLISH_DIR:-/root/stocklana/vault-publish}
 PUB=${PUBLISH_PY:-$(dirname "$(readlink -f "$0")")/solana-vault-publish.py}
 RUNUSER=${RUNUSER_BIN:-/usr/sbin/runuser} SYSRUN=${SYSTEMD_RUN_BIN:-/usr/bin/systemd-run} PKILL=${PKILL_BIN:-/usr/bin/pkill}
@@ -62,10 +58,7 @@ for f in vault-keeper.json vault-desk.json devnet-rpc; do [ -s "$H/keys/$f" ] ||
 [ -f "$PUB" ] || refuse "no $PUB next to the wrapper"
 RPC=$(grep -o 'https\?://[^ ]*' "$H/keys/devnet-rpc" 2>/dev/null | head -1)
 cd "$H/app" || refuse "cannot enter $H/app"
-# 1. the keeper, as $U, in an empty environment, without the locks' fds; its output is cut at 2 MB a run — while this
-#    wrapper holds the keeper user for itself (the other chain's wrapper waits)
-exec 8>"$ULOCK"
-if ! flock -w 110 8; then say "the keeper user is busy with the other chain's keeper for 110 s; skipped"; exit 0; fi
+# 1. the keeper, as $U, in an empty environment, without the lock's fd; its output is cut at 2 MB a run
 KEEPER=(/usr/bin/timeout -k 5 125 /usr/bin/prlimit --nproc=256 --nofile=1024 --fsize=67108864 --core=0 --
   /usr/bin/env -i HOME="$H" PATH=/usr/bin:/bin LANG=C.UTF-8
   SOLANA_PERP_NET=$NET CLUSTER=$NET CLUSTER_RPC_FILE="$H/keys/devnet-rpc" DATA_DIR="$H/data"
@@ -73,14 +66,13 @@ KEEPER=(/usr/bin/timeout -k 5 125 /usr/bin/prlimit --nproc=256 --nofile=1024 --f
   NOTIFY_SPOOL="$H/spool/alerts.jsonl" NOTIFY_STATE="$H/data/notify-state.json" TELEGRAM_CONFIG=/nonexistent VAULT_RUN_DEADLINE_SECS=100
   "$NODE" "$H/app/server/solana-vault/keeper.mjs")
 if [ -d /run/systemd/system ] && [ -x "$SYSRUN" ] || [ -n "${SYSTEMD_RUN_BIN:-}" ]; then
-  /usr/bin/env -i PATH=/usr/bin:/bin "$SYSRUN" --quiet --scope --collect --uid="$U" --gid="$U" -p MemoryMax=768M -p TasksMax=96 -p CPUQuota=100% -- "${KEEPER[@]}" 8>&- 9>&- 2>&1
+  /usr/bin/env -i PATH=/usr/bin:/bin "$SYSRUN" --quiet --scope --collect --uid="$U" --gid="$U" -p MemoryMax=768M -p TasksMax=96 -p CPUQuota=100% -- "${KEEPER[@]}" 9>&- 2>&1
 else
-  /usr/bin/env -i PATH=/usr/bin:/bin "$RUNUSER" -u "$U" -- "${KEEPER[@]}" 8>&- 9>&- 2>&1
+  /usr/bin/env -i PATH=/usr/bin:/bin "$RUNUSER" -u "$U" -- "${KEEPER[@]}" 9>&- 2>&1
 fi | head -c 2000000 | while IFS= read -r l; do if [ -n "$RPC" ]; then printf '%s\n' "${l//"$RPC"/<rpc>}"; else printf '%s\n' "$l"; fi; done
 rc=${PIPESTATUS[0]}
 # nothing of the keeper user outlives its run (a detached child, a second process)
 if "$PKILL" -KILL -u "$U" >/dev/null 2>&1; then say "killed what the keeper user had left running"; alert "the keeper left processes behind" "They were killed after its run; a keeper that leaves processes is not behaving as written." leftover; fi
-exec 8>&-   # the keeper user is free for the other chain's wrapper
 # 2. as root: the desk's top-ups (the faucet key stays here), then what the keeper wrote goes to the site and its
 #    alerts to Telegram — after its run, never inside its gap work
 /usr/bin/env -i PATH=/usr/bin:/bin HOME=/root SOLANA_PERP_NET=$NET CLUSTER=$NET CLUSTER_RPC_FILE="$ROOT_RPC" FAUCET_KEYPAIR="$D/faucet.json" VAULT_DESK_KEY_FILE="$D/vault-desk.json" \
