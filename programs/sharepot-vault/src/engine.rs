@@ -365,6 +365,21 @@ pub struct Closed {
     pub days: u8,
 }
 
+/// The vault's books as (assets, liabilities) in USDC raw at `value`, with its stock `tokens` (held + perp) netted
+/// against members' pending stock in tokens before the single conversion: assets − liabilities = usdc +
+/// usd(tokens − pending_stock) − owed − pending_usdc, rounded down (`up` = false: the NAV exits are paid at) or up
+/// (`up` = true: the NAV entries are priced at) — rounding never pays the person being paid.
+pub fn net_books(v: &Vault, usdc: u128, tokens: u128, value: u64, up: bool) -> Result<(u128, u128)> {
+    let owe = add(v.owed_usdc as u128, v.pending_usdc as u128)?;
+    let ps = v.pending_stock as u128;
+    if tokens >= ps {
+        Ok((add(usdc, usd(v, tokens - ps, value, up)?)?, owe))
+    } else {
+        // more pending stock than the vault holds (only after an issuer took stock out): a liability in tokens
+        Ok((usdc, add(owe, usd(v, ps - tokens, value, !up)?)?))
+    }
+}
+
 /// Prices every open day ≤ s.day at the latest settled close `s`. `vdays` must be exactly those days' accounts.
 /// NAV is taken twice from the same books: rounded down (`nav`, for exits) and up (`nav_hi`, for entries), so
 /// rounding never pays anyone more than their share. The token balances count only up to the ledgers (a gift into
@@ -406,11 +421,11 @@ pub fn close_day(
     let (tok_lo, tok_hi) = pos_tokens(v, pool, pos, authority)?;
     let usdc = usdc_held(v, usdc_balance) as u128;
     let stock = stock_held(v, stock_balance) as u128;
-    let a_lo = add(usdc, usd(v, add(stock, tok_lo)?, val, false)?)?;
-    let a_hi = add(usdc, usd(v, add(stock, tok_hi)?, val, true)?)?;
-    let owed = v.owed_usdc as u128;
-    let l_lo = add(owed, add(v.pending_usdc as u128, usd(v, v.pending_stock as u128, val, false)?)?)?;
-    let l_hi = add(owed, add(v.pending_usdc as u128, usd(v, v.pending_stock as u128, val, true)?)?)?;
+    // members' pending stock is netted against the vault's stock in TOKENS, then converted once: converting the
+    // two sides separately (held down, pending up) made a vault whose only stock is pending worth −1 raw unit at
+    // any value where that stock is not a whole number of USDC raw units → Insolvent at its first close
+    let (a_lo, l_hi) = net_books(v, usdc, add(stock, tok_lo)?, val, false)?;
+    let (a_hi, l_lo) = net_books(v, usdc, add(stock, tok_hi)?, val, true)?;
     require!(a_lo >= l_hi, VaultError::Insolvent);
     let nav = a_lo - l_hi;
     let nav_hi = a_hi.saturating_sub(l_lo).max(nav);
@@ -737,8 +752,7 @@ pub fn nav_now(
             }
         }
     }
-    let assets = add(usdc_held(v, usdc_balance) as u128, usd(v, stock, lv, false)?)?;
-    let owe = add(add(v.owed_usdc as u128, v.pending_usdc as u128)?, usd(v, v.pending_stock as u128, lv, true)?)?;
+    let (assets, owe) = net_books(v, usdc_held(v, usdc_balance) as u128, stock, lv, false)?;
     Ok(assets.saturating_sub(owe))
 }
 

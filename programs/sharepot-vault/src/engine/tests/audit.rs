@@ -1356,3 +1356,89 @@ fn r3_the_flow_allowance_never_exceeds_the_vault() {
     w.sell(KEEPER, 10 * TOK, 400 * USD).unwrap();
     assert_err!(w.buy(KEEPER, 2 * USD, w.tok_for(2 * USD) + 1), TurnoverCap);
 }
+
+// ======================================================== live fix (2026-12-03): pending stock off by one
+// Found by the Base port's invariant run: close_day converted the vault's stock down and members' pending stock up,
+// separately, so a vault whose only stock is pending came out at NAV −1 raw unit whenever that stock is not a whole
+// number of USDC raw units → Insolvent at its first close (or after everyone left), every pending request stuck.
+// Tests marked [r3-api] use only what the World offered after round 3, so they also run (and fail) before the fix.
+
+/// The devnet SPY value: 1 SPYx (1e8 raw) is worth 744,573,753.3 USDC raw units.
+const LIVE_VALUE: u64 = 74_457_375_330;
+
+fn live_world() -> World {
+    let mut w = World::new(KIND_STOCK, 0, 0);
+    w.at_member(1);
+    w.settle(1, LIVE_VALUE);
+    w
+}
+
+// [r3-api]
+/// A new stock vault whose only asset is 1 SPYx deposited (pending) prices it at its first close; then, with that
+/// SPYx its own and 1 more pending, NAV is the floor and the entries' NAV the ceiling of 744,573,753.3, and the
+/// turnover base is the same floor.
+#[test]
+fn live_a_vault_holding_only_pending_stock_prices_at_its_first_close() {
+    let mut w = live_world();
+    w.at_member(2);
+    w.dep(ALICE, 0, TOK).unwrap();
+    w.settle(2, LIVE_VALUE);
+    let r = w.close();
+    println!("live: first close of a vault holding only 1 pending SPYx at {LIVE_VALUE} -> {:?}", r.as_ref().map(|c| (c.nav, c.nav_hi)));
+    r.unwrap();
+    assert_eq!(w.shares_of(ALICE), 744_573_753 * INITIAL_SHARES);
+    assert_eq!(w.v.last_nav, 744_573_753);
+    w.at_member(3);
+    w.dep(BOB, 0, TOK).unwrap(); // pending, next to alice's own SPYx
+    assert_eq!(w.nav_now(), 744_573_753); // own stock 1 SPYx, the pending one netted out in tokens
+    w.settle(3, LIVE_VALUE);
+    let c = w.close().unwrap();
+    assert_eq!((c.nav, c.nav_hi), (744_573_753, 744_573_754)); // exits at the floor, entries at the ceiling
+    assert_eq!(w.v.last_nav, 2 * 744_573_753);
+    w.check();
+}
+
+// [r3-api]
+/// Everyone left (the vault is empty again), then the next member deposits only stock: its close must not be
+/// Insolvent either.
+#[test]
+fn live_everyone_left_then_a_stock_only_deposit() {
+    let mut w = live_world();
+    w.at_member(2);
+    w.dep(ALICE, 1_000 * USD, 0).unwrap();
+    w.settle(2, LIVE_VALUE);
+    w.close().unwrap();
+    w.at_member(3);
+    let sh = w.shares_of(ALICE);
+    w.wd(ALICE, sh).unwrap();
+    w.settle(3, LIVE_VALUE);
+    w.close().unwrap();
+    assert_eq!(w.claim(ALICE).unwrap(), 1_000 * USD);
+    assert_eq!((w.v.total_shares, w.usdc, w.stock), (0, 0, 0));
+    w.at_member(4);
+    w.dep(BOB, 0, TOK).unwrap();
+    w.settle(4, LIVE_VALUE);
+    let r = w.close();
+    println!("live: after everyone left, a 1 SPYx-only deposit's close -> {:?}", r.as_ref().map(|c| c.nav));
+    r.unwrap();
+    assert_eq!(w.shares_of(BOB), 744_573_753 * INITIAL_SHARES);
+    w.check();
+}
+
+/// Less stock in the account than members have pending (only after an issuer took some out with its permanent
+/// delegate): the shortfall in tokens is a liability, rounded against the person being paid both ways.
+#[test]
+fn live_more_pending_stock_than_held_is_a_liability_in_tokens() {
+    let mut w = live_world();
+    w.at_member(2);
+    w.dep(ALICE, 1_000 * USD, 0).unwrap();
+    w.settle(2, LIVE_VALUE);
+    w.close().unwrap();
+    w.at_member(3);
+    w.dep(BOB, 0, TOK).unwrap();
+    w.stock -= TOK / 2; // the issuer burns half a SPYx from the vault's account
+    w.settle(3, LIVE_VALUE);
+    let c = w.close().unwrap();
+    // 0.5 SPYx short = 372,286,876.65 USDC raw: NAV = $1,000 − ceil(that), the entries' NAV = $1,000 − floor(that)
+    assert_eq!((c.nav, c.nav_hi), (1_000 * USD as u128 - 372_286_877, 1_000 * USD as u128 - 372_286_876));
+}

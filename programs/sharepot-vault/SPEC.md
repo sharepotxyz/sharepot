@@ -120,9 +120,11 @@ Anyone:
     `tier.shares > 0`, else 0; plus, if the vault's tier is the hedge tier (stable vault), Authority is
     `pool.treasury` and `pool.fee_gen == tier.gen`, the waiting `pool.fee_shares` (counted as shares of the same
     tier; they are the vault's once swept)
-  - `assets = usdc_held + usd(stock_held + pos_tokens) − owed_usdc` (the books, never raw balances)
-  - `nav = assets − (pending_usdc + usd(pending_stock))` — value of the current `total_shares`; computed twice from
-    the same balances: `nav` with assets rounded down and pending rounded up, `nav_hi` the other way round
+  - `nav = usdc_held + usd(stock_held + pos_tokens − pending_stock) − owed_usdc − pending_usdc` (the books, never raw
+    balances; members' pending stock netted against the vault's stock in tokens, then converted once) — value of
+    the current `total_shares`; computed twice from the same balances: `nav` rounded down, `nav_hi` rounded up (if
+    the vault holds less stock than is pending, the token shortfall is a liability, converted up for `nav` and down
+    for `nav_hi`)
   - `Insolvent` (nothing changes) if `nav < 0`, **also when `total_shares == 0`**, or if `total_shares > 0` and
     (`nav == 0` or `total_shares / nav > MAX_SHARES_PER_UNIT = 1e18`, a share price 1e12 below the start). The
     admin's way out is a USDC top-up into `usdc_account`.
@@ -395,3 +397,18 @@ Third audit round (2026-12-03, `fix-review/round3.md`):
     the others (r3_draining_while_the_cycling_money_is_in_costs_the_attacker_too: alice 83.1 % after 10 days with an
     attacker as big as the vault depositing every other day). Capping the allowance at a fraction of the existing
     members' NAV would bound that too, at the cost of trading big deposits over several days.
+
+Live fix (2026-12-03, found by the Base port's invariant run):
+
+25. **Members' pending stock is netted against the vault's stock in tokens before the one conversion** (close_day and
+    the turnover base `nav_now`): converting the vault's stock down and the pending stock up, separately, made a
+    vault whose only stock is members' pending deposits worth −1 raw USDC unit whenever that stock is not a whole
+    number of raw units (1 SPYx at the devnet value 74457375330 is 744,573,753.3) → `Insolvent` at its first close,
+    or at the first close after everyone left, with every pending request stuck until a top-up. Now
+    `nav = usdc_held + usd(stock_held + pos_tokens − pending_stock, down) − owed − pending_usdc` and `nav_hi` the same
+    rounded up; a token shortfall (more pending than held, only after an issuer took stock out) is a liability
+    converted up for `nav`, down for `nav_hi`. `nav` moves up and `nav_hi` down by at most one raw unit against the
+    old formula, both still on the safe side of the exact NAV. The deposit cap's estimate of pending stock and the
+    1x guard (own stock in tokens) have no such off-by-one (the cap only compares, the guard nets in tokens already).
+    Tests: live_a_vault_holding_only_pending_stock_prices_at_its_first_close, live_everyone_left_then_a_stock_only_deposit,
+    live_more_pending_stock_than_held_is_a_liability_in_tokens (the same fix as the Base port's M32).
