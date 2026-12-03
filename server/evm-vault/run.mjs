@@ -49,10 +49,11 @@ import { firstLine, withRetry } from "../retry.mjs";
 import { notify, notifyFlush } from "../notify.mjs";
 import * as V from "./vchain.mjs";
 import { STABLE_VAULT, USDC, VAULT_POOLS, VAULTS_ON, stockVaultAbi, stableVaultAbi } from "./vchain.mjs";
-import { openDesk, authorize, ensureApproval, deskPays, deskCan, watchNoPrice, clearNoPrice } from "./desk.mjs";
+import { openDesk, authorize, allowanceOf, deskPays, deskCan, watchNoPrice, clearNoPrice } from "./desk.mjs";
 import { liveOf } from "./live.mjs";
 import { updateIndex, lastIndex } from "./queue.mjs";
 import { parseConfig } from "./config.mjs";
+import * as ST from "./status.mjs";
 import { pushFiles, pushTarget } from "../solana-vault/push.mjs";
 import * as K from "./strategy.mjs";
 
@@ -78,7 +79,7 @@ const chainNow = async () => Number((await withRetry(() => publicClient.getBlock
 export const dataDir = (dataRoot) => { const d = path.join(dataRoot, "perp", CHAIN_KEY, low(STABLE_VAULT)); fs.mkdirSync(d, { recursive: true }); return d; };
 
 // ---------------------------------------------------------------- time budgets (as the Solana keeper's)
-const RUN = { startedAt: Date.now(), deadlineSecs: 100, dataRoot: null, gap: false, gapPools: [], step: "starting", inflight: null, sends: 0 };
+const RUN = { startedAt: Date.now(), deadlineSecs: 100, dataRoot: null, gap: false, gapPools: [], step: "starting", inflight: null, sends: 0, stuck: [], inflightError: null, insolvent: new Set(), sessions: null, statusWritten: false };
 export const runState = RUN;
 /** Runs `fn(b)` for at most `secs` (and never past the run's own deadline, less 5 s); b.check() — called before every
  *  send — refuses to start a send once the budget is spent. */
@@ -95,41 +96,76 @@ export async function within(label, secs, fn) {
   finally { clearTimeout(t); }
 }
 
-// ---------------------------------------------------------------- sends that may still land (R-13, EVM: by nonce)
-// A transaction is written down (hash, sender, nonce) the moment it is out. The next run looks each one up: mined →
-// done with; its sender's mined nonce past it → it can never land (another took its nonce); else it may still land and
-// that SENDER sends nothing more this run (its next transaction would queue behind it anyway). Past 15 min: an alert.
+// ---------------------------------------------------------------- sends that may still land (R-13; audit 2026-12-03 R16)
+// Every transaction is written down (hash, sender, nonce, fees) after it is signed and BEFORE it is broadcast (a record
+// that cannot be written stops the send). Each run looks the records up, per sender and nonce: one of them mined, or the
+// sender's mined nonce past it → done with; else it may still land and that SENDER sends nothing more this run — until
+// it has been unmined for VAULT_INFLIGHT_SECS: then it is replaced at the same nonce by a cancel (a 0-ETH transfer to
+// itself, fees 30 % over the stuck one's and over what the chain asks now), with an alert; the next run recomputes from
+// the chain and sends again what is still needed. A cancel stuck as long is bumped again. A node that drops a
+// transaction (mempool eviction, a restart, fees that rose) therefore costs one expiry, never the keeper for good.
 const inflightFile = (dataRoot) => path.join(dataDir(dataRoot), "vault-inflight.json");
-function saveInflight(rec) { try { writeAtomic(rec.file, JSON.stringify(rec.list)); } catch {} }
-export async function inflightCheck(dataRoot) {
+/** Writes the records (atomic); throws when it cannot (the send that needed it does not go out). */
+function saveInflight(rec) { writeAtomic(rec.file, JSON.stringify(rec.list)); }
+const isRec = (x) => x && /^0x[0-9a-f]{64}$/i.test(x.hash) && /^0x[0-9a-fA-F]{40}$/.test(x.from) && Number.isInteger(x.nonce) && Number.isFinite(x.at);
+/** The records' state at the start of a run (see above). `wallets` = the keeper's and the desk's (they replace their
+ *  own stuck transactions). Returns the busy senders (lower-case); RUN.stuck lists what was replaced or is stuck. */
+export async function inflightCheck(dataRoot, wallets = []) {
   const rec = { file: inflightFile(dataRoot), list: [] };
-  try { const l = JSON.parse(fs.readFileSync(rec.file, "utf8")); if (Array.isArray(l)) rec.list = l.filter((x) => x && /^0x[0-9a-f]{64}$/i.test(x.hash) && /^0x[0-9a-fA-F]{40}$/.test(x.from) && Number.isInteger(x.nonce)); } catch {}
-  const busy = new Set(), keep = [];
-  for (const x of rec.list) {
-    let done = false;
+  try { const l = JSON.parse(fs.readFileSync(rec.file, "utf8")); if (Array.isArray(l)) rec.list = l.filter(isRec); } catch {}
+  const mine = new Map(wallets.filter((w) => w?.account).map((w) => [low(w.address), w]));
+  const groups = new Map();
+  for (const x of rec.list) { const k = `${low(x.from)}:${x.nonce}`; if (!groups.has(k)) groups.set(k, []); groups.get(k).push(x); }
+  const busy = new Set(), keep = [], stuck = [];
+  for (const xs of groups.values()) {
+    const x0 = xs[0], from = low(x0.from);
+    let done = false, known = true;
     try {
-      const r = await publicClient.getTransactionReceipt({ hash: x.hash }).catch(() => null);
-      if (r) done = true;
-      else if ((await publicClient.getTransactionCount({ address: x.from, blockTag: "latest" })) > x.nonce) done = true;
-    } catch {}
+      for (const x of xs) if (await publicClient.getTransactionReceipt({ hash: x.hash }).catch(() => null)) done = true;
+      if (!done && (await publicClient.getTransactionCount({ address: x0.from, blockTag: "latest" })) > x0.nonce) done = true;
+    } catch { known = false; }   // the chain could not be read: it may still land
     if (done) continue;
-    keep.push(x); busy.add(low(x.from));
-    if (wallNow() - x.at > 900) notify(`${title()}: a transaction has been unmined for ${Math.round((wallNow() - x.at) / 60)} min`, `${x.hash} from ${x.from} (nonce ${x.nonce}). That sender sends nothing more until it is mined or replaced. ${LOG_HINT}`, `vault-stuck-${CHAIN_KEY}-${x.hash.slice(0, 10)}`, 360);
+    keep.push(...xs); busy.add(from);
+    const last = xs.reduce((a, x) => (x.at > a.at ? x : a)), age = wallNow() - last.at;
+    if (!known || age < CFG.inflightSecs) continue;
+    const w = mine.get(from), what = `${last.label ?? "a transaction"} ${last.hash} from ${x0.from} (nonce ${x0.nonce})`;
+    stuck.push({ from: x0.from, nonce: x0.nonce, ageSecs: age, label: last.label ?? null });
+    if (!w) { notify(`${title()}: a transaction of an unknown sender has been unmined for ${Math.round(age / 60)} min`, `${what}: not the keeper's or the desk's key now, so it is not replaced. ${LOG_HINT}`, `vault-stuck-${CHAIN_KEY}-${x0.from.slice(0, 10)}-${x0.nonce}`, 360); continue; }
+    try {
+      const h = await V.replaceStuck(w, last, { onSigned: (e) => { const n = { ...e, from: w.address, at: wallNow(), replaces: last.hash }; keep.push(n); rec.list = keep; saveInflight(rec); } });
+      log(null, `replaced the stuck ${what} with a cancel at the same nonce (${h})`);
+      notify(`${title()}: a transaction was unmined for ${Math.round(age / 60)} min: replaced`, `${what} was not mined within ${CFG.inflightSecs} s (dropped by the node, or its fee too low). It was replaced at the same nonce by a cancel with fees 30 % higher (${h}); the next run sends again what is still needed. If this repeats, look at the node and the fees. ${LOG_HINT}`, `vault-stuck-${CHAIN_KEY}-${from.slice(0, 10)}-${x0.nonce}`, 30);
+    } catch (e) {
+      notify(`${title()}: a stuck transaction could not be replaced`, `${what}, unmined for ${Math.round(age / 60)} min: the cancel at the same nonce failed (${noUrl(e)}). Nothing more is sent from that key until it is mined or replaced. ${LOG_HINT}`, `vault-stuck-${CHAIN_KEY}-${from.slice(0, 10)}-${x0.nonce}-fail`, 60);
+    }
   }
-  rec.list = keep; saveInflight(rec);
-  RUN.inflight = rec;
+  rec.list = keep;
+  try { saveInflight(rec); } catch (e) { RUN.inflightError = noUrl(e); }
+  RUN.inflight = rec; RUN.stuck = stuck;
   return busy;
 }
 async function ksend(b, wallet, address, abi, fn, args) {
   b?.check();
   if (RUN.busy?.has(low(wallet.address))) throw new Error(`${fn}: a transaction of ${wallet.address} from the last run may still land (it waits rather than send twice)`);
+  if (RUN.inflightError) throw new Error(`${fn}: the in-flight record cannot be written (${RUN.inflightError}): nothing is sent unrecorded`);
   RUN.sends++;
   const rec = RUN.inflight;
   let entry = null;
-  const drop = () => { if (rec && entry) { rec.list = rec.list.filter((x) => x !== entry); saveInflight(rec); } };
-  const onHash = (hash, nonce) => { if (rec) { entry = { hash, from: wallet.address, nonce, at: wallNow() }; rec.list.push(entry); saveInflight(rec); } };
-  try { const h = await io.send(wallet, address, abi, fn, args, { onHash }); drop(); return h; }
-  catch (e) { if (!entry || e.refused || /reverted in/.test(String(e?.message))) drop(); throw e; }
+  const drop = () => { if (rec && entry) { rec.list = rec.list.filter((x) => x !== entry); try { saveInflight(rec); } catch (e) { RUN.inflightError = noUrl(e); } } };
+  const onSigned = (e) => {
+    if (!rec) return;
+    entry = { ...e, from: wallet.address, at: wallNow() };
+    rec.list.push(entry);
+    try { saveInflight(rec); } catch (err) { rec.list = rec.list.filter((x) => x !== entry); entry = null; RUN.inflightError = noUrl(err); throw err; }
+  };
+  try { const h = await io.send(wallet, address, abi, fn, args, { onSigned, beforeSend: () => b?.check() }); drop(); return h; }
+  catch (e) { if (!entry || e.refused || e.rejected || e.mined) drop(); throw e; }
+}
+/** The desk allows `spender` exactly `need` of `token` before a trade that pulls it (never an open-ended approval:
+ *  audit 2026-12-03 AU12), through ksend like any send. */
+async function approveExact(b, desk, token, spender, need) {
+  if ((await allowanceOf(token, desk.address, spender)) === need) return null;
+  return ksend(b, desk, token, V.tokenAbi, "approve", [spender, need]);
 }
 
 // ---------------------------------------------------------------- state
@@ -138,6 +174,7 @@ function epochCache(pool) {
   const m = new Map();
   const one = async (d) => { if (!m.has(d)) for (const [k, v] of await V.readEpochs(pool, [d])) m.set(k, v); return m.get(d); };
   one.many = async (ds) => { const miss = ds.filter((d) => d > 0 && !m.has(d)); if (miss.length) for (const [k, v] of await V.readEpochs(pool, miss)) m.set(k, v); return ds.map((d) => m.get(d)); };
+  one.peek = (d) => m.get(d);
   return one;
 }
 /** Everything a step decides from, read fresh: per pool its state and its stock vault, the stable vault (each { error }
@@ -149,7 +186,9 @@ export async function snapshot() {
     const P = { pool, ep: epochCache(pool) };
     try { P.st = await V.readPool(pool); } catch (e) { P.error = noUrl(e); failed.push(`${pool.symbol} pool read: ${P.error}`); return P; }
     try { P.stock = await V.readStockVault(pool.stockVault, pool); } catch (e) { P.stock = { error: noUrl(e) }; failed.push(`${pool.symbol} stock vault read: ${P.stock.error}`); }
-    await P.ep.many(range(Math.max(1, P.st.lastSettled - 3), Math.min(P.st.lastScheduled, P.st.lastSettled + 6)));
+    // one pool's days that cannot be read stop that pool only, never the others (audit 2026-12-03 R22)
+    try { await P.ep.many(range(Math.max(1, P.st.lastSettled - 3), Math.min(P.st.lastScheduled, P.st.lastSettled + 6))); }
+    catch (e) { P.error = noUrl(e); failed.push(`${pool.symbol} days read: ${P.error}`); }
     return P;
   }));
   let stable;
@@ -253,6 +292,7 @@ export async function closeStock(S, slot, keeper, b) {
   if (v.exits.length) return `close waits: ${v.exits.length} exit(s) to bring home`;
   const n = K.navAtCloseStock({ usdcHeld: v.usdcHeld, stockHeld: v.stockHeld, tokLo: v.position.tokLo, tokHi: v.position.tokHi, pendingUsdc: v.pendingUsdc, pendingStock: v.pendingStock, owedUsdc: v.owedUsdc, value: st.lastValue, m: slot.m, totalShares: v.totalShares });
   if (n.insolvent) {
+    RUN.insolvent.add(`stock ${P.pool.symbol}`);
     notify(`${title(P.pool.symbol)}: the stock vault is INSOLVENT at day ${st.lastSettled}`, `${n.insolvent}: closeDay refuses; members' requests wait. The admin's way out is the vault's topUp (admin key, Tokyo): USDC sent to ${v.address} any other way is ignored by its books.`, `vault-insolvent-${CHAIN_KEY}-${P.pool.symbol}-stock`, 360);
     return `insolvent (${n.insolvent}): close refused, alert sent`;
   }
@@ -275,6 +315,7 @@ export async function closeStable(S, keeper, b) {
   }
   const n = K.navAtCloseStable({ usdcHeld: v.usdcHeld, pools: parts, pendingUsdc: v.pendingUsdc, owedUsdc: v.owedUsdc, totalShares: v.totalShares });
   if (n.insolvent) {
+    RUN.insolvent.add("stable");
     notify(`${title()}: the stable vault is INSOLVENT at the ${new Date(cc.S * 1000).toISOString()} close`, `${n.insolvent}: closeSession refuses; members' requests wait. The admin's way out is the vault's topUp (admin key, Tokyo).`, `vault-insolvent-${CHAIN_KEY}-stable`, 360);
     return `insolvent (${n.insolvent}): close refused, alert sent`;
   }
@@ -310,7 +351,7 @@ async function sendTrade(slot, q, keeper, desk, b) {
   if (!K.withinBound(q, slot.m, st.lastValue)) throw new Error(`desk quote out of the contract's bound: ${JSON.stringify(strs(q))}`);
   await deskCan(desk, { usdc: USDC, stock: P.pool.token }, deskPays(q));
   const vault = slot.kind === STOCK ? slot.V.address : STABLE_VAULT;
-  const approve = (token, need) => ensureApproval(desk, token, vault, need, null).catch((e) => { throw new Error(`the desk's approval failed: ${noUrl(e)}`); });
+  const approve = (token, need) => approveExact(b, desk, token, vault, need).catch((e) => { throw new Error(`the desk's approval failed: ${noUrl(e)}`); });
   if (q.buy) await approve(P.pool.token, q.stock); else await approve(USDC, q.usdc);
   if (slot.kind === STABLE) {
     if (q.buy) throw new Error("the stable vault buys only with hedgeBuy");
@@ -485,7 +526,8 @@ export async function planAll(S, streaks, exits, { prices = null } = {}) {
   const rows = [];
   for (const P of S.pools) {
     if (P.error) continue;
-    const cur = await curDayOf(P, S.now);
+    let cur = null;
+    try { cur = await curDayOf(P, S.now); } catch (e) { log(P.pool.symbol, `no plan for this pool: its days cannot be read (${noUrl(e)})`); continue; }
     if (!cur) continue;
     const st = P.st, slots = slotsOf(S, P);
     const ds = range(st.lastSettled + 1, cur.day), triples = [];
@@ -673,7 +715,7 @@ export async function act(S, plan, keeper, desk, gapPools) {
               q = f.q;
               if (own0 > 0n) did.push(`${name}: put ${fmtTok(own0)} of its loose stock back into its hedge (${await ksend(b, keeper, STABLE_VAULT, stableVaultAbi, "perpEnter", [P.pool.address, own0])})`);
               await deskCan(desk, { usdc: USDC, stock: P.pool.token }, deskPays(q));
-              await ensureApproval(desk, P.pool.token, STABLE_VAULT, q.stock, null);
+              await approveExact(b, desk, P.pool.token, STABLE_VAULT, q.stock);
               const a = await authorize(keeper, "stable", STABLE_VAULT, "HedgeBuy", { pool: P.pool.address, usdcIn: q.usdc, stockOut: q.stock }, await chainNow(), CFG.authSecs);
               did.push(`${name}: hedgeBuy ${fmtTok(q.stock)} for ${fmtUsd(q.usdc)} at the live price (${pv.movePct >= 0 ? "+" : ""}${pv.movePct}% on the last close) straight into its hedge at day ${cur.day}'s close (${await ksend(b, desk, STABLE_VAULT, stableVaultAbi, "hedgeBuy", [P.pool.address, q.usdc, q.stock, a.nonce, a.deadline, a.sig])})`);
             } else {
@@ -729,6 +771,26 @@ function concludeGap(sym, rec, now) {
   return { current: null, last: c };
 }
 
+// ---------------------------------------------------------------- the stable vault's sessions waiting on a late pool
+/** The stable vault prices a session only once every listed pool has settled the same close; a pool that is late keeps
+ *  its sessions open, and with MAX_OPEN (4) keys open every member's deposit and withdrawal is refused
+ *  (TooManyOpenDays) — in every pool (audit 2026-12-03 reliability 清單外-1). Records RUN.sessions for the status and
+ *  alerts once the oldest open session is SESSION_LATE_SECS past its cutoff or 3 of the 4 slots are used, naming the
+ *  pools that have not settled the close the others have. */
+const MAX_OPEN = 4, SESSION_LATE_SECS = 12 * 3600;
+function sessionWatch(S) {
+  const v = S.stable, keys = [...v.openKeys].sort((a, b) => a - b), oldest = keys[0] ?? null;
+  const lastOf = S.pools.filter((P) => !P.error && v.pools.some((sp) => !sp.removed && low(sp.perp) === low(P.pool.address))).map((P) => {
+    const e = P.ep.peek?.(P.st.lastSettled); return { sym: P.pool.symbol, settled: e?.state === State.Settled, cutoff: e?.cutoff ?? 0 };
+  });
+  const latest = Math.max(0, ...lastOf.map((x) => x.cutoff));
+  const late = lastOf.filter((x) => !x.settled || x.cutoff < latest).map((x) => x.sym);
+  const lateSecs = oldest != null && oldest < S.now ? S.now - oldest : 0;
+  const blocked = keys.length >= MAX_OPEN - 1 || (oldest != null && !v.commonClose.ok && lateSecs >= SESSION_LATE_SECS);
+  RUN.sessions = { open: keys.length, max: MAX_OPEN, oldestKey: oldest, lateSecs, waitingFor: late, blocked };
+  if (blocked) notify(`${title()}: the stable vault's sessions are waiting on ${late.join(", ") || "a pool"}`, `${keys.length} of its ${MAX_OPEN} session slots are open (the oldest, ${oldest ? new Date(oldest * 1000).toISOString() : "?"}, ${Math.round(lateSecs / 3600)} h past its cutoff): a session is priced only once every pool has settled the same close, and ${late.length ? late.join(", ") + " has not" : "not every pool has"}. At ${MAX_OPEN} open, every member's deposit and withdrawal is refused in every pool. Get that pool's day settled (or skipped); removePool is the last resort and writes its assets off. ${LOG_HINT}`, `vault-sessions-${CHAIN_KEY}-${oldest}`, 360);
+}
+
 // ---------------------------------------------------------------- the run
 /** One run over the chain's vaults. Returns { failed: [lines], written: [file names] }. */
 export async function runVaults(keeper, desk, dataRoot, { dry = false } = {}) {
@@ -737,14 +799,22 @@ export async function runVaults(keeper, desk, dataRoot, { dry = false } = {}) {
   let S = await within("snapshot", 20, () => snapshot());
   R0.failed.push(...S.failed);
   if (!dry) {
+    // the keeper's key must be the vaults' keeper, never their admin: the admin key does not belong on the keeper's host
+    // (audit 2026-12-03 AU12); the desk's must be their desk
     const me = low(keeper.address), dk = low(desk.address);
     for (const v of [S.stable, ...S.pools.map((P) => P.stock)].filter(ok)) {
-      if (me !== low(v.keeper) && me !== low(v.admin)) throw new Error(`the keeper key ${keeper.address} is neither the keeper ${v.keeper} nor the admin of vault ${v.address}`);
-      if (dk !== low(v.desk)) throw new Error(`the desk key ${desk.address} is not the desk ${v.desk} of vault ${v.address}`);
+      if (me === low(v.admin) || dk === low(v.admin)) throw Object.assign(new Error(`the ${me === low(v.admin) ? "keeper" : "desk"} key is the admin of vault ${v.address}: the keeper's host must not hold the admin's key (set a keeper with configure(0, …))`), { startup: true });
+      if (me !== low(v.keeper)) throw Object.assign(new Error(`the keeper key ${keeper.address} is not the keeper ${v.keeper} of vault ${v.address}`), { startup: true });
+      if (dk !== low(v.desk)) throw Object.assign(new Error(`the desk key ${desk.address} is not the desk ${v.desk} of vault ${v.address}`), { startup: true });
     }
   }
   const curs = new Map();
-  for (const P of S.pools) if (!P.error) curs.set(P.pool.address, await within("current day", 10, () => curDayOf(P, S.now)));
+  for (const P of S.pools) {
+    if (P.error) continue;
+    try { curs.set(P.pool.address, await within("current day", 10, () => curDayOf(P, S.now))); }
+    catch (e) { P.error = noUrl(e); R0.failed.push(`${P.pool.symbol} current day: ${P.error}`); }
+  }
+  if (!dry && ok(S.stable)) sessionWatch(S);
   for (const P of S.pools) {
     if (P.error) continue;
     const lead = P.st.userLeadSecs;
@@ -753,7 +823,7 @@ export async function runVaults(keeper, desk, dataRoot, { dry = false } = {}) {
   const inGapOf = (P, now) => { const c = curs.get(P.pool.address), lead = P.st?.userLeadSecs ?? 0; return !!c && lead > CFG.gapMarginSecs && now >= c.cutoff - lead && now < c.cutoff - CFG.gapMarginSecs; };
   const gapPools = new Set(S.pools.filter((P) => !P.error && inGapOf(P, S.now)).map((P) => P.pool.address));
   RUN.gap = gapPools.size > 0; RUN.gapPools = S.pools.filter((P) => gapPools.has(P.pool.address)).map((P) => ({ sym: P.pool.symbol, day: curs.get(P.pool.address).day }));
-  RUN.busy = dry ? new Set() : await inflightCheck(dataRoot);
+  RUN.busy = dry ? new Set() : await within("in-flight check", 20, () => inflightCheck(dataRoot, [keeper, desk]));
   for (const a of RUN.busy) log(null, `${a}: a transaction from the last run may still land: it sends nothing this run`);
 
   // 1 – 3: each vault on its own budget, each step on fresh state; trades only outside the gap (a pool in its gap
@@ -791,8 +861,8 @@ export async function runVaults(keeper, desk, dataRoot, { dry = false } = {}) {
     // the gap's own sends first: the final queue (with the exit index), the desk's prices, both vaults' decisions, the
     // requests — every read on a budget; the history and the publishing come after
     const { exits } = await queuedExits(S, dataRoot, { mustBeFresh: true });
-    const prices = new Map();
-    for (const P of S.pools) if (!P.error && gapPools.has(P.pool.address)) prices.set(P.pool.address, await within("live price", 15, () => price(P, S.now)).catch((e) => ({ value: null, why: `no live price (${noUrl(e)})` })));
+    // the pools' live prices at once (one slow source must not eat the gap's time three times over: audit R2)
+    const prices = new Map(await Promise.all(S.pools.filter((P) => !P.error && gapPools.has(P.pool.address)).map(async (P) => [P.pool.address, await within("live price", 15, () => price(P, S.now)).catch((e) => ({ value: null, why: `no live price (${noUrl(e)})` }))])));
     let plan = await within("gap plan", 25, () => planAll(S, streaks, exits, { prices }));
     const sends0 = RUN.sends;
     const { did, failed } = await act(S, plan, keeper, desk, gapPools);
@@ -861,23 +931,16 @@ export async function runVaults(keeper, desk, dataRoot, { dry = false } = {}) {
 }
 
 // ---------------------------------------------------------------- alerts, status, publish, deadline, main
-function failStreak(dataRoot, err) {
-  const f = path.join(dataDir(dataRoot), "failing-vault.json");
-  if (!err) { try { fs.unlinkSync(f); } catch {} return null; }
-  let st = null; try { st = JSON.parse(fs.readFileSync(f, "utf8")); } catch {}
-  const now = wallNow();
-  if (!st?.since) st = { since: now };
-  st.last = String(err).slice(0, 300);
-  writeAtomic(f, JSON.stringify(st));
-  if (now - st.since >= CFG.failAlertSecs) notify(`${title()}: keeper failing for ${Math.round((now - st.since) / 60)} min`, `${st.last}\n${LOG_HINT}`, `vault-failing-${CHAIN_KEY}`, 360);
-  return st;
-}
-/** vault-status.json: what /api/health tells about the keeper (its last run, failing since, each pool's gaps, its ETH). */
+/** The run's failing streak (status.mjs); one alert once it has lasted VAULT_FAIL_ALERT_SECS (every 6 h at most). */
+const failStreak = (dataRoot, err) => ST.failStreak(dataDir(dataRoot), err, { alertSecs: CFG.failAlertSecs, onAlert: (min, last) => notify(`${title()}: keeper failing for ${min} min`, `${last}\n${LOG_HINT}`, `vault-failing-${CHAIN_KEY}`, 360) });
+/** vault-status.json: what /api/health tells about the keeper — its last run, failing since (error kinds only, never the
+ *  message), each pool's gaps, the keeper's and the desk's ETH (unknown is not fine), the vaults it found insolvent, the
+ *  stable vault's sessions waiting on a late pool, transactions stuck unmined (audit 2026-12-03 R11). */
 function writeStatus(dataRoot, { error, failing, keeper, desk }) {
   const g = loadGap(dataRoot);
   const pools = Object.fromEntries(VAULT_POOLS.map((p) => [low(p.address), { symbol: p.symbol, gap: g.pools[low(p.address)]?.current ?? null, lastGap: g.pools[low(p.address)]?.last ?? null }]));
-  const s = { at: wallNow(), stable: STABLE_VAULT, chain: CHAIN_KEY, ok: !error, error: error ? String(error).slice(0, 300) : null, failingSince: failing?.since ?? null, keeper, desk, pools };
-  writeAtomic(path.join(dataDir(dataRoot), "vault-status.json"), JSON.stringify(s));
+  ST.writeStatus(dataDir(dataRoot), { error, failing, chain: CHAIN_KEY, stable: STABLE_VAULT, keeper, desk, pools, insolvent: [...RUN.insolvent], sessions: RUN.sessions, stuckTx: RUN.stuck });
+  RUN.statusWritten = true;
 }
 /** Copies the files a run wrote to the site's host (VAULT_PUSH_HOST); vault-history.json only when it changed (or an
  *  hour went by). A failure alerts and never stops the keeper. */
@@ -904,13 +967,14 @@ export function publisher(dataRoot) {
     }
   };
 }
-/** The keeper's and the desk's ETH (each pays its own transactions): alerts below VAULT_KEEPER_MIN_ETH. */
+/** The keeper's and the desk's ETH (each pays its own transactions): alerts below VAULT_KEEPER_MIN_ETH; a balance that
+ *  cannot be read is `unknown`, which the site does not count as fine. */
 async function ethStatus(w, who) {
   try {
     const eth = await V.ethOf(w.address);
     if (eth < CFG.keeperMinEth) notify(`${title()}: the ${who} is low on ETH`, `${w.address} has ${eth.toFixed(5)} ETH (alert below ${CFG.keeperMinEth}). It pays its own vault transactions: without ETH the vaults stop acting. Send Base Sepolia ETH to it.`, `vault-keeper-eth-${CHAIN_KEY}-${who}`, 360);
-    return { address: w.address, eth, low: eth < CFG.keeperMinEth };
-  } catch { return { address: w.address, eth: null, low: false }; }
+    return { address: w.address, eth, low: eth < CFG.keeperMinEth, unknown: false };
+  } catch { return { address: w.address, eth: null, low: false, unknown: true }; }
 }
 
 /** Stops a run still going after its deadline: logged, counted as a failure, an alert (at once inside a gap), exit 3. */
@@ -920,7 +984,11 @@ export function armDeadline(secs) {
   return setTimeout(async () => {
     log(null, `FAILED: still running after its ${secs} s deadline (VAULT_RUN_DEADLINE_SECS), at "${RUN.step}" — stopping; the next tick starts over from the chain`);
     try {
-      try { if (RUN.dataRoot) failStreak(RUN.dataRoot, `stopped at its ${secs} s deadline`); } catch {}
+      if (RUN.dataRoot) {
+        const err = `stopped at its ${secs} s deadline (at "${RUN.step}")`;
+        try { const f = failStreak(RUN.dataRoot, err); writeStatus(RUN.dataRoot, { error: err, failing: f, keeper: RUN.ethKeeper ?? null, desk: RUN.ethDesk ?? null }); } catch {}
+        ST.endRun(dataDir(RUN.dataRoot));   // stopped by itself: counted here, not again as a run that did not finish
+      }
       if (RUN.gap) notify(`${title()}: the keeper stopped at its deadline inside a gap (${RUN.gapPools.map((x) => `${x.sym} day ${x.day}`).join(", ")})`, `A run inside the gap was still going after ${secs} s, at "${RUN.step}"; cron starts the next one in 2 minutes. ${LOG_HINT}`, `vault-deadline-gap-${CHAIN_KEY}-${RUN.gapPools.map((x) => x.day).join("-")}`, 30);
       else notify(`${title()}: keeper stopped at its ${secs} s deadline`, `A keeper run was still going after ${secs} s, at "${RUN.step}", and stopped itself (exit 3); cron starts the next one. This alert repeats every 6 h at most.\n${LOG_HINT}`, `vault-deadline-${CHAIN_KEY}`, 360);
       await notifyFlush();
@@ -928,28 +996,35 @@ export function armDeadline(secs) {
   }, secs * 1000);
 }
 
-/** One run. `mode` = "run" (sends) | "plan" (computes and prints the plan; sends and writes nothing). */
+/** One run. `mode` = "run" (sends) | "plan" (computes and prints the plan; sends and writes nothing). Every failure inside,
+ *  the keys too, is recorded (failing streak, status) before it is thrown; keeper.mjs records anything earlier. */
 export async function main(mode, cfg, { dataRoot }) {
   configure(cfg);
   RUN.startedAt = Date.now();
   if (!VAULTS_ON) { log(null, `no vaults on ${CHAIN_KEY} (chains.json usdc / stableVault): nothing to do`); return; }
   if (!VAULT_POOLS.length) { log(null, `no live pool with a stock vault on ${CHAIN_KEY} (chains.json perps): nothing to do`); return; }
   const dry = mode === "plan";
-  const keeper = dry ? { address: "0x0000000000000000000000000000000000000000" } : V.walletFrom(cfg.keeperKeyFile);
-  const desk = dry ? { address: "0x0000000000000000000000000000000000000000" } : openDesk(cfg.deskKeyFile);
   RUN.dataRoot = dry ? null : dataRoot;
-  let R = null, err = null;
-  try { R = await runVaults(keeper, desk, dataRoot, { dry }); if (R.failed.length) err = R.failed.join(" | "); }
-  catch (e) { err = noUrl(e); }
+  const none = { address: "0x0000000000000000000000000000000000000000" };
+  let R = null, err = null, keeper = none, desk = none;
+  try {
+    if (!dry) {
+      try { keeper = V.walletFrom(cfg.keeperKeyFile); desk = openDesk(cfg.deskKeyFile); }
+      catch (e) { throw Object.assign(new Error(`the keeper's or the desk's key file cannot be used: ${noUrl(e)}`), { startup: true }); }
+    }
+    R = await runVaults(keeper, desk, dataRoot, { dry });
+    if (R.failed.length) err = R.failed.join(" | ");
+  } catch (e) { err = noUrl(e); if (e?.startup) RUN.startupError = true; }
   if (err) log(null, `FAILED: ${err}`);
   if (!dry) {
     if (err && RUN.gap) notify(`${title()}: the keeper run failed inside a gap (${RUN.gapPools.map((x) => `${x.sym} day ${x.day}`).join(", ")})`, `${String(err).slice(0, 600)}\nThe keeper retries every 2 minutes until the cutoff. ${LOG_HINT}`, `vault-gaprun-${CHAIN_KEY}-${RUN.gapPools.map((x) => x.day).join("-")}`, 30);
     let failing = null;
     try { failing = failStreak(dataRoot, err); } catch {}
-    const [k, d] = await Promise.all([within("keeper balance", 10, () => ethStatus(keeper, "keeper")).catch(() => null), within("desk balance", 10, () => ethStatus(desk, "desk")).catch(() => null)]);
+    const [k, d] = keeper.account ? await Promise.all([within("keeper balance", 10, () => ethStatus(keeper, "keeper")).catch(() => null), within("desk balance", 10, () => ethStatus(desk, "desk")).catch(() => null)]) : [null, null];
+    RUN.ethKeeper = k; RUN.ethDesk = d;
     try { writeStatus(dataRoot, { error: err, failing, keeper: k, desk: d }); } catch (e) { log(null, `status not written: ${noUrl(e)}`); }
     RUN.step = "publish";
     await publisher(dataRoot)([...(R?.written ?? []), "vault-status.json"]);
   }
-  if (err) throw new Error(`the run failed: ${String(err).slice(0, 300)}`);
+  if (err) throw Object.assign(new Error(`the run failed: ${String(err).slice(0, 300)}`), { startup: !!RUN.startupError });
 }

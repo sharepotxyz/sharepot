@@ -61,14 +61,22 @@ export async function updateIndex(file, pools) {
     const keys = new Map((e?.keys ?? []).filter(([, d]) => d > p.lastReal).map((x) => [x.join(":"), x]));
     while (from <= head) {
       let to = from;
-      const logs = await withLogs((s) => { to = Math.min(head, from + s.window - 1); return s.client.getLogs({ address: p.address, event: EVENT, fromBlock: BigInt(from), toBlock: BigInt(to) }); });
+      // a node is never asked past its own head: one that lags answers an empty list, and the cursor would move past
+      // exits it has not seen (audit 2026-12-03 R17); a node behind `from` is skipped, and if all are, the run fails and
+      // the cursor stays at the last block read (the next run reads on from there)
+      const logs = await withLogs(async (s) => {
+        const own = Number(await s.client.getBlockNumber());
+        if (own < from) throw new Error(`log node behind (${own} < ${from})`);
+        to = Math.min(head, own, from + s.window - 1);
+        return s.client.getLogs({ address: p.address, event: EVENT, fromBlock: BigInt(from), toBlock: BigInt(to) });
+      });
       for (const l of logs) {
         const x = [String(l.args.user).toLowerCase(), Number(l.args.day), Number(l.args.tier)];
         if (x[1] > p.lastReal) keys.set(x.join(":"), x);
       }
       from = to + 1;
     }
-    idx.pools[k] = { cursor: head + 1, lastReal: p.lastReal, keys: [...keys.values()] };
+    idx.pools[k] = { cursor: from, lastReal: p.lastReal, keys: [...keys.values()] };
     out.set(k, [...keys.values()]);
   }
   saveIndex(file, idx);

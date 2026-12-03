@@ -20,6 +20,8 @@ export const KEEPER_SETTINGS = Object.freeze({
   VAULT_LIVE_MAX_AGE_SECS: [120, "int", 5, 3600],
   // how long a keeper authorization (EIP-712 Trade / HedgeBuy / HedgeExit) is valid: the desk sends it at once
   VAULT_AUTH_SECS: [90, "int", 15, 900],
+  // a transaction unmined this long is replaced at its nonce by a cancel (fees +30 %), with an alert
+  VAULT_INFLIGHT_SECS: [180, "int", 30, 3600],
   // alert when the keeper's or the desk's ETH (each pays its own transactions) is below this
   VAULT_KEEPER_MIN_ETH: [0.005, "num", 0, 1000],
   // the site's host: the keeper copies its public files there after writing them (unset = the site reads DATA_DIR)
@@ -28,7 +30,7 @@ export const KEEPER_SETTINGS = Object.freeze({
   DESK_MIN_USDC: [100_000, "num", 0, 1e12], DESK_MIN_STOCK: [200, "num", 0, 1e9],
 });
 // read by other processes from the same names (the site, the demo bots, the root side's desk restock)
-const OTHERS = new Set(["VAULT_P", "VAULT_KEEPER_STALE_SECS", "VAULT_EVENTS_MAX", "VAULT_ROWS_PER_ADDRESS", "VAULT_MEMBER_ROWS_MAX", "VAULT_SYNC_MAX_BLOCKS", "DESK_DAY_MAX_USDC", "DESK_DAY_MAX_STOCK", "DESK_NO_PRICE_ALERT_SECS"]);
+const OTHERS = new Set(["VAULT_P", "VAULT_KEEPER_STALE_SECS", "VAULT_EVENTS_MAX", "VAULT_ROWS_PER_ADDRESS", "VAULT_MEMBER_ROWS_MAX", "VAULT_ROWS_FLOOR", "DESK_DAY_MAX_USDC", "DESK_DAY_MAX_STOCK", "DESK_NO_PRICE_ALERT_SECS"]);
 
 const camel = (k) => k.replace(/^(VAULT|DESK)_/, (m, p) => (p === "DESK" ? "desk_" : "")).toLowerCase().replace(/_([a-z])/g, (m, c) => c.toUpperCase());
 

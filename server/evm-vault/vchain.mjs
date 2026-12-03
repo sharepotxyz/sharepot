@@ -4,7 +4,7 @@
 // no vaults on that chain: keeper, site and bots leave them alone). One StableVault for every version 2 pool, one
 // StockVault per pool. The contracts and their views: evm/VAULT-SPEC.md §5; ABIs in evm/abi/.
 import fs from "node:fs";
-import { createWalletClient, http, parseAbiItem, decodeErrorResult, BaseError, ContractFunctionRevertedError } from "viem";
+import { createWalletClient, http, parseAbiItem, decodeErrorResult, encodeFunctionData, keccak256, BaseError, ContractFunctionRevertedError } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { publicClient, chain, chainCfg, RPC } from "../evm/chain.mjs";
 import { POOLS, perpAbi } from "../evm/perp.mjs";
@@ -153,21 +153,77 @@ export function decodeRevert(data) {
   return null;
 }
 
+// One send at a time per wallet in this process: a step abandoned at its budget may still be sending, and the next
+// step's send from the same wallet must not take the same nonce (audit 2026-12-03 I13/R16).
+const walletLocks = new Map();
+function withWalletLock(addr, fn) {
+  const k = addr.toLowerCase(), prev = walletLocks.get(k) ?? Promise.resolve();
+  const run = prev.catch(() => {}).then(fn);
+  walletLocks.set(k, run.catch(() => {}));
+  return run;
+}
+/** The sender's mined nonce, refusing when a transaction of it is still pending (its pending nonce is ahead): every
+ *  send checks the chain first, so a transaction nobody recorded is never doubled. */
+export async function freeNonce(address) {
+  const [latest, pending] = await withRetry(() => Promise.all([publicClient.getTransactionCount({ address, blockTag: "latest" }), publicClient.getTransactionCount({ address, blockTag: "pending" })]), 4, "nonce");
+  if (pending > latest) throw Object.assign(new Error(`a transaction of ${address} (nonce ${latest}) is still pending: nothing more is sent from it until it is mined or replaced`), { busy: true });
+  return latest;
+}
+const REJECTED = /insufficient funds|nonce too low|intrinsic gas|underpriced|exceeds block gas|invalid sender/i;
 /**
- * Sends `functionName(args)` on `address` from `wallet` and waits for its receipt: simulated first (a refusal is the
- * contract's error, named, and nothing is sent), then written; `onHash(hash, nonce)` is called once the transaction is
- * out (the keeper records it: it may still land after its step gave up). Throws on a revert.
+ * Sends `functionName(args)` on `address` from `wallet` and waits for its receipt (audit 2026-12-03 R16):
+ *   1. simulated first: a refusal is the contract's error, named, and nothing is sent (`refused`);
+ *   2. one send at a time per wallet; `beforeSend()` (the step's budget check) runs right before signing;
+ *   3. the chain's nonce is checked (freeNonce: nothing pending of this sender), the transaction is signed, and
+ *      `onSigned({ hash, nonce, maxFeePerGas, maxPriorityFeePerGas })` must record it BEFORE it is broadcast (a record
+ *      that cannot be written stops the send: nothing goes out unrecorded);
+ *   4. broadcast; a node's outright rejection is `rejected` (it never went out); a receipt not seen within 90 s leaves the
+ *      record (it may still land: the next run looks it up, and replaces it past its expiry).
+ * Throws on a revert. Returns the hash.
  */
-export async function send(wallet, address, abi, functionName, args, { onHash } = {}) {
-  let request;
-  try { ({ request } = await publicClient.simulateContract({ address, abi, functionName, args, account: wallet.account })); }
-  catch (e) { throw Object.assign(new Error(`${functionName} refused: ${revertReason(e)}`), { refused: true, reason: revertReason(e) }); }
-  const nonce = await withRetry(() => publicClient.getTransactionCount({ address: wallet.address, blockTag: "pending" }), 4, "nonce");
-  const hash = await wallet.client.writeContract({ ...request, nonce });
-  onHash?.(hash, nonce);
+export function send(wallet, address, abi, functionName, args, { onSigned, beforeSend } = {}) {
+  return withWalletLock(wallet.address, async () => {
+    let request;
+    try { ({ request } = await publicClient.simulateContract({ address, abi, functionName, args, account: wallet.account })); }
+    catch (e) { throw Object.assign(new Error(`${functionName} refused: ${revertReason(e)}`), { refused: true, reason: revertReason(e) }); }
+    return sendPrepared(wallet, { to: address, data: encodeFunctionData({ abi, functionName, args }), gas: request.gas }, functionName, { onSigned, beforeSend });
+  });
+}
+async function sendPrepared(wallet, tx, label, { onSigned, beforeSend, nonce = null, fees = null } = {}) {
+  beforeSend?.();
+  const n = nonce ?? await freeNonce(wallet.address);
+  const prepared = await wallet.client.prepareTransactionRequest({ account: wallet.account, chain, ...tx, nonce: n, ...(fees ?? {}) });
+  const raw = await wallet.account.signTransaction(prepared);
+  const hash = keccak256(raw);
+  beforeSend?.();
+  try { onSigned?.({ hash, nonce: n, maxFeePerGas: prepared.maxFeePerGas?.toString() ?? null, maxPriorityFeePerGas: prepared.maxPriorityFeePerGas?.toString() ?? null, label }); }
+  catch (e) { throw Object.assign(new Error(`${label}: the transaction could not be recorded before sending (${String(e?.message ?? e).slice(0, 120)}): nothing was sent`), { refused: true }); }
+  try { await publicClient.sendRawTransaction({ serializedTransaction: raw }); }
+  catch (e) { if (REJECTED.test(String(e?.details ?? e?.shortMessage ?? e?.message ?? e))) throw Object.assign(new Error(`${label} rejected by the node: ${revertReason(e)}`), { rejected: true, hash }); throw e; }
   const receipt = await publicClient.waitForTransactionReceipt({ hash, confirmations: 1, timeout: 90_000 });
-  if (receipt.status !== "success") throw new Error(`${functionName} reverted in ${hash}`);
+  if (receipt.status !== "success") throw Object.assign(new Error(`${label} reverted in ${hash}`), { mined: true, hash });
   return hash;
+}
+/**
+ * Replaces a transaction stuck unmined (same nonce) with a 0-ETH transfer to the sender itself — a cancel; the next
+ * run recomputes from the chain and sends again what is still needed — at fees at least `bumpPct` % over the stuck
+ * one's and over what the chain asks now. `rec` = the record (nonce, maxFeePerGas, maxPriorityFeePerGas as decimal
+ * strings). Recorded through `onSigned` like any send. Returns the new hash (not waiting for it).
+ */
+export function replaceStuck(wallet, rec, { onSigned, bumpPct = 30 } = {}) {
+  return withWalletLock(wallet.address, async () => {
+    const now = await publicClient.estimateFeesPerGas().catch(() => null);
+    const up = (x) => (x == null ? null : (BigInt(x) * BigInt(100 + bumpPct) + 99n) / 100n);
+    const max = (a, b) => (a == null ? b : b == null ? a : a > b ? a : b);
+    let prio = max(up(rec.maxPriorityFeePerGas), now?.maxPriorityFeePerGas ? (now.maxPriorityFeePerGas * 2n) : null) ?? 1_000_000n;
+    let fee = max(up(rec.maxFeePerGas), now?.maxFeePerGas ? now.maxFeePerGas * 2n : null) ?? prio * 2n;
+    if (fee < prio) fee = prio;
+    const raw = await wallet.account.signTransaction(await wallet.client.prepareTransactionRequest({ account: wallet.account, chain, to: wallet.address, value: 0n, gas: 21_000n, nonce: rec.nonce, maxFeePerGas: fee, maxPriorityFeePerGas: prio }));
+    const hash = keccak256(raw);
+    onSigned?.({ hash, nonce: rec.nonce, maxFeePerGas: fee.toString(), maxPriorityFeePerGas: prio.toString(), label: `cancel of ${rec.label ?? "a transaction"}` });
+    await publicClient.sendRawTransaction({ serializedTransaction: raw });
+    return hash;
+  });
 }
 /** ETH of an address, as a number of ETH (display and alerts). */
 export const ethOf = async (address) => Number(await withRetry(() => publicClient.getBalance({ address }), 3, "eth balance")) / 1e18;

@@ -4,8 +4,8 @@
 // sign" (evm/VAULT-SPEC.md §4) is: the KEEPER signs an EIP-712 authorization of exactly the trade's parameters
 // (`Trade`, `HedgeBuy`, `HedgeExit`, each with a fresh random 256-bit nonce — the vaults' nonces are unordered — and a
 // deadline VAULT_AUTH_SECS ahead of the chain's clock), and the DESK sends the transaction with it. The stable vault's
-// sale of loose stock (`deskSell`) is the desk's alone. The desk holds the stock and USDC it trades and approves each
-// vault for them once. The desk key lives with the keeper on the Tokyo host, never on the web server.
+// sale of loose stock (`deskSell`) is the desk's alone. The desk holds the stock and USDC it trades and allows each
+// vault exactly what a trade pulls, right before it (never an open-ended approval). The desk key lives with the keeper on the Tokyo host, never on the web server.
 //
 // It is stocked by root's side on Tokyo after every keeper run (desk-restock.mjs: the mock USDC and the mock stocks are
 // public-mint, capped per call), never by the keeper itself: a trade larger than the desk holds throws `deskShort` and
@@ -17,10 +17,9 @@ import { CAL } from "../evm/perp.mjs";
 import { publicClient } from "../evm/chain.mjs";
 import { notify } from "../notify.mjs";
 import { addDays, ALPACA_SIP_DELAY_SECS, ALPACA_SIP_MARGIN_SECS } from "../prices.mjs";
-import { tokenAbi, walletFrom, send, balanceOf } from "./vchain.mjs";
+import { tokenAbi, walletFrom, balanceOf } from "./vchain.mjs";
 import { withRetry } from "../retry.mjs";
 
-const MAX = 2n ** 256n - 1n;
 /** The desk's wallet (its key file: VAULT_DESK_KEY_FILE). */
 export const openDesk = (keyFile) => walletFrom(keyFile);
 
@@ -43,12 +42,9 @@ export async function authorize(keeper, kind, vault, primaryType, message, chain
   return { nonce, deadline, sig };
 }
 
-/** The desk approves `spender` (a vault) for `token` once (the maximum), unless it already may. */
-export async function ensureApproval(desk, token, spender, need, onHash) {
-  const have = await withRetry(() => publicClient.readContract({ address: token, abi: tokenAbi, functionName: "allowance", args: [desk.address, spender] }), 4, "allowance");
-  if (have >= need) return null;
-  return send(desk, token, tokenAbi, "approve", [spender, MAX], { onHash });
-}
+/** What `owner` (the desk) allows `spender` (a vault) to take of `token`. The keeper sets it to exactly what a trade pulls
+ *  before each trade (run.mjs approveExact): never an open-ended approval. */
+export const allowanceOf = (token, owner, spender) => withRetry(() => publicClient.readContract({ address: token, abi: tokenAbi, functionName: "allowance", args: [owner, spender] }), 4, "allowance");
 /** What the desk pays out for a quote: stock on a vault's buy, USDC on its sale. */
 export const deskPays = (q) => (q.buy ? { needStock: q.stock } : { needUsdc: q.usdc });
 /**
