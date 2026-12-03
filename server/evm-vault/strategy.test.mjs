@@ -1,0 +1,73 @@
+// node --test server/evm-vault/strategy.test.mjs — the Base keeper's own rules (strategy.mjs): what the EVM contracts
+// change over the Solana keeper's (whose rules are tested in server/solana-vault/strategy.test.mjs), and its settings.
+import test from "node:test";
+import assert from "node:assert/strict";
+import * as K from "./strategy.mjs";
+import * as SOL from "../solana-vault/strategy.mjs";
+import { parseConfig } from "./config.mjs";
+
+const m = { usdcDecimals: 6, stockDecimals: 8, valueScale: 100_000_000n };
+const tier = (held, shares, gen = 0) => ({ held, shares, gen, c: 1, isLong: false });
+
+test("NAV of a close: members' pending stock is netted in tokens first (a vault of pending stock only is worth 0, not −1: Base test_firstCloseOfPendingStockOnly_atAnInexactValue)", () => {
+  const value = 74457375330n, pend = 123456789n;   // a value whose usd() of the pending stock is not whole
+  const evm = K.navAtCloseStock({ usdcHeld: 0n, stockHeld: pend, tokLo: 0n, tokHi: 0n, pendingUsdc: 0n, pendingStock: pend, owedUsdc: 0n, value, m, totalShares: 0n });
+  assert.equal(evm.nav, 0n); assert.ok(!evm.insolvent);
+  // the Solana formula converts the two separately: −1 raw unit, which the contract would refuse as Insolvent
+  assert.equal(SOL.navAtClose({ usdcBalance: 0n, stockBalance: pend, posTokens: 0n, owedUsdc: 0n, pendingUsdc: 0n, pendingStock: pend, value, m }), -1n);
+  assert.ok(!("navAtClose" in K), "the Solana navAtClose is not re-exported");
+});
+
+test("NAV of a close: assets down / liabilities up for exits, the other way for entries; insolvent when owed beyond assets or a zero NAV with shares", () => {
+  const n = K.navAtCloseStock({ usdcHeld: 1_000_000_000n, stockHeld: 10n * 100_000_000n, tokLo: 5n * 100_000_000n, tokHi: 5n * 100_000_000n + 1n, pendingUsdc: 100_000_000n, pendingStock: 0n, owedUsdc: 0n, value: 10_000_000_000n, m, totalShares: 1n });
+  assert.equal(n.nav, 900_000_000n + 1_500_000_000n); assert.equal(n.navHi, n.nav + 1n);
+  assert.match(K.navAtCloseStock({ usdcHeld: 1n, stockHeld: 0n, tokLo: 0n, tokHi: 0n, pendingUsdc: 0n, pendingStock: 0n, owedUsdc: 2n, value: 1n, m, totalShares: 5n }).insolvent, /exceed/);
+  assert.match(K.navAtCloseStock({ usdcHeld: 2n, stockHeld: 0n, tokLo: 0n, tokHi: 0n, pendingUsdc: 0n, pendingStock: 0n, owedUsdc: 2n, value: 1n, m, totalShares: 5n }).insolvent, /NAV 0/);
+  const st = K.navAtCloseStable({ usdcHeld: 500n, pools: [{ stockHeld: 0n, tokLo: 100_000_000n, tokHi: 100_000_001n, value: 20_000_000_000n, m, removed: false }, { stockHeld: 100_000_000n, tokLo: 0n, tokHi: 0n, value: 1n, m, removed: true }], pendingUsdc: 0n, owedUsdc: 0n, totalShares: 0n });
+  assert.equal(st.nav, 500n + 200_000_000n, "a removed pool counts zero");
+});
+
+test("navNowOf: own USDC (signed) + own stock netted against pending stock in tokens", () => {
+  assert.equal(K.navNowOf({ usdcOwn: -5n, stockHeld: 3n * 100_000_000n, pendingStock: 100_000_000n, inPool: 100_000_000n, value: 10_000_000_000n, m }), 300_000_000n - 5n);
+  assert.equal(K.navNowOf({ usdcOwn: 10n, stockHeld: 0n, pendingStock: 100_000_000n, inPool: 0n, value: 10_000_000_000n, m }), 10n - 100_000_000n);
+});
+
+test("holdings from the pool's views: queued exits still in the tier now, gone after; this day's own requests left out of the base", () => {
+  const t = tier(1000n, 1000n);
+  const h = K.evmHoldings({ tier: t, sharesOf: 300n, queuedOut: 100n, outDay: 40n, unfilled: 50n, inDay: 20n, unclaimed: 7n });
+  assert.equal(h.now, 400n); assert.equal(h.after, 350n); assert.equal(h.base, 300n + 40n + 50n - 20n);
+  assert.equal(h.reqIn, 20n); assert.equal(h.reqOutShares, 40n); assert.equal(h.unclaimed, 7n);
+});
+
+test("the queue: entries of every unsettled day and bucket; exits only of the tier's current generation", () => {
+  const tiers = [{ gen: 0 }, { gen: 2 }];
+  const q = K.queueOfEvm(tiers, [{ i: 0, depIn: 5n }, { i: 0, depIn: 7n }, { i: 1, depIn: 1n }], [{ tier: 1, red: 10n, redGen: 2 }, { tier: 1, red: 99n, redGen: 1 }, { tier: 0, red: 0n, redGen: 0 }]);
+  assert.deepEqual(q, { depIn: [12n, 1n], redShares: [0n, 10n] });
+});
+
+test("the stable vault's pools: the largest longs' lead first (in integers), an empty pool last, ties in config order", () => {
+  const ps = [{ s: "A", L: 100n, S: 60n }, { s: "B", L: 100n, S: 40n }, { s: "E", L: 0n, S: 0n }, { s: "C", L: 20n, S: 120n }, { s: "D", L: 100n, S: 40n }];
+  assert.deepEqual(K.stableOrder(ps).map((p) => p.s), ["B", "D", "A", "C", "E"]);
+});
+
+test("one NAV for every pool: the room is what the staying members keep less the reserve less every hedge's hold; over it, each pool keeps its pro-rata part", () => {
+  const sh = K.stableShared({ navUsd: 3_000_000_000n, redShares: 0n, totalShares: 3n, reserveBps: 100n, holdUsd: [60_000_000n, 0n] });
+  assert.equal(sh.keepUsd, 2_970_000_000n); assert.equal(sh.room, 2_910_000_000n);
+  // TSLA at $203 takes it all: its cap = its hold + the room in tokens
+  assert.equal(K.stableCapOf({ hold: 0n, keepUsd: sh.keepUsd, heldUsd: sh.held, room: sh.room, value: 20_300_000_000n, m }), K.tokensOfUsd(2_910_000_000n, 20_300_000_000n, m));
+  // leavers take a third: the hedges (worth 3,000) must shrink to the 2,000 − reserve the others keep, pro rata
+  const s2 = K.stableShared({ navUsd: 3_000_000_000n, redShares: 1n, totalShares: 3n, reserveBps: 0n, holdUsd: [1_500_000_000n, 1_500_000_000n] });
+  assert.ok(s2.room < 0n);
+  assert.equal(K.stableCapOf({ hold: 900n, keepUsd: s2.keepUsd, heldUsd: s2.held, room: s2.room, value: 1n, m }), 600n);
+});
+
+test("settings: the Solana keeper's names and defaults, ETH instead of SOL, the auth deadline; a typo, a bad number or another network's alert label is an error", () => {
+  const ok = parseConfig({ CLUSTER: "base-sepolia", EVM_CHAIN: "base-sepolia" });
+  assert.deepEqual(ok.errors, []);
+  assert.equal(ok.cfg.authSecs, 90); assert.equal(ok.cfg.keeperMinEth, 0.005); assert.equal(ok.cfg.enterBps, 2000n); assert.equal(ok.cfg.minTokens, 10_000n);
+  const bad = parseConfig({ CLUSTER: "devnet", EVM_CHAIN: "base-sepolia", VAULT_ENTER_BPS: "20.5", VAULT_STREEK: "3", VAULT_AUTH_SECS: "5", VAULT_CU_PRICE: "1" });
+  assert.equal(bad.errors.length, 5, bad.errors.join(" | "));
+  assert.ok(bad.errors.some((e) => /CLUSTER=devnet but EVM_CHAIN=base-sepolia/.test(e)));
+  assert.ok(bad.errors.some((e) => /VAULT_STREEK is not a setting/.test(e)) && bad.errors.some((e) => /VAULT_CU_PRICE is not a setting/.test(e)));
+  assert.ok(parseConfig({ EVM_CHAIN: "base-sepolia" }).errors.some((e) => /CLUSTER=\(unset\)/.test(e)), "an unset CLUSTER would label Base alerts as devnet");
+});

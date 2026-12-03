@@ -1,0 +1,126 @@
+// SharePot vaults on Base: the keeper's rules as pure functions (no RPC, no keys), tested by strategy.test.mjs. The
+// rules are the Solana keeper's, and so is most of the code: server/solana-vault/strategy.mjs (streaks, V*, the caps,
+// the withdrawal floor, decide, gapOrders, the desk's value, the turnover cap's fitting, quotes and bounds, the stock
+// vault's band, the forecast, the settlement replay). Re-exported from here, with what the EVM contracts change:
+//   * holdings and the queue come from the pool's views (sharesOf, pendingEntries, batch, requests) instead of Day and
+//     Position accounts (evmHoldings, queueOfEvm);
+//   * the NAV of a close is the contracts' (evm/VAULT-SPEC.md §2): members' pending stock is netted out IN TOKENS before
+//     it is converted (navAtCloseStock) — Solana's formula converts it separately and is worth −1 raw unit for a vault
+//     holding only pending stock at an inexact value (Base test test_firstCloseOfPendingStockOnly_atAnInexactValue). The
+//     Solana navAtClose is deliberately not re-exported;
+//   * ONE stable vault for every pool: its per-pool targets share one NAV and one turnover room; when they do not all
+//     fit, the pools with the largest r (longs' lead) are filled first (stableShared, stableOrder).
+import * as S from "../solana-vault/strategy.mjs";
+
+export const {
+  BPS, VS, VA, DEFAULTS, inMinOf, minB, maxB, ceilDiv, isqrt, sharesToTokens, tokensToShares, usdOf, tokensOfUsd, othersAfterQueue, othersSettled, ratio, ahead,
+  updateStreaks, vStar, stableCap, withdrawFloor, stockCap, decide, decideOrder, gapOrders, stockRebalance, deskValue, payoutOf, flowAfterClose, unitTolerance,
+  countedOf, fitTurnover, boundNote, buyForUsdc, sellQuote, buyQuote, withinBound, shortfallSale, forecast, exposureOf, settleBreakdown, vaultCloseShare,
+} = S;
+// the strategy's vault kinds (decide, decideOrder, exposureOf): 0 = stable, 1 = stock
+export const STABLE = S.STABLE, STOCK = S.STOCK;
+
+// ---------------------------------------------------------------- holdings and the queue (EVM pool views)
+/**
+ * One vault's tokens in its tier. `tier` = { held, shares } now; `sharesOf` = the pool's sharesOf(vault, tier) (booked
+ * shares and filled entries, its queued exits already out); `queuedOut` = shares of its exits no settlement has filled
+ * yet (the vault's exits() records whose day does not resolve to a settled day, current generation); `outDay` = those
+ * of the day being decided (this gap's own); `unfilled` = tokens of its entries no settlement has filled
+ * (position().unfilled); `inDay` = its entry for the day being decided; `unclaimed` = tokens of filled exits not
+ * brought home yet. Same fields as the Solana vaultHoldings:
+ *   now   — tokens it has in the tier now (queued exits are still in the tier until their close)
+ *   after — after the queue fills (queued exits gone, queued entries in)
+ *   base  — like `after` but without this day's own requests: what the decision starts from
+ */
+export function evmHoldings({ tier, sharesOf, queuedOut = 0n, outDay = 0n, unfilled = 0n, inDay = 0n, unclaimed = 0n }) {
+  return {
+    heldShares: sharesOf, queuedOutShares: queuedOut, reqOutShares: outDay, queuedIn: unfilled, reqIn: inDay, unclaimed,
+    now: sharesToTokens(sharesOf + queuedOut, tier),
+    after: sharesToTokens(sharesOf, tier) + unfilled,
+    base: sharesToTokens(sharesOf + outDay, tier) + unfilled - inDay,
+  };
+}
+/**
+ * Entries and exits waiting for the next close(s), per tier. `batches` = [{ i, depIn }] of every unsettled day and both
+ * buckets (the pool moves a skipped day's entries forward, so the days after the last settled one hold them all);
+ * `exits` = [{ tier, red, redGen }] of every pending exit request; only the tier's current generation counts (an older
+ * one is void). Same shape as the Solana queueOf: { depIn: [per tier], redShares: [per tier] }.
+ */
+export function queueOfEvm(tiers, batches, exits) {
+  const n = tiers.length, depIn = Array(n).fill(0n), redShares = Array(n).fill(0n);
+  for (const b of batches) if (b.i < n) depIn[b.i] += b.depIn;
+  for (const x of exits) if (x.tier < n && x.red > 0n && x.redGen === tiers[x.tier].gen) redShares[x.tier] += x.red;
+  return { depIn, redShares };
+}
+
+// ---------------------------------------------------------------- the NAV of a close (the contracts' formula)
+/** VaultMath.navOf: { nav, navHi } from assets/liabilities rounded both ways, or { insolvent: why }. */
+export function navOf(aLo, aHi, lLo, lHi, ts) {
+  if (aLo < lHi) return { insolvent: `liabilities ${lHi} exceed assets ${aLo}` };
+  const nav = aLo - lHi;
+  let navHi = aHi > lLo ? aHi - lLo : 0n;
+  if (navHi < nav) navHi = nav;
+  if (ts !== 0n && (nav === 0n || ts / nav > 10n ** 18n)) return { insolvent: `NAV ${nav} for ${ts} shares` };
+  return { nav, navHi };
+}
+/**
+ * StockVault.closeDay's NAV: USDC books + (stock books + position) at the pool's last value − owed − pending, with the
+ * members' pending stock netted out in tokens first (a vault holding only pending stock is worth exactly 0). `tokLo` /
+ * `tokHi` = position() (its tokens rounded down / up). `m` = { usdcDecimals, stockDecimals, valueScale }.
+ */
+export function navAtCloseStock({ usdcHeld, stockHeld, tokLo, tokHi, pendingUsdc, pendingStock, owedUsdc, value, m, totalShares }) {
+  const l = pendingUsdc + owedUsdc;
+  let aLo = usdcHeld, aHi = usdcHeld, lLo = l, lHi = l;
+  if (stockHeld + tokLo >= pendingStock) aLo += usdOf(stockHeld + tokLo - pendingStock, value, m, false); else lHi += usdOf(pendingStock - stockHeld - tokLo, value, m, true);
+  if (stockHeld + tokHi >= pendingStock) aHi += usdOf(stockHeld + tokHi - pendingStock, value, m, true); else lLo += usdOf(pendingStock - stockHeld - tokHi, value, m, false);
+  return navOf(aLo, aHi, lLo, lHi, totalShares);
+}
+/** StableVault.closeSession's NAV: USDC books + Σ over its listed pools (not removed) of (loose stock + hedge) at that
+ *  pool's last value − owed − pending. `pools` = [{ stockHeld, tokLo, tokHi, value, m, removed }]. */
+export function navAtCloseStable({ usdcHeld, pools, pendingUsdc, owedUsdc, totalShares }) {
+  let aLo = usdcHeld, aHi = usdcHeld;
+  for (const p of pools) {
+    if (p.removed) continue;
+    aLo += usdOf(p.stockHeld + p.tokLo, p.value, p.m, false);
+    aHi += usdOf(p.stockHeld + p.tokHi, p.value, p.m, true);
+  }
+  const l = pendingUsdc + owedUsdc;
+  return navOf(aLo, aHi, l, l, totalShares);
+}
+/** A vault's value now for planning: own USDC (signed: below 0 when it owes more than it holds) + its own stock, loose
+ *  and in the pool, netted against members' pending stock in tokens before the conversion (as the contracts do). */
+export function navNowOf({ usdcOwn, stockHeld = 0n, pendingStock = 0n, inPool = 0n, value, m }) {
+  const tok = stockHeld + inPool;
+  return tok >= pendingStock ? usdcOwn + usdOf(tok - pendingStock, value, m, false) : usdcOwn - usdOf(pendingStock - tok, value, m, true);
+}
+
+// ---------------------------------------------------------------- the stable vault across pools
+/** The order the stable vault's pools are decided in: the largest longs' lead r = (L − S) / T first (compared in
+ *  integers: (L − S) × T' against (L' − S') × T), a pool with nothing in it last; ties keep the config order. */
+export function stableOrder(pools) {
+  const key = (p) => ({ d: p.L - p.S, t: p.L + p.S });
+  return pools.map((p, i) => ({ p, i })).sort((a, b) => {
+    const x = key(a.p), y = key(b.p);
+    if (x.t === 0n || y.t === 0n) return x.t === 0n && y.t === 0n ? a.i - b.i : x.t === 0n ? 1 : -1;
+    const l = x.d * y.t, r = y.d * x.t;
+    return l > r ? -1 : l < r ? 1 : a.i - b.i;
+  }).map((x) => x.p);
+}
+/**
+ * What the stable vault may hold in all its hedges after this close, in USDC: the NAV the members who stay keep
+ * ((1 − f) × NAV, f = shares leaving at this close / all shares) less its USDC reserve (reserveBps of the NAV); 0 when
+ * it has no shares or no NAV. `holdUsd` = what every pool's hedge still holds after this close if it adds nothing (its
+ * base less the leavers' share freed there, at that pool's price). Returns { keepUsd, room } with room = keepUsd − Σ
+ * holdUsd (what adds may still use; below 0 when the hedges must shrink, which stableCapOf spreads pro rata).
+ */
+export function stableShared({ navUsd, redShares, totalShares, reserveBps = DEFAULTS.reserveBps, holdUsd = [] }) {
+  const keepUsd = totalShares > 0n && navUsd > 0n ? maxB(0n, (navUsd * (totalShares - redShares)) / totalShares - (navUsd * BigInt(reserveBps)) / BPS) : 0n;
+  const held = holdUsd.reduce((a, x) => a + x, 0n);
+  return { keepUsd, held, room: keepUsd - held };
+}
+/** One pool's cap (tokens after this close) out of the shared room: its hold plus what the room still has, at
+ *  `value`; when the hedges together are over what the staying members keep, each pool keeps its pro-rata part. */
+export function stableCapOf({ hold, keepUsd, heldUsd, room, value, m }) {
+  if (room >= 0n) return hold + tokensOfUsd(room, value, m, false);
+  return heldUsd > 0n ? (hold * keepUsd) / heldUsd : 0n;
+}
