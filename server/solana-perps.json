@@ -7,7 +7,7 @@
     "mainnetRpc": "https://api.mainnet-beta.solana.com",
     "programId": "HyjRRsY22B6WBYqUH44ztH2J77E7kMNQ4A24rYcVzQ7X",
     "vaultProgramId": "6ijx8wEhvUx9DymkaWMe77DH9o4UjDpeQD2RWymL9MGd",
-    "usdcMint": "",
+    "usdcMint": "2vbaJqZLzVZmjxyFDY5tuxfSEqn7uqgFDQzkqoTTn1GR",
     "test": true,
     "pools": [
       {
@@ -25,7 +25,8 @@
       "F6pHAqjtSFymZqQfAcCQqokUomwFNqRQ2BB92aJHkJrT",
       "8fgFrmSBNMNpWuyYHoQnsamvZP6a1btBY8VrLLtTNptV",
       "61yf4weGAj9rH3PkxVQUVUAALJqERZJSYbzX1oRAASr7",
-      "CgriH2VtUmKrSNek2yA1vKVXyVRRyy7GvoqUigqkxEX"
+      "CgriH2VtUmKrSNek2yA1vKVXyVRRyy7GvoqUigqkxEX",
+      "9q2apcfUhhQRxCbhTKgmeokNPQBgYGMT1etPkQVaWZsN"
     ]
   }
 }
