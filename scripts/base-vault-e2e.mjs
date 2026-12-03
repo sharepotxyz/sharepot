@@ -1,0 +1,324 @@
+// End-to-end run of the SharePot vaults on Base (started by scripts/base-vault-e2e.sh; see that file). The scripted
+// users and members act with their own keys (anvil's test mnemonic); the daily job, the verifier, the init script, the
+// keeper, root's desk restock and the site are the real programs, each run as its own process. Chain time is moved on
+// with anvil's clock (evm_setNextBlockTimestamp): every step is run at the moment it would happen on Base Sepolia, on
+// the fake calendar the job and the desk share (EVM_PERP_FAKE_FILE: hour-long sessions). Every amount checked is
+// recomputed here from the chain.
+import fs from "node:fs";
+import path from "node:path";
+import { spawn, spawnSync } from "node:child_process";
+
+const REPO = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+const viem = await import(new URL("../server/node_modules/viem/_esm/index.js", import.meta.url));
+const { mnemonicToAccount } = await import(new URL("../server/node_modules/viem/_esm/accounts/index.js", import.meta.url));
+const DIR = process.env.E2E_DIR, RPC = process.env.E2E_RPC, PORT = Number(process.env.E2E_PORT), T0 = Number(process.env.E2E_T0);
+const SITE = `http://127.0.0.1:${PORT}`;
+const DAY = 3600, LEAD = 1200, MARGIN = 120, DISPUTE = 60, PROPOSE_DELAY = 60;
+const ONE = 100_000_000n, USD = 1_000_000n;
+const MN = "test test test test test test test test test test test junk";
+const t0 = Date.now(), log = (...a) => console.log(`[e2e +${Math.round((Date.now() - t0) / 1000)}s]`, ...a);
+const results = []; let failures = 0;
+const check = (name, ok, detail = "") => { results.push({ name, ok: !!ok, detail: String(detail).slice(0, 600) }); if (!ok) failures++; log(ok ? "PASS" : "FAIL", name, ok ? "" : String(detail).slice(0, 600)); };
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const tok = (raw) => (Number(raw) / 1e8).toFixed(4), usd = (raw) => "$" + (Number(raw) / 1e6).toFixed(2);
+const low = (a) => String(a).toLowerCase();
+const abiOf = (n) => { const a = JSON.parse(fs.readFileSync(path.join(REPO, "evm/abi", `${n}.json`), "utf8")); return Array.isArray(a) ? a : a.abi; };
+const perpAbi = abiOf("SharePotPerp"), stockAbi = abiOf("StockVault"), stableAbi = abiOf("StableVault");
+const mockAbi = viem.parseAbi(["function mint(address, uint256)", "function approve(address, uint256) returns (bool)", "function balanceOf(address) view returns (uint256)", "function setMintCap(uint256)"]);
+const errs = [...perpAbi, ...stockAbi, ...stableAbi].filter((x) => x.type === "error").filter((e, i, a) => a.findIndex((y) => y.name === e.name) === i);
+const withErrs = (abi) => [...abi.filter((x) => x.type !== "error"), ...errs];
+const chain = { id: 31337, name: "anvil", nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 }, rpcUrls: { default: { http: [RPC] } } };
+const pub = viem.createPublicClient({ chain, transport: viem.http(RPC) });
+const acct = (i) => mnemonicToAccount(MN, { addressIndex: i });
+const hexKey = (i) => "0x" + Buffer.from(acct(i).getHdKey().privateKey).toString("hex");
+// admin = the deployer (broadcasts the forge scripts); poolAdmin = ADMIN of DeployVaults (the pools' admin on Base Sepolia)
+const ROLE = { admin: 0, operator: 1, guardian: 2, keeper: 3, desk: 4, seed: 5, longA: 6, shortB: 7, alice: 8, bob: 9, carol: 10, dave: 11, oldTreasury: 12, poolAdmin: 13 };
+const A = Object.fromEntries(Object.entries(ROLE).map(([k, i]) => [k, acct(i)]));
+const keyFile = (name) => { const f = path.join(DIR, "keys", `${name}.key`); if (!fs.existsSync(f)) { fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, hexKey(ROLE[name]) + "\n", { mode: 0o600 }); } return f; };
+for (const k of Object.keys(ROLE)) keyFile(k);
+
+async function tx(who, address, abi, functionName, args = []) {
+  const w = viem.createWalletClient({ account: who, chain, transport: viem.http(RPC) });
+  const { request } = await pub.simulateContract({ address, abi: withErrs(abi), functionName, args, account: who });
+  const hash = await w.writeContract(request);
+  const r = await pub.waitForTransactionReceipt({ hash });
+  if (r.status !== "success") throw new Error(`${functionName} reverted`);
+  return hash;
+}
+const errName = (e) => { const r = e?.walk?.((x) => x?.data?.errorName); return r?.data?.errorName ?? String(e?.shortMessage ?? e?.message ?? e).split("\n")[0]; };
+async function refused(who, address, abi, fn, args) { try { await tx(who, address, abi, fn, args); return "accepted"; } catch (e) { return errName(e); } }
+const read = (address, abi, functionName, args = []) => pub.readContract({ address, abi, functionName, args });
+const chainNow = async () => Number((await pub.getBlock()).timestamp);
+async function warp(ts) { const now = await chainNow(); if (ts <= now) return; await pub.request({ method: "evm_setNextBlockTimestamp", params: [ts] }); await pub.request({ method: "evm_mine", params: [] }); }
+
+// ---------------------------------------------------------------- processes
+const children = [];
+process.on("exit", () => { for (const c of children) { try { process.kill(-c.pid, "SIGTERM"); } catch {} } });
+const env0 = { ...process.env, EVM_CHAIN: "anvil", EVM_CHAINS: path.join(DIR, "chains.json"), EVM_RPC: RPC, TELEGRAM_CONFIG: "/nonexistent", NOTIFY_STATE: path.join(DIR, "notify-state.json"), CLUSTER: "anvil" };
+for (const k of Object.keys(env0)) if (/^(VAULT|DESK)_/.test(k)) delete env0[k];
+function runOnce(name, args, env = {}) {
+  const r = spawnSync("node", args, { cwd: REPO, env: { ...env0, ...env }, encoding: "utf8", timeout: 180_000 });
+  const text = (r.stdout ?? "") + (r.stderr ?? "");
+  fs.appendFileSync(path.join(DIR, `${name}.log`), `---- ${new Date().toISOString()} ${args.join(" ")}\n${text}`);
+  return { code: r.status, text };
+}
+const fakeFile = path.join(DIR, "fake.json");
+const jobEnv = { EVM_PROPOSER_KEY_FILE: keyFile("operator"), DATA_DIR: path.join(DIR, "job-data"), EVM_PERP_FAKE_FILE: fakeFile, PERP_PROPOSE_DELAY_SECS: String(PROPOSE_DELAY) };
+const job = () => runOnce("job", ["server/evm/perp.mjs"], jobEnv);
+const verify = () => runOnce("verify", ["server/evm/perp.mjs", "verify"], { ...jobEnv, DATA_DIR: path.join(DIR, "verify-data"), PERP_GUARDIAN_KEY_FILE: keyFile("guardian") });
+const bin = path.join(DIR, "bin"), alertsFile = path.join(DIR, "keeper-alerts.jsonl");
+fs.mkdirSync(bin, { recursive: true });
+// the keeper copies its files to the site's host with scp + ssh: here fake ones that copy into this run's DIR
+fs.writeFileSync(path.join(bin, "scp"), `#!/bin/sh\nwhile [ $# -gt 0 ]; do case "$1" in -q) shift;; -o|-i) shift 2;; *) break;; esac; done\nfor a in "$@"; do last="$a"; done\ndir="$FAKE_REMOTE/\${last#*:}"; [ -d "$dir" ] || { echo "scp: $dir: no such directory" >&2; exit 1; }\nn=$#; i=1; for a in "$@"; do [ $i -lt $n ] && cp "$a" "$dir"; i=$((i+1)); done\n`, { mode: 0o755 });
+fs.writeFileSync(path.join(bin, "ssh"), `#!/bin/sh\nwhile [ $# -gt 0 ]; do case "$1" in -o|-i) shift 2;; *) break;; esac; done\nshift; cd "$FAKE_REMOTE" && sh -c "$*"\n`, { mode: 0o755 });
+const keeperData = path.join(DIR, "keeper-data"), siteData = path.join(DIR, "site-data");
+const keeperEnv = { VAULT_KEEPER_KEY_FILE: keyFile("keeper"), VAULT_DESK_KEY_FILE: keyFile("desk"), VAULT_GAP_MARGIN_SECS: String(MARGIN), VAULT_RUN_DEADLINE_SECS: "90",
+  DATA_DIR: keeperData, EVM_PERP_FAKE_FILE: fakeFile, VAULT_PUSH_HOST: "sharepot@site.invalid", VAULT_PUSH_KEY: path.join(DIR, "keys", "no-such-key"), VAULT_PUSH_DIR: "site-data",
+  PATH: `${bin}:${process.env.PATH}`, FAKE_REMOTE: DIR, NOTIFY_SPOOL: alertsFile, NOTIFY_STATE: path.join(DIR, "keeper-notify.json") };
+const keeper = (mode = "run") => runOnce("keeper", ["server/evm-vault/keeper.mjs", ...(mode === "plan" ? ["plan"] : [])], keeperEnv);
+const restock = () => runOnce("restock", ["server/evm-vault/desk-restock.mjs"], { RESTOCK_KEY_FILE: keyFile("seed"), VAULT_DESK_KEY_FILE: keyFile("desk"), RESTOCK_STATE: path.join(DIR, "restock.json") });
+const init = (args) => runOnce("init", ["scripts/base-vault-init.mjs", ...args]);
+const keeperAlerts = () => { try { return fs.readFileSync(alertsFile, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; } };
+const api = async (p) => { const r = await fetch(SITE + p); return { status: r.status, headers: r.headers, body: await r.json().catch(() => null), text: null }; };
+
+function forge(script, env) {
+  const r = spawnSync("forge", ["script", script, "--rpc-url", RPC, "--broadcast", "--private-key", hexKey(0)], { cwd: path.join(REPO, "evm"), env: { ...process.env, ...env }, encoding: "utf8", timeout: 600_000 });
+  fs.appendFileSync(path.join(DIR, "forge.log"), (r.stdout ?? "") + (r.stderr ?? ""));
+  if (r.status !== 0) throw new Error(`forge ${script} failed: ${(r.stderr || r.stdout).slice(-600)}`);
+  return r.stdout;
+}
+
+async function main() {
+  // ---------------------------------------------------------------- tokens, a version 1 pool, the vaults
+  // the old NVDA pool on its own mock NVDAc (DeployPerp makes both), then mock TSLAc and METAc from the same build
+  const v1out = forge("script/DeployPerp.s.sol", { OPERATOR: A.operator.address, GUARDIAN: A.guardian.address, TREASURY: A.oldTreasury.address, MOCK_SYMBOL: "NVDAc", FEE_BPS: "0", DISPUTE_WINDOW_SECS: String(DISPUTE) });
+  const v1 = v1out.match(/SharePotPerp (0x[0-9a-fA-F]{40})/)[1];
+  const token = { NVDA: v1out.match(/MockStock NVDAc (0x[0-9a-fA-F]{40})/)[1] };
+  const art = JSON.parse(fs.readFileSync(path.join(REPO, "evm/out/MockStock.sol/MockStock.json"), "utf8"));
+  const deployer = viem.createWalletClient({ account: A.admin, chain, transport: viem.http(RPC) });
+  for (const sym of ["TSLA", "META"]) {
+    const h = await deployer.deployContract({ abi: art.abi, bytecode: art.bytecode.object, args: [`${sym}c (SharePot testnet mock)`, `${sym}c`, 8] });
+    token[sym] = (await pub.waitForTransactionReceipt({ hash: h })).contractAddress;
+    await tx(A.admin, token[sym], art.abi, "setMintCap", [10_000n * ONE]);
+  }
+  // ---------------------------------------------------------------- the fake calendar (session i closes at T0 + i h)
+  const closes = { NVDA: [100, 101, 102, 101.5, 102.5, 103, 103.5, 104], TSLA: [200, 202, 201, 203, 204, 205, 204, 206], META: [300, 297, 300, 303, 300, 302, 301, 303] };
+  const dateOf = (i) => new Date(Date.parse("2030-01-01T12:00:00Z") + i * 864e5).toISOString().slice(0, 10);
+  fs.writeFileSync(fakeFile, JSON.stringify({ start: T0, daySecs: DAY, base: "2030-01-01", closes: Object.fromEntries(Object.entries(closes).map(([s, xs]) => [s, Object.fromEntries(xs.map((x, k) => [dateOf(k + 1), x]))])) }));
+  const C = (i) => T0 + i * DAY;
+  // before the vaults: the old pool is the live NVDA pool, scheduled by the job; dave enters it
+  fs.writeFileSync(env0.EVM_CHAINS, JSON.stringify({ anvil: { name: "anvil", chainId: 31337, rpc: "https://sepolia.base.org", explorer: "https://sepolia.basescan.org", test: true, stocks: [],
+    perps: [{ symbol: "NVDA", tokenSymbol: "NVDAc", pool: v1, token: token.NVDA, deployBlock: 0 }] } }, null, 2));
+  let j = job();
+  check("job (before the vaults): schedules the old NVDA pool", j.code === 0 && /NVDA\] scheduled 14 day/.test(j.text), j.text.slice(-600));
+  await tx(A.dave, token.NVDA, mockAbi, "mint", [A.dave.address, 100n * ONE]); await tx(A.dave, token.NVDA, mockAbi, "approve", [v1, 2n ** 255n]);
+  await tx(A.dave, v1, perpAbi, "requestDeposit", [0, 50n * ONE]);
+  forge("script/DeployVaults.s.sol", { OPERATOR: A.operator.address, GUARDIAN: A.guardian.address, KEEPER: A.keeper.address, DESK: A.desk.address, TOKENS: `${token.NVDA} ${token.TSLA} ${token.META}`,
+    DISPUTE_WINDOW_SECS: String(DISPUTE), USER_LEAD_SECS: String(LEAD), ADMIN: A.poolAdmin.address });
+  const broadcast = path.join(REPO, "evm/broadcast/DeployVaults.s.sol/31337/run-latest.json");
+  // the config as committed before the deploy: the new pools are placeholders, the old one is retired
+  const placeholder = (sym) => ({ symbol: sym, tokenSymbol: `${sym}c`, pool: "", token: token[sym], deployBlock: 0, stockVault: "" });
+  fs.writeFileSync(env0.EVM_CHAINS, JSON.stringify({ anvil: { name: "anvil", chainId: 31337, rpc: "https://sepolia.base.org", explorer: "https://sepolia.basescan.org", test: true, stocks: [],
+    perps: [placeholder("NVDA"), placeholder("TSLA"), placeholder("META"), { symbol: "NVDA", tokenSymbol: "NVDAc", pool: v1, token: token.NVDA, deployBlock: 0, retired: true }],
+    perpDemoWallets: [], usdc: "", stableVault: "", vaultsDeployBlock: 0 } }, null, 2));
+  let c = init(["config", "--broadcast", broadcast, "--seed-key", keyFile("seed")]);
+  check("config: a dry run writes nothing and names every address", c.code === 0 && /dry run/.test(c.text) && (c.text.match(/would set:/g) ?? []).length === 5 && JSON.parse(fs.readFileSync(env0.EVM_CHAINS, "utf8")).anvil.stableVault === "", c.text);
+  c = init(["config", "--broadcast", broadcast, "--seed-key", keyFile("seed"), "--yes"]);
+  const cfg = JSON.parse(fs.readFileSync(env0.EVM_CHAINS, "utf8")).anvil;
+  const pools = Object.fromEntries(cfg.perps.filter((p) => !p.retired).map((p) => [p.symbol, p])), STABLE = cfg.stableVault, USDC = cfg.usdc;
+  check("config: the three new pools, their stock vaults, the USDC and the stable vault are written; the old pool stays retired; the seed is labelled ours",
+    c.code === 0 && ["NVDA", "TSLA", "META"].every((s) => /^0x/.test(pools[s].pool) && /^0x/.test(pools[s].stockVault)) && /^0x/.test(STABLE) && /^0x/.test(USDC) && cfg.perps.find((p) => p.retired).pool === v1 && cfg.perpDemoWallets.includes(A.seed.address), c.text);
+  log(`pools ${Object.entries(pools).map(([s, p]) => `${s} ${p.pool}`).join(", ")}; stable ${STABLE}; usdc ${USDC}; old NVDA ${v1}`);
+  const sv = (sym) => pools[sym].stockVault;
+
+  j = job();
+  check("job: schedules the three new pools; the retired one holds dave's entry, so it is kept as it was", j.code === 0 && ["NVDA]", "TSLA]", "META]"].every((s) => j.text.includes(`${s} scheduled`)) && !/retired and empty/.test(j.text), j.text.slice(-800));
+
+  // ---------------------------------------------------------------- init: setup (dry run, for real, again), seed
+  const setupArgs = ["setup", "--admin-key", keyFile("poolAdmin"), "--keeper-key", keyFile("keeper"), "--desk-key", keyFile("desk"), "--seed-key", keyFile("seed")];
+  // what DeployVaults could leave undone or a later change could undo: the turnover of a stock vault (its admin is still
+  // the deployer until the pools' admin accepts it), a pool's lead (the pools' admin's at once)
+  await tx(A.admin, sv("META"), stockAbi, "configure", [8, 3000n]);
+  await tx(A.poolAdmin, pools.TSLA.pool, perpAbi, "setUserLead", [600n]);
+  let r = init(setupArgs);
+  check("init setup: a dry run sends nothing and lists what it would do (the vaults' admin, turnover, lead, the desk's ETH and stock)", r.code === 0 && /dry run/.test(r.text) && (r.text.match(/would: [^\n]*vault 0x[0-9a-fA-F]{40}: admin/g) ?? []).length === 4 && /would: META stock vault: turnover 2500/.test(r.text) && /would: TSLA pool: user lead 1200/.test(r.text) && /would: desk: 1000000 test USDC/.test(r.text) && !/0x[0-9a-f]{64}/.test(r.text), r.text.slice(-900));
+  r = init([...setupArgs, "--yes"]);
+  check("init setup --yes: every step sent (the pools' admin accepted every vault)", r.code === 0 && /"result":"sent"/.test(r.text) && low(await read(STABLE, stableAbi, "admin")) === low(A.poolAdmin.address) && (await read(sv("META"), stockAbi, "turnoverBps")) === 2500 && (await read(pools.TSLA.pool, perpAbi, "userLeadSecs")) === 1200n && (await read(USDC, mockAbi, "balanceOf", [A.desk.address])) >= 1_000_000n * USD, r.text.slice(-900));
+  r = init(setupArgs);
+  check("init setup again: everything done, nothing to send", r.code === 0 && /"result":"nothing-to-do"/.test(r.text) && !/would:/.test(r.text) && (r.text.match(/done:/g) ?? []).length >= 30, r.text.slice(-600));
+  check("roles: the stable vault is every new pool's treasury and listed first in each pool's vaults; turnover 10000 / 2500",
+    (await Promise.all(Object.values(pools).map(async (p) => low(await read(p.pool, perpAbi, "treasury")) === low(STABLE) && low((await read(p.pool, perpAbi, "vaults"))[0]) === low(STABLE)))).every(Boolean) && (await read(STABLE, stableAbi, "turnoverBps")) === 10000);
+  r = init(["seed", "--seed-key", keyFile("seed")]);
+  const rs = init(["seed", "--seed-key", keyFile("seed"), "--yes"]), rs2 = init(["seed", "--seed-key", keyFile("seed")]);
+  check("seed: a dry run sends nothing; --yes deposits $1,000 into each of the four vaults; again: all done", /would:.*stable vault/.test(r.text) && (r.text.match(/would:/g) ?? []).length === 4 && /"result":"sent"/.test(rs.text) && (rs2.text.match(/done:/g) ?? []).length === 4,
+    rs.text.slice(-500));
+
+  // ---------------------------------------------------------------- the site
+  const staticDir = path.join(DIR, "static"); fs.mkdirSync(staticDir, { recursive: true });
+  fs.writeFileSync(path.join(staticDir, "perp.html"), `<!doctype html><html><head><title>x</title><script>window.x=1</script></head><body><script type="module" src="/assets/x.js"></script></body></html>`);
+  const site = spawn("node", ["server/evm/perp-site.mjs"], { cwd: REPO, env: { ...env0, PORT: String(PORT), STATIC_DIR: staticDir, DATA_DIR: siteData, SYNC_SECS: "2" }, detached: true, stdio: ["ignore", fs.openSync(path.join(DIR, "site.log"), "a"), fs.openSync(path.join(DIR, "site.log"), "a")] });
+  children.push(site);
+  for (let i = 0; i < 60; i++) { try { if ((await fetch(`${SITE}/api/health`)).ok) break; } catch {} await sleep(500); }
+
+  // ---------------------------------------------------------------- day 1: users and members
+  const tiersOf = { long2x: 0, hedge: 1, short1x: 2, short2x: 3 };
+  for (const who of [A.longA, A.shortB, A.carol]) for (const sym of ["NVDA", "TSLA", "META"]) { await tx(who, token[sym], mockAbi, "mint", [who.address, 1000n * ONE]); await tx(who, token[sym], mockAbi, "approve", [pools[sym].pool, 2n ** 255n]); }
+  const enter = (who, sym, tier, n) => tx(who, pools[sym].pool, perpAbi, "requestDeposit", [tiersOf[tier], BigInt(Math.round(n * 1e8))]);
+  // longs ahead in TSLA (r ≈ 43 %) more than in NVDA (r ≈ 25 %); shorts ahead in META (r ≈ −71 %)
+  await enter(A.longA, "NVDA", "long2x", 100); await enter(A.shortB, "NVDA", "short1x", 30);
+  await enter(A.longA, "TSLA", "long2x", 100); await enter(A.shortB, "TSLA", "short1x", 20);
+  await enter(A.longA, "META", "long2x", 20); await enter(A.shortB, "META", "short1x", 60);
+  const member = async (who, vault, abi, usdc) => { await tx(who, USDC, mockAbi, "mint", [who.address, usdc]); await tx(who, USDC, mockAbi, "approve", [vault, usdc]); return tx(who, vault, abi, "deposit", [usdc, 0n]); };
+  await member(A.alice, STABLE, stableAbi, 2_000n * USD);
+  await member(A.bob, sv("META"), stockAbi, 4_000n * USD);
+  check("a stock deposit before the pool's first close is refused (NoPrice)", (await (async () => { await tx(A.bob, token.META, mockAbi, "mint", [A.bob.address, ONE]); await tx(A.bob, token.META, mockAbi, "approve", [sv("META"), ONE]); return refused(A.bob, sv("META"), stockAbi, "deposit", [0n, ONE]); })()) === "NoPrice");
+  log("day 1: longA/shortB in the three pools; alice $2,000 → stable vault; bob $4,000 → META stock vault; dave 50 NVDAc into the retired pool");
+  const dry = keeper("plan");
+  check("keeper plan (dry run): prints the plan, sends and writes nothing", dry.code === 0 && /"pools": \[/.test(dry.text) && !/0x[0-9a-f]{64}\)/.test(dry.text) && !fs.existsSync(path.join(keeperData, "perp/anvil", low(STABLE), "vault-plan.json")), dry.text.slice(-600));
+  let k = keeper();
+  check("keeper (no vault day priced yet): runs clean and writes a plan for the three pools", k.code === 0 && !/FAILED/.test(k.text) && fs.existsSync(path.join(keeperData, "perp/anvil", low(STABLE), "vault-plan.json")), k.text.slice(-1200));
+  let plan = (await api("/api/vault-plan")).body;
+  check("plan day 1 via the site: three pools, the stable vault waits for its streak in TSLA (longs ahead 43 %), META's stock vault waits too",
+    plan && plan.pools.length === 3 && plan.pools.find((p) => p.symbol === "TSLA").stable.action === "wait" && /longs ahead 43% for 0 closes; enters after 3/.test(plan.pools.find((p) => p.symbol === "TSLA").stable.reason) && plan.pools.find((p) => p.symbol === "META").stock.action === "wait",
+    JSON.stringify(plan?.pools?.map((p) => [p.symbol, p.stable?.action, p.stable?.reason, p.stock?.action])));
+
+  // ---------------------------------------------------------------- a day: the close, the proposal, the settlement, the keeper
+  const settleDay = async (i, between = async () => {}) => {
+    await warp(C(i) + PROPOSE_DELAY + 1); const a = job();
+    const v = verify();
+    await between();
+    await warp(C(i) + PROPOSE_DELAY + DISPUTE + 120); const b = job();
+    const kk = keeper(); const rr = restock();
+    return { a, b, v, k: kk, rr };
+  };
+  let d1 = await settleDay(1, async () => {});
+  check("day 1: proposed and settled in the three new pools and the retired one (dave's entry holds something now)", ["NVDA]", "TSLA]", "META]", "NVDA-old-"].every((s) => new RegExp(`${s.replace("]", "\\]")}[^\\n]*day 1 \\(2030-01-02\\) settled`).test(d1.b.text)), d1.b.text.slice(-900));
+  check("verifier: recomputes and verifies every proposal of the new pools and the retired one", (d1.v.text.match(/day 1 \(2030-01-02\) verified/g) ?? []).length === 4, d1.v.text.slice(-600));
+  check("keeper after day 1: the stable vault's session and the stock vaults' day 1 priced, nothing failed", d1.k.code === 0 && /priced session/.test(d1.k.text) && (d1.k.text.match(/priced day\(s\) 1 at day 1's close/g) ?? []).length === 3 && !/FAILED/.test(d1.k.text), d1.k.text.slice(-1500));
+  const metaV = async () => ({ usdcHeld: await read(sv("META"), stockAbi, "usdcHeld"), stock: await read(sv("META"), stockAbi, "stockHeld"), owed: await read(sv("META"), stockAbi, "owedUsdc"), nav: await read(sv("META"), stockAbi, "navNow") });
+  let m1 = await metaV();
+  check("META stock vault after its first close: half/half bought from the desk at the live price ($5,000 → ≈ $2,500 + ≈ 8.33 METAc)",
+    m1.usdcHeld > 2_400n * USD && m1.usdcHeld < 2_600n * USD && m1.stock > 8n * ONE && m1.stock < 87n * ONE / 10n && /bought .* to buy stock/.test(d1.k.text), `${usd(m1.usdcHeld)} + ${tok(m1.stock)}`);
+  check("restock (root's side): the desk was stocked at setup; nothing to top up", d1.rr.code === 0 && /desk stocked/.test(d1.rr.text), d1.rr.text);
+
+  // ---------------------------------------------------------------- days 2 and 3: the streaks; dave leaves the retired pool
+  await tx(A.dave, v1, perpAbi, "requestRedeem", [0, await read(v1, perpAbi, "sharesOf", [A.dave.address, 0])]);
+  const d2 = await settleDay(2);
+  check("the retired pool's day 2 is settled with dave's exit", /NVDA-old-[^\n]*day 2 \(2030-01-03\) settled/.test(d2.b.text), d2.b.text.slice(-500));
+  const daveBefore = await read(token.NVDA, mockAbi, "balanceOf", [A.dave.address]);
+  await tx(A.dave, v1, perpAbi, "claim", [A.dave.address, 2n, 0]);
+  check("dave withdraws his exit from the retired pool (50 NVDAc at the 101/100 move, no fee)", (await read(token.NVDA, mockAbi, "balanceOf", [A.dave.address])) - daveBefore === 50n * ONE, tok((await read(token.NVDA, mockAbi, "balanceOf", [A.dave.address])) - daveBefore));
+  const d3 = await settleDay(3);
+  check("the job schedules no new day in the retired pool once it is empty (the days already scheduled are still settled)", /NVDA-old-[^\n]*retired and empty[^\n]*no new days scheduled/.test(d3.a.text) && /NVDA-old-[^\n]*day 3 \(2030-01-04\) settled/.test(d3.b.text), (d3.a.text + d3.b.text).slice(-500));
+  k = keeper();
+  plan = JSON.parse(fs.readFileSync(path.join(keeperData, "perp/anvil", low(STABLE), "vault-plan.json"), "utf8"));
+  const pT = plan.pools.find((p) => p.symbol === "TSLA"), pN = plan.pools.find((p) => p.symbol === "NVDA"), pM = plan.pools.find((p) => p.symbol === "META");
+  check("plan day 4 (before the gap): streak 3 in TSLA and NVDA; the stable vault will enter TSLA (largest r) and NVDA is left the rest; META's stock vault will enter",
+    pT.streak.long === 3 && pT.stable.action === "enter" && pM.stock.action === "enter" && pM.streak.short === 3 && plan.final === false && pT.userCutoff === C(4) - LEAD,
+    JSON.stringify([pT.streak, pT.stable, pN.stable, pM.stock, plan.stable]));
+
+  // ---------------------------------------------------------------- day 4's gap: the vaults act; a user is refused
+  await warp(C(4) - LEAD + 30);
+  const carolRefused = await refused(A.carol, pools.TSLA.pool, perpAbi, "requestDeposit", [0, 5n * ONE]);
+  check("a user's entry in the gap is refused (UserWindowClosed)", carolRefused === "UserWindowClosed", carolRefused);
+  const keyBefore = await read(STABLE, stableAbi, "requestSession");
+  check("a member's request in the gap belongs to the next session (the vault's window closed with the users')", Number(keyBefore) === C(5), `${keyBefore} vs ${C(5)}`);
+  const navBefore4 = await read(STABLE, stableAbi, "navNow");
+  k = keeper();
+  const posT = await read(STABLE, stableAbi, "position", [pools.TSLA.pool]), posN = await read(STABLE, stableAbi, "position", [pools.NVDA.pool]), posM = await read(sv("META"), stockAbi, "position");
+  plan = (await (async () => { for (let i = 0; i < 20; i++) { const p = (await api("/api/vault-plan")).body; if (p?.final) return p; await sleep(300); } return (await api("/api/vault-plan")).body; })());
+  const fT = plan.pools.find((p) => p.symbol === "TSLA"), fN = plan.pools.find((p) => p.symbol === "NVDA"), fM = plan.pools.find((p) => p.symbol === "META");
+  check("gap: the stable vault buys its TSLA hedge from the desk straight into the hedge tier (hedgeBuy, the desk sending the keeper's authorization)",
+    /stable TSLA: hedgeBuy [\d.,]+ for \$[\d.,]+ at the live price \(\+[\d.]+% on the last close\)/.test(k.text) && posT.unfilled > 0n, k.text.split("\n").filter((l) => /TSLA/.test(l)).join(" | ").slice(0, 800));
+  check("one NAV for every pool, the most crowded first: TSLA takes the room; what is left goes to NVDA (or it waits)", posT.unfilled > posN.unfilled && fT.stable.action === "enter" && ["enter", "stay-out", "wait"].includes(fN.stable.action),
+    `TSLA ${tok(posT.unfilled)} NVDA ${tok(posN.unfilled)}; ${fN.stable.action}: ${fN.stable.reason}`);
+  const lv3 = await read(pools.META.pool, perpAbi, "lastValue"), ownU = await read(sv("META"), stockAbi, "ownUsdc");
+  check("META's stock vault enters Long 2x with its own stock while shorts are crowded, within 1x (Long 2x tokens worth ≤ its own USDC)",
+    posM.unfilled > 8n * ONE && posM.unfilled * lv3 / 10n ** 10n <= ownU * 105n / 100n && fM.stock.action === "enter" && /stock META: asked to enter/.test(k.text), `${tok(posM.unfilled)} worth ${usd(posM.unfilled * lv3 / 10n ** 10n)} vs own ${usd(ownU)}`);
+  check("never both newly in on one pool: no stock vault enters TSLA or NVDA, the stable vault requests nothing in META",
+    (await read(sv("TSLA"), stockAbi, "position")).unfilled === 0n && (await read(sv("NVDA"), stockAbi, "position")).unfilled === 0n && (await read(STABLE, stableAbi, "position", [pools.META.pool])).unfilled === 0n);
+  check("plan day 4 final: amounts = what was requested on-chain; every field of the interface", plan.final === true && fT.stable.amount === posT.unfilled.toString() && fM.stock.amount === posM.unfilled.toString() &&
+    plan.stable?.vault === STABLE && plan.stable.navUsd && plan.stable.turnoverRoom != null && typeof plan.stable.exposure === "number" && /the most crowded first: TSLA/.test(plan.stable.reason) && plan.pools.every((p) => p.tiers.length === 4 && p.forecast && p.others && p.streak && p.stock?.vault && "exposure" in p.stock && typeof p.value === "string"),
+    JSON.stringify(plan).slice(0, 600));
+  const k2 = keeper();
+  check("a second run in the same gap sends nothing more", !/0x[0-9a-f]{64}\)/.test(k2.text) && k2.code === 0, k2.text.slice(-600));
+  const d4 = await settleDay(4);
+  const navAfter4 = await read(STABLE, stableAbi, "navNow");
+  check(`stable vault ≈ 0x on its entry day: NAV ${usd(navBefore4)} → ${usd(navAfter4)} while TSLA rose 0.99 % (bought at the live price, hedged)`, Number(navAfter4) / Number(navBefore4) - 1 < 0.002 && Number(navAfter4) / Number(navBefore4) - 1 > -0.003);
+
+  // ---------------------------------------------------------------- day 5: alice leaves; freed in the gap; paid right after the close
+  await tx(A.bob, STABLE, stableAbi, "syncMember", [A.alice.address]);   // anyone may book alice's priced deposit
+  const aliceShares1 = (await read(STABLE, stableAbi, "member", [A.alice.address])).shares;
+  await tx(A.alice, STABLE, stableAbi, "withdraw", [aliceShares1]);
+  await enter(A.carol, "TSLA", "long2x", 5);   // a user's entry pays a fee: the stable vault, the treasury, gets it
+  // bob leaves most of the META stock vault while it is in Long 2x: freed in the gap, paid right after the close
+  await tx(A.bob, sv("META"), stockAbi, "syncMember", [A.bob.address]);
+  const bobLeaves = (await read(sv("META"), stockAbi, "member", [A.bob.address])).shares * 8n / 10n;
+  await tx(A.bob, sv("META"), stockAbi, "withdraw", [bobLeaves]);
+  await warp(C(5) - LEAD + 30);
+  const hedgeT = (await read(STABLE, stableAbi, "position", [pools.TSLA.pool])).tokLo;
+  k = keeper();
+  const xs = await read(STABLE, stableAbi, "exits", [pools.TSLA.pool]);
+  const mx = await read(sv("META"), stockAbi, "exits"), mts = await read(sv("META"), stockAbi, "totalShares");
+  check("day 5's gap: the META stock vault frees at least bob's share of its Long 2x position (in shares, rounded up)", mx.length === 1 && mx[0].red > 0n && /stock META: asked to exit/.test(k.text), `${mx.length} exit(s); leaving ${bobLeaves} of ${mts}`);
+  const ts5 = await read(STABLE, stableAbi, "totalShares");
+  check("day 5's gap: the stable vault frees at least the leaver's share of its TSLA hedge (hedgeExit sent by the desk with the keeper's authorization)",
+    xs.length === 1 && /stable TSLA: asked to exit/.test(k.text) && xs[0].red > 0n, `${xs.length} exit(s) ${xs[0]?.red}; hedge ${tok(hedgeT)}; shares ${ts5}`);
+  const before = await read(USDC, mockAbi, "balanceOf", [A.alice.address]);
+  let paidAt = null;
+  const d5 = await settleDay(5);
+  const claim = await refused(A.alice, STABLE, stableAbi, "claim", [A.alice.address]);
+  paidAt = await chainNow();
+  const got = (await read(USDC, mockAbi, "balanceOf", [A.alice.address])) - before;
+  const day5 = await read(STABLE, stableAbi, "day", [BigInt(C(5))]);
+  check(`alice's withdrawal is paid right after the close (first try): ${usd(got)}`, claim === "accepted" && got > 0n && got === day5.usdcOut && /priced session/.test(d5.k.text), `${claim}; ${d5.k.text.split("\n").filter((l) => /stable/.test(l)).slice(-6).join(" | ").slice(0, 900)}`);
+  check("hedged: alice gets ≈ what her $2,000 was worth (the stock moved, the NAV only by funding and fees)", Number(got) > 1_970e6 && Number(got) < 2_030e6, usd(got));
+  check("the stable vault keeps no loose stock after its close (sold by the desk)", (await read(STABLE, stableAbi, "stockHeld", [pools.TSLA.pool])) === 0n);
+  const bobBefore = await read(USDC, mockAbi, "balanceOf", [A.bob.address]);
+  const bobClaim = await refused(A.bob, sv("META"), stockAbi, "claim", [A.bob.address]);
+  const bobGot = (await read(USDC, mockAbi, "balanceOf", [A.bob.address])) - bobBefore, mday5 = await read(sv("META"), stockAbi, "day", [5n]);
+  check(`bob's withdrawal from the META stock vault is paid right after the close (its loose stock sold to cover all it owes, rounded up): ${usd(bobGot)}`,
+    bobClaim === "accepted" && bobGot > 0n && bobGot === mday5.usdcOut && /stock: sold [\d.,]+ for \$[\d.,]+ at the live price [^\n]*members are owed/.test(d5.k.text), `${bobClaim}; ${d5.k.text.split("\n").filter((l) => /META/.test(l)).slice(-6).join(" | ").slice(0, 900)}`);
+
+  // ---------------------------------------------------------------- the site: health, history, events, activity, CSP
+  // the site's index reads the chain every 2 s here (30 s in production): wait until it has alice's claim
+  for (let i = 0; i < 120; i++) { const x = (await api(`/api/vault-activity/${A.alice.address}`)).body; if (x?.rows?.some((r) => r.ev === "Claimed")) break; await sleep(500); }
+  const h = (await api("/api/health")).body;
+  check("health: the vaults, the USDC, the user lead, the live pools apart from the retired one", h.vaults?.stable === STABLE && h.vaults.stock.length === 3 && h.vaults.stock.every((x) => x.vault === sv(x.symbol)) && h.usdc === USDC && h.userLeadSecs === LEAD &&
+    h.pools.length === 3 && h.retiredPools.length === 1 && h.retiredPools[0].pool === v1, JSON.stringify(h).slice(0, 700));
+  check("health: the keeper is fresh, ok, and its last gaps are recorded (done)", h.ok === true && h.vaultKeeper.length === 3 && h.vaultKeeper.every((x) => !x.stale && x.ok) && h.vaultKeeper.find((x) => x.symbol === "TSLA").lastGap?.result === "done" && typeof h.vaultKeeper[0].keeperEth === "number",
+    JSON.stringify(h.vaultKeeper).slice(0, 700));
+  const hs = (await api("/api/vault-history?v=stable")).body, hm = (await api("/api/vault-history?s=META")).body;
+  const row5 = hs.closes.find((x) => x.key === C(5));
+  check("history (stable): one row per session with a part per pool; at day 5 its TSLA hedge earned funding (longs crowded) and every pool's fees", row5 && BigInt(row5.pools.TSLA.inPool) > 0n && BigInt(row5.pools.TSLA.fundingTokens) > 0n && BigInt(row5.pools.TSLA.feeTokens) > 0n && row5.navUsd && row5.totalShares,
+    JSON.stringify(row5).slice(0, 600));
+  const mrow = hm.closes.find((x) => x.day === 5);
+  check("history (META stock vault): in Long 2x since day 4, it earns funding from the crowded shorts at day 5", mrow && BigInt(mrow.inPool) > 0n && BigInt(mrow.fundingTokens) > 0n && mrow.feeTokens === "0", JSON.stringify(mrow));
+  const ev = (await api("/api/vault-events?v=stable")).body, evm = (await api("/api/vault-events?v=META")).body;
+  check("events: the stable vault's closes, hedge buys, exits and sales, and the members' requests", ["Closed", "DayPriced", "Traded", "PerpEntered", "PerpExitRequested", "PerpClaimed", "Deposited", "WithdrawRequested", "Claimed"].every((e) => ev.rows.some((x) => x.ev === e)) && evm.rows.some((x) => x.ev === "PerpEntered"),
+    ev.rows.map((x) => x.ev).join(","));
+  const va = (await api(`/api/vault-activity/${A.alice.address}`)).body;
+  check("activity: alice's deposit, withdrawal request and claim (the paid amount)", ["Deposited", "WithdrawRequested", "Claimed"].every((e) => va.rows.some((x) => x.ev === e && x.kind === "stable")) && va.rows.find((x) => x.ev === "Claimed").usdc === got.toString() && va.next === null, JSON.stringify(va).slice(0, 600));
+  const page = await fetch(SITE + "/");
+  const csp = page.headers.get("content-security-policy") ?? "";
+  check("pages carry the Solana site's Content-Security-Policy (scripts from this site, Cloudflare's beacon and the page's own inline script by hash; requests to this site, the chain's RPC and the beacon's endpoint, nothing else)", /script-src 'self' https:\/\/static\.cloudflareinsights\.com 'sha256-[^']+'(;|$)/.test(csp) && /connect-src 'self' https:\/\/sepolia\.base\.org https:\/\/cloudflareinsights\.com(;|$)/.test(csp) && /frame-ancestors 'none'/.test(csp), csp);
+  const ah = (await fetch(SITE + "/api/health")).headers.get("content-security-policy");
+  check("API answers: default-src 'none'", /default-src 'none'/.test(ah ?? ""), ah);
+  check("the retired pool's days are still served by address", (await api(`/api/days?pool=${v1}`)).body?.retired === true);
+
+  // ---------------------------------------------------------------- the keeper's own record
+  const klog = fs.readFileSync(path.join(DIR, "keeper.log"), "utf8");
+  const bad = keeperAlerts().filter((a) => !/does not fit the day's limit/.test(a.title));
+  check("the keeper raised no alert (no failure, no missed gap, no stale publish, nothing stuck)", bad.length === 0, bad.map((a) => a.title).join(" | ").slice(0, 600));
+  check("no keeper run failed", !/FAILED/.test(klog), klog.split("\n").filter((l) => /FAILED/.test(l)).slice(0, 3).join(" | "));
+}
+
+main().then(() => {
+  fs.writeFileSync(path.join(DIR, "results.json"), JSON.stringify({ passed: results.filter((r) => r.ok).length, failed: failures, results }, null, 1));
+  log(`${results.filter((r) => r.ok).length} passed, ${failures} failed (${DIR}/results.json)`);
+  process.exit(failures ? 1 : 0);
+}, (e) => {
+  fs.writeFileSync(path.join(DIR, "results.json"), JSON.stringify({ passed: results.filter((r) => r.ok).length, failed: failures + 1, error: String(e?.stack ?? e), results }, null, 1));
+  log("ERROR", e?.stack ?? e);
+  process.exit(1);
+});
