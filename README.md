@@ -44,8 +44,10 @@ helpers.
 1. **Before the bell** (16:00 New York) you request an entry or an exit; it fills at that day's close. An entry can be
    taken back until the bell (the 0.1 % entry fee is kept).
 2. **About 30 minutes after the bell** the operator proposes the close with the sha256 of its price evidence: Yahoo's
-   final close, checked against Chainlink's feed for the stock **on Base mainnet** (within 1 %) and against Nasdaq's
-   official close once Nasdaq has published it. The operator can never propose a move over 50 % in a day.
+   final close, matched to the cent by Alpaca's consolidated-tape (SIP) daily close and, once Nasdaq has published it,
+   by Nasdaq's official close; a dividend added back on its ex-date must be listed with the same amount by a second
+   source; Chainlink's feed for the stock **on Base mainnet** must be within 1 %. Without Alpaca the close waits for
+   Nasdaq. The operator can never propose a move over 50 % in a day.
 3. **For 6 hours** the close can be disputed: an independent host recomputes it and rejects it on-chain if it differs.
 4. **Settlement**: the matched part of each side moves by its tier's multiple of the stock's move; the crowded side pays
    funding to the thin side. A tier can lose at most what it holds; it never goes negative.
@@ -228,7 +230,7 @@ gets its account opened once the rebate reaches $10.
 1. **The server never holds funds.** Stakes sit in a program-owned vault per market; only the program's payout math can
    move them.
 2. **The proposer submits a number, not a winner.** The resolver reads the official daily closes (Yahoo Finance chart
-   API; `PRICE_SOURCE=alpaca` switches to Alpaca SIP daily bars — both agree to the cent), computes the close-to-close
+   API; Alpaca's SIP daily bars agree with it to the cent), computes the close-to-close
    move and proposes it together with the **sha256 of the raw price response**. The winning range is derived
    **on-chain** from the market's thresholds.
    Before it proposes, the number has to pass three checks, and a failed check holds the market for the next run

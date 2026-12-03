@@ -1,7 +1,11 @@
 // The desk of the SharePot vaults on a test network: the counterparty of every vault trade. It trades only through the
 // vault program's `trade` instruction (the keeper and the desk both sign), at the live price — the last close moved by
-// the stock's move since (strategy.mjs deskValue: Yahoo's last regular trade, at most 2 minutes old while the market is
-// open) — with the rounding in the vault's favour: a purchase costs floor(usd(stock)), a sale pays ceil(usd(stock)).
+// the stock's move since (strategy.mjs deskValue) — with the rounding in the vault's favour: a purchase costs
+// floor(usd(stock)), a sale pays ceil(usd(stock)). The live price needs two feeds (solana-perp/sources.mjs
+// confirmedLive): while the market is open Yahoo's last regular trade and Alpaca's latest IEX trade, both at most
+// 2 minutes old and within 0.2 % of each other; while it is closed Yahoo's final price and Alpaca's SIP close of that
+// session (15 min after the bell), within 0.2 %. Otherwise there is no price and no trade, and the plan says why.
+// The keeper reads Alpaca's paper data key from ALPACA_ENV_FILE (Tokyo: the vaultkeeper's keys dir, deploy/alpaca.md).
 // So the stable vault buys its hedge at today's price, not yesterday's close (audit 2026-12-02, reliability 清單外-5:
 // it was not 0x on its entry day). The program bounds the price (±3 % of the last close): beyond it, no trade.
 // The desk key lives with the keeper on the Tokyo host, never on the web server (audit 清單外 D).

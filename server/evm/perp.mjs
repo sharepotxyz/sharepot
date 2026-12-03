@@ -4,11 +4,14 @@
 // pool that fails is reported and the next one still runs:
 //   1. schedule — keeps the next PERP_AHEAD_DAYS of NYSE sessions scheduled on-chain (cutoff = that day's closing bell,
 //      early closes included). The contract has no calendar of its own: a day that is not scheduled takes no requests.
-//   2. propose — once a session's close is final and confirmed, proposes the day's token value: the last settled value
-//      times each session's total-return move since (closeMove in prices.mjs: Yahoo's close, matched to the cent by
-//      Nasdaq's official close, the dividend going ex that day added back so an ex-dividend drop is no gift to the
-//      shorts). The first settlement proposes the close itself. Chainlink's on-chain price on Base mainnet must agree
-//      within PERP_CHAINLINK_MAX_BPS, or the day is held for a human.
+//   2. propose — once a session's close is official and its dividend confirmed, proposes the day's token value: the
+//      last settled value times each session's total-return move since (closeMove in prices.mjs with the official rule,
+//      officialClose: Yahoo's close on the same cent as Alpaca's SIP daily close, readable 15 min after the bell, with
+//      Nasdaq's official close a third check; Yahoo and Nasdaq to the cent when Alpaca cannot answer; plus the dividend
+//      going ex that day, added back so an ex-dividend drop is no gift to the shorts, once a second source lists the
+//      same amount: confirmDividends). The first settlement proposes the close itself. Chainlink's on-chain price on
+//      Base mainnet must agree within PERP_CHAINLINK_MAX_BPS, or the day is held for a human; it is a sanity check
+//      only, never the second source of a close.
 //   3. settle — after the dispute window (anyone may; the operator key pays the gas).
 // Nothing is ever paid out on a user's behalf: a filled entry is already the user's position, and a filled exit waits
 // for its owner to withdraw it on the site (claim). Gains, losses and funding stay in the position and compound.
@@ -31,14 +34,15 @@
 //
 //   env: EVM_CHAIN (a chains.json entry with `perps`: [{symbol, pool, token, deployBlock, feed, mainnetToken}]),
 //        PERP_SYMBOL (only these pools, comma-separated labels: NVDA = the live NVDA pool, NVDA-old-203e = a retired one), EVM_PROPOSER_KEY_FILE (the operator key), DATA_DIR,
-//        PERP_AHEAD_DAYS (14), PERP_PROPOSE_DELAY_SECS (1800), PERP_CHAINLINK_MAX_BPS (100), CHAINLINK_RPC (https://mainnet.base.org)
+//        PERP_AHEAD_DAYS (14), PERP_PROPOSE_DELAY_SECS (1800), PERP_CHAINLINK_MAX_BPS (100), CHAINLINK_RPC (https://mainnet.base.org),
+//        ALPACA_ENV_FILE (the Alpaca paper data key's file; without it the close waits for Nasdaq, the rule before Alpaca)
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { createPublicClient, http, parseAbiItem, getContract } from "viem";
 import { base } from "viem/chains";
 import { publicClient, walletFor, chainCfg, CHAIN_KEY, erc20Abi } from "./chain.mjs";
-import { sessions, closeMove, nyDate, addDays, yahooDaily, nasdaqClose, SECOND_SOURCE_GRACE_SECS } from "../prices.mjs";
+import { sessions, closeMove, nyDate, addDays, yahooDaily, nasdaqClose, officialClose, confirmDividends } from "../prices.mjs";
 import { withRetry, guardProcess, firstLine } from "../retry.mjs";
 import { notify, notifyFlush } from "../notify.mjs";
 
@@ -52,10 +56,11 @@ const PROPOSE_DELAY = Number(process.env.PERP_PROPOSE_DELAY_SECS ?? 1800);
 const CHAINLINK_MAX_BPS = Number(process.env.PERP_CHAINLINK_MAX_BPS ?? 100);
 // The feed updates on a 0.5 % move or a heartbeat, so a quiet stock leaves it untouched for a day or more (27.6 h seen
 // mid-week; a weekend adds two days): only a last update older than this before the close means a dead feed, and a dead
-// feed is no second source (audit 11-22 F003; widened in the second review)
+// feed checks nothing (audit 11-22 F003; widened in the second review). Chainlink is a sanity check only since 2026-12-03:
+// it can hold a day, never confirm a close.
 const CHAINLINK_MAX_AGE_SECS = Number(process.env.PERP_CHAINLINK_MAX_AGE_SECS ?? 100 * 3600);
-// The second source sees only the day's close; a dividend (Yahoo alone) adds to the move, so a large one waits for a
-// human (these stocks pay well under 1 % a quarter)
+// A dividend adds to the move (confirmed by a second source first: confirmDividends); a large one waits for a human
+// even then (these stocks pay well under 1 % a quarter)
 const MAX_DIVIDEND_YIELD = Number(process.env.PERP_MAX_DIVIDEND_PCT ?? 2) / 100;
 // The guardian rejects a proposal it still cannot recompute this close to the end of its dispute window
 const REJECT_UNVERIFIED_SECS = Number(process.env.PERP_REJECT_UNVERIFIED_SECS ?? 3600);
@@ -152,7 +157,7 @@ async function chainlinkAt(pool, ts) {
 // ---------------------------------------------------------------- the value of a day
 
 /** The total-return move of `symbol` from the close of `fromDate` to the close of `toDate` over the daily bars that
- *  exist, with the same guards as closeMove on the target close (final bar, Nasdaq to the cent or its grace period). */
+ *  exist, with the same guards as closeMove on the target close (final bar, the official close rule). */
 async function gapMove(symbol, fromDate, toDate, now) {
   const [cal] = await sessions(toDate, toDate);
   if (!cal) return { ok: false, alert: true, reason: `${toDate} is not a session` };
@@ -162,24 +167,18 @@ async function gapMove(symbol, fromDate, toDate, now) {
   if (i1 <= i0) return { ok: false, reason: `no ${symbol} daily close for ${toDate} yet` };
   if (lastTradeTs != null && lastTradeTs < cal.close) return { ok: false, reason: `the ${toDate} bar is not final yet` };
   const cur = bars[i1];
-  let crossCheck;
-  try {
-    const nd = await nasdaqClose(symbol, toDate);
-    if (nd && Math.abs(nd.close - cur.close) > 0.005) return { ok: false, alert: true, reason: `Yahoo ${cur.close} and Nasdaq ${nd.close} disagree on ${toDate}` };
-    if (nd) crossCheck = { source: "nasdaq", via: nd.via, close: nd.close, agreed: true };
-    else if (now < cal.close + SECOND_SOURCE_GRACE_SECS) return { ok: false, reason: `waiting for Nasdaq's ${toDate} close` };
-    else crossCheck = { source: "nasdaq", agreed: null, note: "no second-source close within the grace period; primary used alone" };
-  } catch (e) {
-    if (now < cal.close + SECOND_SOURCE_GRACE_SECS) return { ok: false, reason: `second source unreachable; retrying` };
-    crossCheck = { source: "nasdaq", agreed: null, note: "second source unreachable after the grace period" };
-  }
+  let nasdaq;
+  try { nasdaq = { value: await nasdaqClose(symbol, toDate) }; } catch (e) { nasdaq = { error: e }; }
+  const o = await officialClose(symbol, toDate, cur.close, now, nasdaq);
+  if (!o.ok) return o;
   const r4 = (x) => Math.round(x * 10_000) / 10_000, c4 = (x) => BigInt(Math.round(x * 10_000));
   const steps = bars.slice(i0 + 1, i1 + 1).map((b, k) => ({ date: b.date, prevClose: r4(bars[i0 + k].close), close: r4(b.close), dividend: r4(b.dividend) }));
   return {
     ok: true,
     apply: (v) => steps.reduce((acc, st) => (acc * c4(st.close + st.dividend)) / c4(st.prevClose), v),   // floor per step
-    detail: { symbol, source: "yahoo", date: toDate, close: r4(cur.close), prevDate: fromDate, prevClose: r4(bars[i0].close), dividend: r4(cur.dividend), gapSteps: steps, lastTradeTs, crossCheck },
+    detail: { symbol, source: "yahoo", date: toDate, close: r4(cur.close), prevDate: fromDate, prevClose: r4(bars[i0].close), dividend: r4(cur.dividend), gapSteps: steps, lastTradeTs, crossCheck: o.crossCheck, official: o.official },
     evidence: { source: url, response: raw },
+    moreEvidence: o.evidence,
   };
 }
 
@@ -193,33 +192,34 @@ export async function valueFor(pool, date, lastValue, lastDate, now, { knownClos
   const evidence = [], details = [];
   let value;
   if (lastValue === 0n || lastDate === null) {
-    const m = await closeMove(SYMBOL, date, now);
+    const m = await closeMove(SYMBOL, date, now, null, { official: true });
     if (!m.ok) return { ok: false, reason: m.reason, alert: !!m.alert };
-    details.push(m.detail); evidence.push(m.evidence);
+    details.push(m.detail); evidence.push(m.evidence, ...(m.moreEvidence ?? []));
     value = BigInt(Math.round(m.detail.close * 10_000)) * (SCALE / 10_000n);
   } else {
     const between = await sessions(addDays(lastDate, 1), date);
     if (!between.length || between[between.length - 1].date !== date) return { ok: false, alert: true, reason: `${date} is not a session after ${lastDate}` };
     value = lastValue;
     if (between.length === 1) {
-      const m = await closeMove(SYMBOL, date, now);
+      const m = await closeMove(SYMBOL, date, now, null, { official: true });
       if (!m.ok) return { ok: false, reason: `${date}: ${m.reason}`, alert: !!m.alert };
-      details.push({ ...m.detail, movePpm: m.value }); evidence.push(m.evidence);
+      details.push({ ...m.detail, movePpm: m.value }); evidence.push(m.evidence, ...(m.moreEvidence ?? []));
       value = value * (PPM + BigInt(m.value)) / PPM; // floor; a move is always > −100 %
     } else {
       // Skipped days in between — a data problem, or a closure the rule-based calendar cannot know about: take the
       // move from the last settled close straight to this one over the daily bars that actually exist, so a day that
       // never traded is simply not there (closeMove would wait forever for its bar).
       const g = await gapMove(SYMBOL, lastDate, date, now);
-      if (!g.ok) return g;
-      details.push(g.detail); evidence.push(g.evidence);
+      if (!g.ok) return { ok: false, reason: g.reason, alert: !!g.alert };
+      details.push(g.detail); evidence.push(g.evidence, ...(g.moreEvidence ?? []));
       value = g.apply(value);
     }
   }
   const last = details[details.length - 1];
-  // Inputs the second source never sees (audit 11-22 F003): the move is (close + dividend) / previous close, and only the
-  // close is checked against Nasdaq or Chainlink. The previous close must be the one this host recorded when that day
-  // settled — Yahoo rewriting it (a split, a data error) waits for a human — and a dividend over the cap waits too.
+  // Inputs the close's confirmation never sees (audit 11-22 F003): the move is (close + dividend) / previous close, and
+  // only the close is checked against Alpaca and Nasdaq. The previous close must be the one this host recorded when that
+  // day settled — Yahoo rewriting it (a split, a data error) waits for a human; a dividend over the cap waits too, and
+  // every dividend needs a second source listing the same amount (confirmDividends; the NVDA 2026-12-02 incident).
   const prev = details[0];
   if (knownCloses && lastDate && knownCloses[lastDate] != null && prev?.prevClose != null && Math.abs(prev.prevClose - knownCloses[lastDate]) > 0.005) {
     // Yahoo restates every earlier close on the new share basis from a split's day on: the split it reports for this
@@ -236,7 +236,12 @@ export async function valueFor(pool, date, lastValue, lastDate, now, { knownClos
       return { ok: false, alert: true, reason: `${step.date}: Yahoo reports a dividend of ${step.dividend}, ${((step.dividend / step.close) * 100).toFixed(2)} % of the close — over the ${MAX_DIVIDEND_YIELD * 100} % this job takes without a human (if it is real, raise PERP_MAX_DIVIDEND_PCT on both hosts for that day)` };
     }
   }
-  let chainlink = null, chainlinkOk = false;
+  // The dividends of every session the move spans (none for the first settlement: its value is the close itself)
+  const steps = details.flatMap((d) => d.gapSteps ?? (d.movePpm != null ? [{ date: d.date, dividend: d.dividend }] : []));
+  const divs = steps.length ? await confirmDividends(SYMBOL, steps) : { ok: true, checks: [], evidence: [] };
+  if (!divs.ok) return { ok: false, alert: !!divs.alert, reason: divs.reason };
+  evidence.push(...divs.evidence);
+  let chainlink = null;
   try {
     const cal = await sessions(date, date);
     const cl = await chainlinkAt(pool, cal[0].close);
@@ -254,18 +259,17 @@ export async function valueFor(pool, date, lastValue, lastDate, now, { knownClos
       if (diffBps > CHAINLINK_MAX_BPS) {
         return { ok: false, alert: true, reason: `Chainlink ${Number(cl.price) / 1e8} vs close×multiplier ${Number(expected) / 1e8} differ by ${diffBps} bps (> ${CHAINLINK_MAX_BPS})` };
       }
-      chainlinkOk = true;
     }
   } catch (e) {
     chainlink = { ...(chainlink ?? {}), error: firstLine(e).replace(/https?:\/\/\S+/g, "<url>") };   // this text is hashed on-chain forever: no URLs in it
   }
-  // Two sources must agree before a value goes on-chain: Yahoo's close plus Nasdaq's official close to the cent, or plus
-  // Chainlink within the limit. Yahoo alone (Nasdaq silent past its grace period and Chainlink unavailable) holds the day.
-  const nasdaqOk = last?.crossCheck?.agreed === true;
-  if (!nasdaqOk && !chainlinkOk) {
-    return { ok: false, alert: true, reason: `only one source for ${date}: Nasdaq ${last?.crossCheck?.note ?? "has not confirmed"}; Chainlink ${chainlink?.error ?? "unavailable"} — holding until a second source agrees` };
+  // The close must be official (two sources on one cent: officialClose) before a value goes on-chain. Chainlink is no
+  // longer a second source: a feed price within 1 % cannot confirm a close to the cent and never sees a dividend (it
+  // passed the dividend-less NVDA 2026-12-02 proposal, 20 bps off), so Yahoo with Chainlink alone holds the day.
+  if (last?.official?.agreed !== true) {
+    return { ok: false, alert: true, reason: `the ${date} close is not confirmed as official (${last?.crossCheck?.note ?? "no confirming source"}) — holding until two sources agree to the cent` };
   }
-  const doc = { symbol: SYMBOL, date, from: lastDate, lastValue: lastValue.toString(), value: value.toString(), sessions: details, chainlink, evidence };
+  const doc = { symbol: SYMBOL, date, from: lastDate, lastValue: lastValue.toString(), value: value.toString(), sessions: details, dividends: divs.checks, chainlink, evidence };
   return { ok: true, value, doc };
 }
 
