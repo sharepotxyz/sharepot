@@ -2,10 +2,14 @@
 // Never throws: alerting must not take the caller down. Throttled per key (default 30 min). Config file
 // ~/secrets/telegram.json = { "bot_token": "...", "chat_id": "..." }; without it every call is a silent no-op.
 // NOTIFY_EXEC=<program> hands the alert to that program instead (args: title, body, key) — for a host that already has
-// its own alerting and no Telegram config of its own.
+// its own alerting and no Telegram config of its own. It waits for the program (up to 20 s).
+// NOTIFY_SPOOL=<file> appends the alert as one JSON line ({at, title, body, key}) and returns at once: for a process
+// that must never wait on Telegram and holds no Telegram config (the vault keeper, an unprivileged user on Tokyo,
+// whose root wrapper validates the spool and forwards it after the run; audit 2026-12-02 fix review R-2 / FR-5).
 import fs from "node:fs"; import path from "node:path"; import os from "node:os"; import { spawnSync } from "node:child_process";
 const CFG = process.env.TELEGRAM_CONFIG ?? path.join(os.homedir(), "secrets", "telegram.json");
 const EXEC = process.env.NOTIFY_EXEC ?? null;
+const SPOOL = process.env.NOTIFY_SPOOL || null;
 // Throttle state lives on disk: the resolver is a fresh process every cron run, so an in-memory map would re-send.
 const STATE = process.env.NOTIFY_STATE ?? path.join(os.homedir(), ".sharepot-notify.json");
 // Both networks alert alike and may share one chat and one state file: every alert names its network, and a devnet
@@ -26,10 +30,11 @@ export function notify(title, body, key = title, throttleMin = 30) {
 export const notifyFlush = () => Promise.allSettled([...inflight]);
 async function send(title, body, key, throttleMin) {
   try {
-    if (!EXEC && !fs.existsSync(CFG)) return false;
+    if (!SPOOL && !EXEC && !fs.existsSync(CFG)) return false;
     const now = Date.now(), st = loadState(); if (key) key = `${NET}:${key}`;
     if (key && st[key] && now - st[key] < throttleMin * 60_000) return false;
     if (key) { st[key] = now; for (const k of Object.keys(st)) if (now - st[k] > 7 * 864e5) delete st[k]; fs.writeFileSync(STATE, JSON.stringify(st)); }
+    if (SPOOL) { fs.appendFileSync(SPOOL, JSON.stringify({ at: Math.floor(now / 1000), title: `SharePot [${NET}] · ${title}`.slice(0, 300), body: String(body).slice(0, 3000), key: String(key ?? title).slice(0, 200) }) + "\n", { mode: 0o600 }); return true; }
     if (EXEC) return spawnSync(EXEC, [`SharePot [${NET}] · ${title}`, String(body).slice(0, 3000), String(key ?? title)], { stdio: "ignore", timeout: 20_000 }).status === 0;
     const { bot_token, chat_id } = JSON.parse(fs.readFileSync(CFG, "utf8"));
     const text = `SharePot [${NET}] · ${title}\n${body}`.slice(0, 3900);

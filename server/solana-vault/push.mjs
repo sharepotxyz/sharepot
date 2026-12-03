@@ -11,7 +11,7 @@ import { execFile } from "node:child_process";
 /** { host, key, dir, timeoutMs } from the keeper's checked config (config.mjs), or null when pushing is off. */
 export function pushTarget(cfg) {
   if (!cfg.pushHost) return null;
-  return { host: cfg.pushHost, key: cfg.pushKey, dir: cfg.pushDir ?? "data", timeoutMs: (cfg.pushTimeoutSecs ?? 15) * 1000 };
+  return { host: cfg.pushHost, key: cfg.pushKey, dir: cfg.pushDir ?? "data", timeoutMs: (cfg.pushTimeoutSecs ?? 10) * 1000 };
 }
 
 const SAFE = /^[A-Za-z0-9._/-]+$/;

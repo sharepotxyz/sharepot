@@ -24,12 +24,12 @@ export const KEEPER_SETTINGS = Object.freeze({
   // alert when the keeper's SOL (it pays every fee) is below this
   VAULT_KEEPER_MIN_SOL: [0.1, "num", 0, 1000],
   // the site's host: the keeper copies its public files there after writing them (unset = the site reads DATA_DIR)
-  VAULT_PUSH_HOST: [null, "str"], VAULT_PUSH_KEY: [null, "file"], VAULT_PUSH_DIR: ["data", "str"], VAULT_PUSH_TIMEOUT_SECS: [15, "int", 2, 120],
+  VAULT_PUSH_HOST: [null, "str"], VAULT_PUSH_KEY: [null, "file"], VAULT_PUSH_DIR: ["data", "str"], VAULT_PUSH_TIMEOUT_SECS: [10, "int", 2, 120],
   // the test desk keeps at least this much (whole USDC / whole stock tokens) after a trade
   DESK_MIN_USDC: [100_000, "num", 0, 1e12], DESK_MIN_STOCK: [200, "num", 0, 1e9],
 });
 // read by other processes from the same names (the site, the demo bots): not a typo when the keeper sees them
-const OTHERS = new Set(["VAULT_P", "VAULT_KEEPER_STALE_SECS", "VAULT_EVENTS_MAX", "VAULT_ROWS_PER_ADDRESS", "VAULT_SYNC_MAX_TX"]);
+const OTHERS = new Set(["VAULT_P", "VAULT_KEEPER_STALE_SECS", "VAULT_EVENTS_MAX", "VAULT_ROWS_PER_ADDRESS", "VAULT_MEMBER_ROWS_MAX", "VAULT_SYNC_MAX_TX"]);
 
 const camel = (k) => k.replace(/^(VAULT|DESK)_/, (m, p) => (p === "DESK" ? "desk_" : "")).toLowerCase().replace(/_([a-z])/g, (m, c) => c.toUpperCase());
 

@@ -89,19 +89,32 @@ test("a bad setting stops the keeper with a log line and an alert (it used to th
   assert.ok(alerts().some((x) => /solana-nosuchnet: the keeper cannot start/.test(x.title)));
 });
 
-test("a run stopped at its deadline counts as a failure: failing-vault.json is written (the 30-min alert sees it), exit 3", async () => {
+test("an RPC that never answers: every read has a budget, so the run ends itself before its deadline, as a failure (failing-vault.json)", async () => {
   const hang = http.createServer(() => {});   // an RPC that accepts and never answers
   await new Promise((r) => hang.listen(0, "127.0.0.1", r));
   const keyFile = path.join(tmp, "keeper.json"); fs.writeFileSync(keyFile, JSON.stringify([...keeper.secretKey]), { mode: 0o600 });
   const data = path.join(tmp, "deadline-data");
-  fs.rmSync(alertsFile, { force: true });
   try {
-    const r = await runKeeper({ CLUSTER_RPC: `http://127.0.0.1:${hang.address().port}`, RPC_TIMEOUT_MS: "120000", VAULT_RUN_DEADLINE_SECS: "10", VAULT_KEEPER_KEY_FILE: keyFile, DATA_DIR: data }, 40);
-    assert.equal(r.code, 3, r.out);
+    const t0 = Date.now();
+    const r = await runKeeper({ CLUSTER_RPC: `http://127.0.0.1:${hang.address().port}`, RPC_TIMEOUT_MS: "120000", VAULT_RUN_DEADLINE_SECS: "20", VAULT_KEEPER_KEY_FILE: keyFile, DATA_DIR: data }, 60);
+    assert.equal(r.code, 1, r.out); assert.ok(Date.now() - t0 < 20_000, "ended before its deadline");
     const f = JSON.parse(fs.readFileSync(path.join(data, "perp", "solana-localnet", pool.address, "failing-vault.json"), "utf8"));
-    assert.match(f.last, /deadline/); assert.ok(f.since > 0);
-    assert.ok(alerts().some((a) => /stopped at its 10 s deadline/.test(a.title)));
+    assert.match(f.last, /snapshot: over its \d+ s budget/); assert.ok(f.since > 0);
   } finally { hang.closeAllConnections(); hang.close(); }
+});
+
+test("a run stopped at its deadline counts as a failure (failing-vault.json), says where it was, exits 3", async () => {
+  const data = path.join(tmp, "deadline-data2"), script = path.join(tmp, "deadline.mjs");
+  fs.writeFileSync(script, `const R = await import(${JSON.stringify(new URL("./run.mjs", import.meta.url).href)});
+const C = await import(${JSON.stringify(new URL("../solana-perp/chain.mjs", import.meta.url).href)});
+R.runState.pools = C.POOLS; R.runState.dataRoot = ${JSON.stringify(data)}; R.runState.step = "stable gap action";
+R.armDeadline(1); setInterval(() => {}, 1000);`);
+  fs.rmSync(alertsFile, { force: true });
+  const r = await new Promise((ok) => { const c = spawn(process.execPath, [script], { env: process.env, stdio: ["ignore", "pipe", "pipe"] }); let out = ""; c.stdout.on("data", (b) => { out += b; }); c.stderr.on("data", (b) => { out += b; }); c.on("exit", (code) => ok({ code, out })); });
+  assert.equal(r.code, 3, r.out); assert.match(r.out, /deadline .*at "stable gap action"/);
+  const f = JSON.parse(fs.readFileSync(path.join(data, "perp", "solana-localnet", pool.address, "failing-vault.json"), "utf8"));
+  assert.match(f.last, /deadline/);
+  assert.ok(alerts().some((a) => /stopped at its 1 s deadline/.test(a.title) && /at "stable gap action"/.test(a.body)), JSON.stringify(alerts()));
 });
 
 test("stray accounts: 400 empty token accounts of the Authority cost one listing, no balance calls; the claimed exit is swept and resolved", async () => {
@@ -245,9 +258,49 @@ test("the stable vault's gap entry is one hedge_buy (keeper + desk), sized under
   const hb = sent[0].find((x) => x.data.subarray(0, 8).equals(disc("hedge_buy")));
   assert.ok(hb.data.readBigUInt64LE(8) <= usd6(500), `${hb.data.readBigUInt64LE(8)}`); assert.equal(hb.data.readBigUInt64LE(16), tok(5));
   await notifyFlush();
-  assert.ok(alerts().some((a) => /does not fit the day's limit/.test(a.title) && /-0-6$/.test(a.key)), JSON.stringify(alerts().map((a) => a.title)));
+  // in the gap no alert at once for it (R-6): the plan held it back and the gap's missed-close alert reports the reason
+  assert.ok(!alerts().some((a) => /does not fit the day's limit/.test(a.title)), JSON.stringify(alerts().map((a) => a.title)));
   // an entry larger than it now wants: the keeper does not cancel (admin only); nothing is sent
   sent.length = 0;
   r = await R.act(pool, { now, failed: [], vaults: [V, null] }, P({ action: "reduce", target: tok(5), amount: tok(15), reason: "" }, { base: 0n, reqIn: tok(20) }), keeper, deskObj);
   assert.equal(sent.length, 0); assert.match(r.did.join(" | "), /only the admin can take an entry back/);
+});
+
+test("R-2: with NOTIFY_SPOOL an alert is one appended line, never a wait on Telegram (the slow NOTIFY_EXEC is not even called)", async () => {
+  const spool = path.join(tmp, "spool.jsonl"), slow = path.join(tmp, "slow-notify.sh"), mark = path.join(tmp, "slow-called");
+  fs.writeFileSync(slow, `#!/bin/sh\ntouch '${mark}'; sleep 20\n`, { mode: 0o755 });
+  const code = `const { notify, notifyFlush } = await import(${JSON.stringify(new URL("../notify.mjs", import.meta.url).href)});
+const t0 = Date.now(); notify("A", "first", "k1"); notify("B", "second \\n with $(touch /tmp/never)", "k2"); await notifyFlush(); console.log(Date.now() - t0);`;
+  const r = await new Promise((ok) => { const c = spawn(process.execPath, ["--input-type=module", "-e", code], { env: { ...process.env, NOTIFY_SPOOL: spool, NOTIFY_EXEC: slow, NOTIFY_STATE: path.join(tmp, "spool-state.json") }, stdio: ["ignore", "pipe", "pipe"] }); let out = ""; c.stdout.on("data", (b) => { out += b; }); c.stderr.on("data", (b) => { out += b; }); c.on("exit", () => ok(out)); });
+  assert.ok(Number(r) < 1000, `notify took ${r} ms`);
+  assert.ok(!fs.existsSync(mark), "the exec was not used");
+  const lines = fs.readFileSync(spool, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.deepEqual(lines.map((l) => l.title), ["SharePot [localnet] · A", "SharePot [localnet] · B"]);
+  assert.equal(lines[1].key, "localnet:k2"); assert.ok(lines[1].at > 0);
+});
+
+test("R-13: a send its step abandoned stays on record; the next run looks it up and waits while it may still land", async () => {
+  const data = path.join(tmp, "inflight-data");
+  // this run: the stable vault's send goes out (its signature is recorded first) and never comes back
+  R.runState.inflight = null;
+  await R.inflightCheck(pool, data);   // a fresh record for this pool
+  R.io.send = (ixs, signers, opts) => { opts?.beforeSend?.("SigAbandoned111111111111111111111111111111111111111111111111111"); return new Promise(() => {}); };
+  await assert.rejects(R.within("stable gap action", 1, (b) => R.__ksendForTest(b, [ComputeBudgetProgram.setComputeUnitLimit({ units: 1 })], [keeper]), 0), /over its 1 s budget/);
+  const file = path.join(data, "perp", "solana-localnet", pool.address, "vault-inflight.json");
+  assert.equal(JSON.parse(fs.readFileSync(file, "utf8"))[0].kind, 0);
+  // next run: not seen yet and young → the stable vault waits; the stock vault does not
+  let asked = 0;
+  C.conn.getSignatureStatuses = async (sigs) => { asked++; return { value: sigs.map(() => null) }; };
+  let busy = await R.inflightCheck(pool, data);
+  assert.ok(busy.has(0) && !busy.has(1)); assert.equal(asked, 1);
+  // landed meanwhile → done with
+  C.conn.getSignatureStatuses = async (sigs) => ({ value: sigs.map(() => ({ confirmationStatus: "confirmed", err: null })) });
+  busy = await R.inflightCheck(pool, data);
+  assert.equal(busy.size, 0); assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), []);
+  // never seen and older than a blockhash lives → void, sent again is fine
+  fs.writeFileSync(file, JSON.stringify([{ sig: "SigOld", at: Math.floor(Date.now() / 1000) - 600, kind: 1 }]));
+  C.conn.getSignatureStatuses = async (sigs) => ({ value: sigs.map(() => null) });
+  assert.equal((await R.inflightCheck(pool, data)).size, 0);
+  R.io.send = async (ixs) => { sent.push(ixs); return `sig${sent.length}`; };
+  R.runState.inflight = null;
 });

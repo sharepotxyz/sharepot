@@ -315,10 +315,35 @@ test("the program's turnover cap (engine.rs turnover_left): last NAV × bps + th
   assert.equal(small.capped, true); assert.equal(small.q.stock, tok(2.5)); assert.ok(small.q.usdc <= usd(250));
   const s2 = K.fitTurnover(sell, usd(100), usd(400), V100, M);
   assert.ok(s2.capped && s2.q.usdc <= usd(500) && s2.q.usdc >= usd(499.99), `the sale is cut to what is short + what is left: ${s2.q.usdc}`);
+  const s3 = K.fitTurnover(sell, 0n, usd(400), V100, M);
+  assert.ok(s3.capped && s3.q.usdc >= usd(400) && s3.q.usdc - usd(400) <= K.usdOf(1n, V100, M, true), "nothing left: still all that is owed, rounded up by at most one stock unit");
   assert.deepEqual(K.fitTurnover(buy, 0n, 0n, V100, M), { q: null, capped: true });
   // the virtual holder in a payout: red × (nav + 1) / (ts + 1e6)
   assert.equal(K.payoutOf(5n * 10n ** 12n, usd(10_000), 10n ** 13n), (5n * 10n ** 12n * (usd(10_000) + 1n)) / (10n ** 13n + 1_000_000n));
   assert.equal(K.payoutOf(0n, usd(1), 10n), 0n);
+});
+
+test("R-4: a single member withdraws everything, the stock rose a little before the exit filled: the paying sale covers all she is owed, she claims", () => {
+  // the program's side (engine.rs sold / turnover_left / claim), with the one stock unit of rounding it exempts
+  const tol = (value) => K.usdOf(1n, value, M, true);
+  const sold = (v, q, value) => {
+    const short = K.maxB(v.owed - v.usdc, 0n), counted = K.maxB(q.usdc - short - tol(value), 0n);
+    if (counted > K.turnoverLeft(v, v.lastSettled)) return "TurnoverCap";
+    v.usdc += q.usdc; v.stock -= q.stock; v.turnoverDay = v.lastSettled; v.turnoverUsed = big0(v) + counted; return "ok";
+  };
+  const big0 = (v) => (v.turnoverDay === v.lastSettled ? v.turnoverUsed : 0n);
+  let stuck = 0;
+  for (let bp = 1; bp <= 300; bp += 7) {
+    // she leaves at close 10 (owed $10,000, all the vault had, now 16.666… tokens at $600 in its stock); the exit fills
+    // at close 11 with the stock up bp/100 %: last NAV is 0 (everyone left) and close 10's flows no longer count
+    const value = (600n * T8 * (10_000n + BigInt(bp))) / 10_000n;
+    const v = { usdc: 0n, owed: usd(10_000), stock: tokensOfUsd10k(), lastNav: 0n, turnoverBps: 10_000, lastPricedDay: 10, lastFlowUsd: usd(10_000), turnoverDay: 0, turnoverUsed: 0n, lastSettled: 11 };
+    const want = K.stockRebalance({ usdcOwn: v.usdc - v.owed, looseStock: v.stock, inPool: 0n, value, m: M });
+    const q0 = K.sellQuote(want.stock, value, M, 1n), f = K.fitTurnover(q0, K.turnoverLeft(v, 11), v.owed - v.usdc, value, M, 1n);
+    if (!f.q || sold(v, f.q, value) !== "ok" || v.usdc < v.owed) stuck++;
+  }
+  assert.equal(stuck, 0, "the last claimer was left short");
+  function tokensOfUsd10k() { return K.tokensOfUsd(usd(10_000), 600n * T8, M, true); }
 });
 
 test("stray accounts of a vault's Authority: one listing with balances, empties and its own account skipped, largest first, capped", () => {

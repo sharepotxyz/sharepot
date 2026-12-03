@@ -1,10 +1,13 @@
 // SharePot vaults keeper on Solana — the run itself (keeper.mjs is the entry: it checks the settings, arms the deadline
-// and imports this). One idempotent tick, from cron every 2 minutes under flock on the Tokyo host (the keeper and desk
-// keys live only there; audit 2026-12-02 清單外 D), for every pool of the network that has vaults (server/
+// and imports this). One idempotent tick, from cron every 2 minutes under flock on the Tokyo host, as the
+// unprivileged user `vaultkeeper` (the keeper and desk keys live only there, audit 2026-12-02 清單外 D; not as root,
+// fix review FR-5: scripts/solana-vault-keeper-cron.sh), for every pool of the network that has vaults (server/
 // solana-perps.json `vaultProgramId` + `usdcMint`). Every decision is taken from the chain's state at that moment; on
-// disk it keeps its streak counter (vault-streaks.json), its gap record (vault-gap.json, for the missed-gap alert) and
-// the files it publishes: vault-plan.json, vault-history.json and vault-status.json, which it copies to the site's
-// data dir on the VPS after writing them (push.mjs; a failed copy alerts and the run goes on).
+// disk it keeps its streak counter (vault-streaks.json), its gap record (vault-gap.json, for the missed-gap alert),
+// the sends that may still land (vault-inflight.json) and the files the site shows: vault-plan.json,
+// vault-history.json and vault-status.json. On Tokyo the root wrapper copies those to the site after the run; with
+// VAULT_PUSH_HOST set (a keeper that publishes itself: the e2e) it copies them itself, once at the end of the run
+// (push.mjs). Its alerts go to NOTIFY_SPOOL there (never a wait on Telegram: fix review R-2).
 //
 // Each run, per pool and per vault — each vault and each step on its own time budget (VAULT_STEP_BUDGET_SECS), one
 // vault's failure never stops the other (audit 清單外 A, reliability 清單外-4):
@@ -47,12 +50,21 @@ import * as K from "./strategy.mjs";
 // the checked settings (keeper.mjs passes them in; the defaults when imported by a test)
 let CFG = parseConfig({}).cfg;
 export const configure = (cfg) => { CFG = cfg; };
-/** Sends are made through here (a test swaps it): every keeper transaction carries a compute-unit price. */
-export const io = { send: (ixs, signers) => send(ixs, signers) };
-const ksend = (b, ixs, signers) => {
+/** Sends are made through here (a test swaps it): every keeper transaction carries a compute-unit price, and its
+ *  signature is written down before it goes out until it is known to have landed or not (RUN.inflight): a send its
+ *  step abandoned at the budget may still land after the run, and the next run must not send it again blindly
+ *  (audit fix review R-13). `b.kind` = the vault it is for. */
+export const io = { send: (ixs, signers, opts) => send(ixs, signers, opts) };
+async function ksend(b, ixs, signers) {
   b?.check();
-  return io.send(CFG.cuPrice > 0 ? [ComputeBudgetProgram.setComputeUnitPrice({ microLamports: CFG.cuPrice }), ...ixs] : ixs, signers);
-};
+  RUN.sends++;
+  const rec = RUN.inflight;
+  let entry = null;
+  const opts = rec ? { beforeSend: (sig) => { entry = { sig, at: wallNow(), kind: b?.kind ?? null }; rec.list.push(entry); saveInflight(rec); } } : undefined;
+  const drop = () => { if (rec && entry) { rec.list = rec.list.filter((x) => x !== entry); saveInflight(rec); } };
+  try { const sig = await io.send(CFG.cuPrice > 0 ? [ComputeBudgetProgram.setComputeUnitPrice({ microLamports: CFG.cuPrice }), ...ixs] : ixs, signers, opts); drop(); return sig; }
+  catch (e) { if (!/still unconfirmed/.test(String(e?.message ?? e))) drop(); throw e; }   // "unconfirmed": may yet land, keep it
+}
 
 const log = (pool, ...a) => console.log(new Date().toISOString(), `[vault ${CHAIN_KEY}${pool ? " " + pool.symbol : ""}]`, ...a);
 const noUrl = (e) => firstLine(e).replace(/https?:\/\/\S+/g, "<url>");
@@ -66,19 +78,51 @@ const wallNow = () => Math.floor(Date.now() / 1000);
 const LOG_HINT = `(log: /root/stocklana/logs/vault-keeper-${CHAIN_KEY}.log on the keeper host)`;
 
 // ---------------------------------------------------------------- time budgets
-const RUN = { startedAt: Date.now(), deadlineSecs: 100, pools: [], dataRoot: null, gapDay: new Map() };
+const RUN = { startedAt: Date.now(), deadlineSecs: 100, pools: [], dataRoot: null, gapDay: new Map(), step: "starting", inflight: null, sends: 0 };
+/** The run's state and its send, for tests. */
+export const runState = RUN;
+export const __ksendForTest = (b, ixs, signers) => ksend(b, ixs, signers);
 /** Runs `fn(b)` for at most `secs` (and never past the run's own deadline, less 5 s): a slow read is abandoned, and
- *  b.check() — called before every send — refuses to start a send once the budget is spent. */
-export async function within(label, secs, fn) {
+ *  b.check() — called before every send — refuses to start a send once the budget is spent. RUN.step names what the
+ *  run is doing (the deadline alert says where it was stuck). */
+export async function within(label, secs, fn, kind = null) {
   const runLeft = RUN.startedAt + (RUN.deadlineSecs - 5) * 1000 - Date.now();
   const ms = Math.max(1000, Math.min(secs * 1000, runLeft));
   const until = Date.now() + ms;
-  const b = { left: () => until - Date.now(), check() { if (Date.now() >= until) throw new Error(`${label}: over its ${Math.round(ms / 1000)} s budget`); } };
+  const b = { kind, left: () => until - Date.now(), check() { if (Date.now() >= until) throw new Error(`${label}: over its ${Math.round(ms / 1000)} s budget`); } };
+  RUN.step = label;
   let t;
-  const work = fn(b);
+  const work = Promise.resolve().then(() => fn(b));
   work.catch(() => {});   // abandoned at its budget, it may still fail later: that must not end the run
   try { return await Promise.race([work, new Promise((_, rej) => { t = setTimeout(() => rej(new Error(`${label}: over its ${Math.round(ms / 1000)} s budget`)), ms); })]); }
   finally { clearTimeout(t); }
+}
+
+// ---------------------------------------------------------------- sends that may still land (R-13)
+const inflightFile = (pool, dataRoot) => path.join(dataDir(pool, dataRoot), "vault-inflight.json");
+function saveInflight(rec) { try { writeAtomic(rec.file, JSON.stringify(rec.list)); } catch {} }
+const INFLIGHT_SECS = 150;   // a blockhash lives ~60–90 s; a signature unseen after this long never lands
+/** The vaults (kinds; null = any) with a send of an earlier run that may still land: it is looked up on the chain
+ *  first — landed or failed is done with, unseen and older than INFLIGHT_SECS is void; anything else keeps that vault
+ *  from sending this run. Read failures count as "may still land". */
+export async function inflightCheck(pool, dataRoot) {
+  const rec = { file: inflightFile(pool, dataRoot), list: [] };
+  try { const l = JSON.parse(fs.readFileSync(rec.file, "utf8")); if (Array.isArray(l)) rec.list = l.filter((x) => x && typeof x.sig === "string" && Number.isFinite(x.at)); } catch {}
+  const busy = new Set();
+  if (rec.list.length) {
+    let sts = null;
+    try { sts = (await within("in-flight check", 10, () => conn.getSignatureStatuses(rec.list.map((x) => x.sig), { searchTransactionHistory: true }))).value; } catch {}
+    const keep = [];
+    rec.list.forEach((x, i) => {
+      const s = sts?.[i];
+      if (s && (s.err || s.confirmationStatus === "confirmed" || s.confirmationStatus === "finalized")) return;
+      if (!s && sts && wallNow() - x.at >= INFLIGHT_SECS) return;
+      keep.push(x); busy.add(x.kind);
+    });
+    rec.list = keep; saveInflight(rec);
+  }
+  RUN.inflight = rec;
+  return busy;
 }
 
 // ---------------------------------------------------------------- state
@@ -226,12 +270,15 @@ async function quote(want, V, st, S, price) {
 /** A quoted trade fitted under the day's turnover cap (`vv` = the vault's cap fields, as they will stand when it is
  *  sent; `short` = USDC it is short of for its members, exempt). A trade that does not fit whole alerts once per
  *  vault and perp day (no retry loop: what fits is traded, the rest waits for the next perp day). */
-function fitCap(pool, V, t, vv, st, short) {
+function fitCap(pool, V, t, vv, st, short, { alert = true } = {}) {
   const left = K.turnoverLeft(vv, st.lastSettled);
   const f = K.fitTurnover(t.q, left, K.maxB(short, 0n), t.pv.value, V.v, 1n);
   if (!f.capped) return t;
   const why = `the day's desk-trade limit (turnover cap, ${Number(vv.turnoverBps) / 100}% of its NAV + the flows priced at the last close) leaves ${fmtUsd(left)}`;
-  notify(`${title(pool)}: the ${KIND_NAMES[V.kind]} vault's trade does not fit the day's limit`, `It needed to ${t.q.buy ? "buy" : "sell"} ${fmtTok(t.q.stock)} for ${fmtUsd(t.q.usdc)}; ${why}${f.q ? `: it trades ${fmtTok(f.q.stock)} for ${fmtUsd(f.q.usdc)} now and the rest after the next close` : ": it waits for the next close"}. The program enforces the limit (audit ②); raise it with the vault's configure Turnover (admin) only if this is expected. ${LOG_HINT}`, `vault-turnover-${CHAIN_KEY}-${pool.label}-${V.kind}-${st.lastSettled}`, 1440);
+  // what to do about it depends on why it is short: members waiting for USDC need a top_up, not a higher limit
+  const fix = short > 0n && f.q && f.q.usdc < short ? `Members are owed ${fmtUsd(short)} more than its USDC and its loose stock does not cover it: the admin's top_up of the difference pays them now.`
+    : "The program enforces the limit (audit ②); raise it with the vault's configure Turnover (admin) only if this is expected.";
+  if (alert) notify(`${title(pool)}: the ${KIND_NAMES[V.kind]} vault's trade does not fit the day's limit`, `It needed to ${t.q.buy ? "buy" : "sell"} ${fmtTok(t.q.stock)} for ${fmtUsd(t.q.usdc)}; ${why}${f.q ? `: it trades ${fmtTok(f.q.stock)} for ${fmtUsd(f.q.usdc)} now and the rest after the next close` : ": it waits for the next close"}. ${fix} ${LOG_HINT}`, `vault-turnover-${CHAIN_KEY}-${pool.label}-${V.kind}-${st.lastSettled}`, 1440);
   return f.q ? { q: f.q, pv: t.pv, capped: why } : { why };
 }
 const tradeLine = (q, pv) => `${q.buy ? "bought" : "sold"} ${fmtTok(q.stock)} for ${fmtUsd(q.usdc)} at the live price (${pv.movePct >= 0 ? "+" : ""}${pv.movePct}% on the last close)`;
@@ -518,6 +565,7 @@ export async function act(pool, S, P, keeper, desk) {
       target = P.hs[k].base + P.hs[k].reqIn;
     }
     try {
+      if (P.busy?.has(k) || P.busy?.has(null)) { did.push(`${name}: cannot act: a transaction from the last run may still land (it waits rather than send twice)`); continue; }
       await within(`${name} gap action`, CFG.stepBudgetSecs, async (b) => {
         const h = P.hs[k], tier = st.tiers[V.v.tier];
         const ord = K.gapOrders({ target, base: h.base, reqIn: h.reqIn, reqOutShares: h.reqOutShares, availShares: h.heldShares, tier, minOutShares: P.fin[k].floor, minTokens: CFG.minTokens });
@@ -539,7 +587,7 @@ export async function act(pool, S, P, keeper, desk) {
             if (q && q.usdc > own) q = K.buyForUsdc(own, pv.value, V.v, 1n);
             const note = q ? K.boundNote(q, V.v, st.lastValue, pv.movePct) : "it cannot afford any";
             if (note) { did.push(`stable: does not buy in this gap: ${note}`); return; }
-            const f = fitCap(pool, V, { q, pv }, V.v, st, 0n);
+            const f = fitCap(pool, V, { q, pv }, V.v, st, 0n, { alert: false });   // the gap record's missed alert says it
             if (!f.q) { did.push(`stable: does not buy in this gap: ${f.why}`); return; }
             q = f.q;
             const own0 = enterAmt > buy ? enterAmt - buy : 0n;
@@ -553,7 +601,7 @@ export async function act(pool, S, P, keeper, desk) {
           }
         }
         if (ord.exitShares) did.push(`${name}: asked to exit ${ord.exitShares} shares (≈ ${fmtTok(K.sharesToTokens(ord.exitShares, tier))}) at day ${cur.day}'s close (${await ksend(b, [await vix.perpExit(keeper.publicKey, cur.day, ord.exitShares, [])], [keeper])})`);
-      });
+      }, k);
     } catch (e) {
       failed.add(k);
       did.push(`${name}: gap action FAILED: ${noUrl(e)}`);
@@ -590,87 +638,100 @@ export function concludeGap(pool, dataRoot, g, now) {
 }
 
 // ---------------------------------------------------------------- one pool
-/** One pool's run. Returns { failed: [lines], written: [file names] } for main (status, publish). */
-export async function runPool(pool, keeper, dataRoot, { dry = false, publish = async () => {} } = {}) {
+/** One pool's run. Returns { failed: [lines], written: [file names] } for main (status, publish). Every chain read and
+ *  send is on a time budget (inside the gap, every read too: audit fix review R-14); nothing is published from here
+ *  (main publishes once, after every pool's gap work: R-1). */
+export async function runPool(pool, keeper, dataRoot, { dry = false } = {}) {
   const R = { failed: [], written: [] };
   const fill = filler(pool, new Map()), price = priceCache(pool);
-  let S = await snapshot(pool);
+  let S = await within("snapshot", 20, () => snapshot(pool));
   R.failed.push(...S.failed);
   if (!S.vaults.some(Boolean)) { log(pool, "no vaults on this pool yet"); return R; }
   for (const V of S.vaults) if (ok(V) && !dry && keeper.publicKey.toBase58() !== V.v.keeper && keeper.publicKey.toBase58() !== V.v.admin) throw new Error(`the keeper key ${keeper.publicKey.toBase58()} is neither the ${KIND_NAMES[V.kind]} vault's keeper ${V.v.keeper} nor its admin`);
   const any = S.vaults.find(ok);
-  const desk = dry || !any ? null : await openDesk({ usdcMint: any.v.usdcMint, stockMint: any.v.stockMint });
+  const desk = dry || !any ? null : await within("desk", 10, () => openDesk({ usdcMint: any.v.usdcMint, stockMint: any.v.stockMint }));
   if (desk) for (const V of S.vaults) if (ok(V) && V.v.desk !== desk.publicKey.toBase58()) throw new Error(`the desk key ${desk.publicKey.toBase58()} is not the ${KIND_NAMES[V.kind]} vault's desk ${V.v.desk}`);
   const lead = S.st.userLeadSecs;
   if (lead <= CFG.gapMarginSecs) notify(`${title(pool)}: the vaults' gap is empty`, `The pool's user lead is ${lead} s and the keeper stops ${CFG.gapMarginSecs} s before each cutoff (VAULT_GAP_MARGIN_SECS): the vaults never act. Set the perp's UserLead (1200) or lower the margin.`, `vault-nogap-${CHAIN_KEY}-${pool.label}`, 1440);
-  const curOf = async (S) => currentDay(pool, S.st, S.now);
+  const curOf = (S) => within("current day", 10, () => currentDay(pool, S.st, S.now));
   let cur = await curOf(S);
-  const inGapAt = (S, cur) => !!cur && lead > CFG.gapMarginSecs && S.now >= cur.cutoff - lead && S.now < cur.cutoff - CFG.gapMarginSecs;
-  const inGap = inGapAt(S, cur);
+  const inGap = !!cur && lead > CFG.gapMarginSecs && S.now >= cur.cutoff - lead && S.now < cur.cutoff - CFG.gapMarginSecs;
   RUN.gapDay.set(pool.address, inGap ? cur.day : null);
+  // a send of an earlier run that may still land keeps its vault from sending again (R-13)
+  const busy = dry ? new Set() : await inflightCheck(pool, dataRoot);
+  const isBusy = (k) => busy.has(k) || busy.has(null);
+  for (const k of [STABLE, STOCK]) if (isBusy(k) && ok(S.vaults[k])) log(pool, `${KIND_NAMES[k]}: a transaction from the last run may still land: it sends nothing this run`);
 
   // 1 – 3: each vault on its own budget, each step on fresh state; trades only outside the gap, and inside it the
   // housekeeping the gap's requests need gets a shorter budget (it is normally done hours before)
-  const stepSecs = inGap ? Math.min(15, CFG.stepBudgetSecs) : CFG.stepBudgetSecs;
+  const stepSecs = inGap ? Math.min(10, CFG.stepBudgetSecs) : CFG.stepBudgetSecs;
   if (!dry) {
     const steps = [["housekeeping", (V, b) => housekeep(pool, S, V, keeper, fill, b)], ["close", (V, b) => closeVault(pool, S, V, keeper, b, inGap ? {} : { desk, price })]];
     if (!inGap) steps.push(["trade", (V, b) => tradeVault(pool, S, V, keeper, desk, fill, price, b)]);
     for (const [name, step] of steps) {
       let changed = false;
       for (const V of S.vaults) {
-        if (!ok(V)) continue;
+        if (!ok(V) || isBusy(V.kind)) continue;
         try {
-          const r = await within(`${KIND_NAMES[V.kind]} ${name}`, stepSecs, (b) => step(V, b));
+          const r = await within(`${KIND_NAMES[V.kind]} ${name}`, stepSecs, (b) => step(V, b), V.kind);
           const lines = Array.isArray(r) ? r : r ? [r] : [];
           for (const l of lines) log(pool, `${KIND_NAMES[V.kind]}: ${l}`);
           if (lines.length) changed = true;
         } catch (e) { log(pool, `${KIND_NAMES[V.kind]}: ${name} FAILED: ${noUrl(e)}`); R.failed.push(`${KIND_NAMES[V.kind]} ${name}: ${noUrl(e)}`); }
       }
-      if (changed) { S = await snapshot(pool); R.failed.push(...S.failed); }
+      if (changed) { S = await within("snapshot", inGap ? 10 : 20, () => snapshot(pool)); R.failed.push(...S.failed); }
     }
   }
   S.failed = R.failed;
-  const streak = dry ? loadStreaks(pool, dataRoot) : await updateStreakFile(pool, S, dataRoot, fill);
+  const streak = dry ? loadStreaks(pool, dataRoot) : await within("streaks", 15, () => updateStreakFile(pool, S, dataRoot, fill));
   let g = dry ? null : loadGap(pool, dataRoot);
   const planPath = path.join(dataDir(pool, dataRoot), "vault-plan.json");
   const writePlan = (plan) => { if (dry) console.log(JSON.stringify(plan, null, 1)); else { writeAtomic(planPath, JSON.stringify(plan)); R.written.push("vault-plan.json"); } };
   const summary = (P, plan, inGap, final) => log(pool, `day ${plan.day}${inGap ? " (gap)" : ""}${final ? " final" : ""}: others L ${fmtTok(plan.others.long)} S ${fmtTok(plan.others.short)} (r ${(K.ratio(P.L, P.S) * 100).toFixed(1)}%), streak ${streak.long}/${streak.short}; ${["stable", "stock"].map((n) => plan.vaults[n] && `${n} ${plan.vaults[n].action} ${fmtTok(plan.vaults[n].amount)}`).filter(Boolean).join(", ")}${P.desk ? `; desk ${P.desk.value ? `${P.desk.movePct >= 0 ? "+" : ""}${P.desk.movePct}%` : `no price: ${P.desk.why}`}` : ""}`);
 
   if (inGap && !dry) {
-    // the gap's own sends first: the final queue is read, both decisions taken, the requests sent
-    let P = await planFor(pool, S, streak, fill, cur, { desk: await price(S.st, S.now) });
+    // the gap's own sends first: the final queue is read, both decisions taken, the requests sent — every read on a
+    // budget; the history and the publishing come after
+    const deskNow = await within("live price", 15, () => price(S.st, S.now)).catch((e) => ({ value: null, why: `no live price (${noUrl(e)})` }));
+    let P = await within("gap plan", 20, () => planFor(pool, S, streak, fill, cur, { desk: deskNow }));
+    P.busy = new Set([STABLE, STOCK].filter(isBusy));
+    const sends0 = RUN.sends;
     const { did, failed } = await act(pool, S, P, keeper, desk);
     for (const l of did) log(pool, l);
-    const blocked = did.filter((l) => /cannot act|no perp position|does not buy|does not add/.test(l));
-    if (blocked.length) notify(`${title(pool)}: a vault could not act at day ${P.cur.day}`, blocked.join("\n"), `vault-blocked-${CHAIN_KEY}-${pool.label}-${P.cur.day}`, 360);
-    if (did.length) {
+    let fresh = RUN.sends === sends0;   // nothing sent: the state read before is current
+    if (!fresh) {
       // the plan as it now stands on-chain: the queue with this run's requests in it (the decisions do not change)
-      S = await snapshot(pool); R.failed.push(...S.failed); S.failed = R.failed;
-      const P2 = await planFor(pool, S, streak, filler(pool, new Map()), cur, { desk: P.desk });
-      if (P2) P = P2;
+      try {
+        const [S2, P2] = await within("gap re-read", 15, async () => { const s2 = await snapshot(pool); return [s2, await planFor(pool, s2, streak, filler(pool, new Map()), cur, { desk: P.desk })]; });
+        R.failed.push(...S2.failed); S2.failed = R.failed; S = S2; if (P2) { P2.busy = P.busy; P = P2; }
+        fresh = true;
+      } catch (e) { log(pool, `gap re-read failed (${noUrl(e)}): the plan shows the decisions, the next run the requests`); }
     }
-    const done = movedOf(P, S), final = !failed.size && !blocked.length && ![STABLE, STOCK].some((k) => leftToSend(ordersOf(P, S, k)) || P.dec[k]?.held);
+    const done = fresh ? movedOf(P, S) : null;
+    const final = fresh && !failed.size && !did.some((l) => /cannot act|no perp position|does not buy|does not add/.test(l)) && ![STABLE, STOCK].some((k) => leftToSend(ordersOf(P, S, k)) || P.dec[k]?.held);
     const plan = planJson(pool, P, S, streak, final, done);
     writePlan(plan); summary(P, plan, true, final);
-    // the site shows the plan now, not after the slower steps (main publishes it again only if this failed)
-    if (await publish(["vault-plan.json"])) R.written = R.written.filter((n) => n !== "vault-plan.json");
-    const prev = g.current && g.current.day !== cur.day ? concludeGap(pool, dataRoot, g, S.now) : g;
-    g = { ...prev, current: { day: cur.day, cutoff: cur.cutoff, at: S.now, concluded: false, vaults: { stable: gapLine(P, S, STABLE, done, did), stock: gapLine(P, S, STOCK, done, did) } } };
-    saveGap(pool, dataRoot, g);
-    try { await updateHistory(pool, S, dataRoot, fill); } catch (e) { log(pool, `history not updated: ${noUrl(e)}`); }
-    R.written.push("vault-history.json");
+    // the gap record (a missed close alerts once when the gap is over, with each vault's reasons: R-6); a run that
+    // could not re-read what it sent leaves the record of the run before
+    if (fresh) {
+      const prev = g.current && g.current.day !== cur.day ? concludeGap(pool, dataRoot, g, S.now) : g;
+      g = { ...prev, current: { day: cur.day, cutoff: cur.cutoff, at: S.now, concluded: false, vaults: { stable: gapLine(P, S, STABLE, done, did), stock: gapLine(P, S, STOCK, done, did) } } };
+      saveGap(pool, dataRoot, g);
+    }
+    try { await within("history", 10, () => updateHistory(pool, S, dataRoot, fill)); R.written.push("vault-history.json"); } catch (e) { log(pool, `history not updated: ${noUrl(e)}`); }
     return R;
   }
 
-  if (!dry) { try { await updateHistory(pool, S, dataRoot, fill); R.written.push("vault-history.json"); } catch (e) { log(pool, `history not updated: ${noUrl(e)}`); } }
+  if (!dry) { try { await within("history", 20, () => updateHistory(pool, S, dataRoot, fill)); R.written.push("vault-history.json"); } catch (e) { log(pool, `history not updated: ${noUrl(e)}`); } }
   cur = await curOf(S);
-  const P = await planFor(pool, S, streak, fill, cur);
+  const P = await within("plan", 20, () => planFor(pool, S, streak, fill, cur));
   if (!dry) {
     // a gap that is over: in its margin (before the cutoff) the plan is final as it stands and the record is closed
     if (P && g.current?.day !== P.cur.day && g.last?.day !== P.cur.day && lead > CFG.gapMarginSecs && S.now >= P.cur.cutoff - CFG.gapMarginSecs) {
       // no run inside the gap at all: what it should have sent is still to send
+      const why = ["stable: no keeper run inside the gap", "stock: no keeper run inside the gap"];
       g = { ...concludeGap(pool, dataRoot, g, S.now), current: { day: P.cur.day, cutoff: P.cur.cutoff, at: S.now, concluded: false, noRun: true,
-        vaults: { stable: gapLine(P, S, STABLE, movedOf(P, S), ["stable: no keeper run inside the gap", "stock: no keeper run inside the gap"]), stock: gapLine(P, S, STOCK, movedOf(P, S), ["stable: no keeper run inside the gap", "stock: no keeper run inside the gap"]) } } };
+        vaults: { stable: gapLine(P, S, STABLE, movedOf(P, S), why), stock: gapLine(P, S, STOCK, movedOf(P, S), why) } } };
     }
     g = concludeGap(pool, dataRoot, g, S.now);
     saveGap(pool, dataRoot, g);
@@ -727,11 +788,14 @@ export function publisher(pool, dataRoot) {
     try {
       await pushFiles(t, dir, `perp/${CHAIN_KEY}/${pool.address}`, go);
       for (const n of go) state[n] = { sha: sha(n), at: now };
+      if (state.failingSince) { notify(`${title(pool)}: the keeper publishes to the site again`, `After failing since ${new Date(state.failingSince * 1000).toISOString()}.`, `vault-push-ok-${CHAIN_KEY}-${pool.label}`, 1); delete state.failingSince; }
       writeAtomic(stateF, JSON.stringify(state));
       return true;
     } catch (e) {
       log(pool, `publish FAILED (${go.join(", ")}): ${noUrl(e)}`);
-      notify(`${title(pool)}: the keeper cannot publish to the site`, `${noUrl(e)}\nThe site's plan goes stale after 15 min and /api/health reports the keeper as stale; the vaults themselves keep running. Check ssh from the keeper host to ${t.host} (${t.key}).`, `vault-push-${CHAIN_KEY}-${pool.label}`, 60);
+      // once when it starts, then every 6 h, and once when it recovers (above)
+      if (!state.failingSince) { state.failingSince = now; try { writeAtomic(stateF, JSON.stringify(state)); } catch {} }
+      notify(`${title(pool)}: the keeper cannot publish to the site`, `${noUrl(e)}\nFailing since ${new Date(state.failingSince * 1000).toISOString()}. The site's plan goes stale after 15 min and /api/health reports the keeper as stale; the vaults themselves keep running. Check ssh from the keeper host to ${t.host} (${t.key}).`, `vault-push-${CHAIN_KEY}-${pool.label}`, 360);
       return false;
     }
   };
@@ -752,14 +816,14 @@ export function armDeadline(secs) {
   RUN.deadlineSecs = secs;
   if (!(secs > 0)) return null;
   return setTimeout(async () => {
-    log(null, `FAILED: still running after its ${secs} s deadline (VAULT_RUN_DEADLINE_SECS) — stopping; the next tick starts over from the chain`);
+    log(null, `FAILED: still running after its ${secs} s deadline (VAULT_RUN_DEADLINE_SECS), at "${RUN.step}" — stopping; the next tick starts over from the chain`);
     try {
       for (const pool of RUN.pools) {
         try { if (RUN.dataRoot) failStreak(pool, RUN.dataRoot, `stopped at its ${secs} s deadline`); } catch {}
         const d = RUN.gapDay.get(pool.address);
-        if (d) notify(`${title(pool)}: the keeper stopped at its deadline inside day ${d}'s gap`, `A run inside the gap was still going after ${secs} s (usually the RPC is not answering); cron starts the next one in 2 minutes. ${LOG_HINT}`, `vault-deadline-gap-${CHAIN_KEY}-${pool.label}-${d}`, 30);
+        if (d) notify(`${title(pool)}: the keeper stopped at its deadline inside day ${d}'s gap`, `A run inside the gap was still going after ${secs} s, at "${RUN.step}"; cron starts the next one in 2 minutes. ${LOG_HINT}`, `vault-deadline-gap-${CHAIN_KEY}-${pool.label}-${d}`, 30);
       }
-      notify(`Vaults ${CHAIN_KEY}: keeper stopped at its ${secs} s deadline`, `A keeper run was still going after ${secs} s and stopped itself (exit 3); cron starts the next one. Usually the RPC is not answering. This alert repeats every 6 h at most.\n${LOG_HINT}`, `vault-deadline-${CHAIN_KEY}`, 360);
+      if (![...RUN.gapDay.values()].some(Boolean)) notify(`Vaults ${CHAIN_KEY}: keeper stopped at its ${secs} s deadline`, `A keeper run was still going after ${secs} s, at "${RUN.step}", and stopped itself (exit 3); cron starts the next one. This alert repeats every 6 h at most.\n${LOG_HINT}`, `vault-deadline-${CHAIN_KEY}`, 360);
       await notifyFlush();
     } finally { process.exit(3); }
   }, secs * 1000);
@@ -775,26 +839,37 @@ export async function main(mode, cfg, { dataRoot }) {
   const keeper = dry ? { publicKey: PublicKey.default } : keypairFrom(cfg.keeperKeyFile);
   const pools = selectedPools();
   RUN.pools = pools; RUN.dataRoot = dry ? null : dataRoot;
-  const sol = dry ? null : await keeperSol(keeper);
+  // every pool's own work first (from a rotating start, so one slow pool does not always delay the next one's gap)
   let failed = 0;
-  for (const pool of pools) {
-    const publish = dry ? async () => true : publisher(pool, dataRoot);
+  const results = [];
+  const start = pools.length > 1 ? Math.floor(Date.now() / 120_000) % pools.length : 0;
+  for (const pool of [...pools.slice(start), ...pools.slice(0, start)]) {
     let R = null, err = null;
-    try { R = await runPool(pool, keeper, dataRoot, { dry, publish }); if (R.failed.length) err = R.failed.join(" | "); }
+    try { R = await runPool(pool, keeper, dataRoot, { dry }); if (R.failed.length) err = R.failed.join(" | "); }
     catch (e) { err = noUrl(e); }
     if (err) { failed++; log(pool, `FAILED: ${err}`); }
-    if (dry) continue;
-    // a failure inside the gap alerts at once (the 30-min streak would come after the cutoff): the gap is known from
-    // this run, or — when it failed before it could tell — from the last plan written
-    if (err) {
-      let day = RUN.gapDay.get(pool.address) ?? null;
-      if (!RUN.gapDay.has(pool.address)) try { const p = JSON.parse(fs.readFileSync(path.join(dataDir(pool, dataRoot), "vault-plan.json"), "utf8")); if (wallNow() >= p.userCutoff && wallNow() < p.cutoff) day = p.day; } catch {}
-      if (day != null) notify(`${title(pool)}: the keeper run failed inside day ${day}'s gap`, `${String(err).slice(0, 600)}\nThe keeper retries every 2 minutes until the cutoff. ${LOG_HINT}`, `vault-gaprun-${CHAIN_KEY}-${pool.label}-${day}`, 30);
+    results.push({ pool, R, err });
+  }
+  if (!dry) {
+    const sol = await within("keeper balance", 10, () => keeperSol(keeper)).catch(() => null);
+    for (const { pool, R, err } of results) {
+      // a failure inside the gap alerts at once (the 30-min streak would come after the cutoff): the gap is known from
+      // this run, or — when it failed before it could tell — from the last plan written
+      if (err) {
+        let day = RUN.gapDay.get(pool.address) ?? null;
+        if (!RUN.gapDay.has(pool.address)) try { const p = JSON.parse(fs.readFileSync(path.join(dataDir(pool, dataRoot), "vault-plan.json"), "utf8")); if (wallNow() >= p.userCutoff && wallNow() < p.cutoff) day = p.day; } catch {}
+        if (day != null) notify(`${title(pool)}: the keeper run failed inside day ${day}'s gap`, `${String(err).slice(0, 600)}\nThe keeper retries every 2 minutes until the cutoff. ${LOG_HINT}`, `vault-gaprun-${CHAIN_KEY}-${pool.label}-${day}`, 30);
+      }
+      let failing = null;
+      try { failing = failStreak(pool, dataRoot, err); } catch {}
+      try { writeStatus(pool, dataRoot, { error: err, failing, sol, keeper: keeper.publicKey.toBase58() }); } catch (e) { log(pool, `status not written: ${noUrl(e)}`); }
     }
-    let failing = null;
-    try { failing = failStreak(pool, dataRoot, err); } catch {}
-    try { writeStatus(pool, dataRoot, { error: err, failing, sol, keeper: keeper.publicKey.toBase58() }); } catch (e) { log(pool, `status not written: ${noUrl(e)}`); }
-    await publish([...(R?.written ?? []), "vault-status.json"]);
+    // then, once per run, the copies to the site (when this process publishes at all: VAULT_PUSH_HOST; on Tokyo the
+    // root wrapper does it after the run), never before a gap's sends (R-1)
+    for (const { pool, R } of results) {
+      RUN.step = `publish ${pool.symbol}`;
+      await publisher(pool, dataRoot)([...(R?.written ?? []), "vault-status.json"]);
+    }
   }
   if (failed) throw new Error(`${failed} pool(s) failed`);
 }

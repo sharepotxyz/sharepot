@@ -350,12 +350,17 @@ export function turnoverLeft(v, lastSettled) {
  *  short of for its members (`short` = owed + pending − held, ≥ 0: that part is exempt). */
 export const countedOf = (q, short = 0n) => (q.buy ? q.usdc : maxB(0n, q.usdc - maxB(short, 0n)));
 /** `q` made to fit what the cap leaves (`left`), at the desk's `value`: { q } unchanged, { q: smaller, capped } or
- *  { q: null, capped } when nothing (above dust) fits. */
+ *  { q: null, capped } when nothing (above dust) fits. A sale while members are owed (`short` > 0) always covers ALL
+ *  they are owed, rounded UP to a whole raw stock unit (the program exempts that one unit of rounding): never a few raw
+ *  units short, which would leave the last claimer at NotYetLiquid (audit fix review R-4). */
 export function fitTurnover(q, left, short, value, m, minTokens = DEFAULTS.minTokens) {
   if (countedOf(q, short) <= left) return { q, capped: false };
-  // a sale is paid ceil(usd): one raw unit less keeps it inside
-  const smaller = q.buy ? buyForUsdc(left, value, m, minTokens) : sellQuote(minB(q.stock, tokensOfUsd(maxB(left + maxB(short, 0n) - 1n, 0n), value, m, false)), value, m, minTokens);
-  return { q: smaller && countedOf(smaller, short) <= left ? smaller : null, capped: true };
+  if (q.buy) { const smaller = buyForUsdc(left, value, m, minTokens); return { q: smaller && smaller.usdc <= left ? smaller : null, capped: true }; }
+  const s = maxB(short, 0n);
+  // what the cap leaves (a sale is paid ceil(usd): one raw unit less keeps it inside) or, if more, all that is owed
+  const forLeft = tokensOfUsd(maxB(left + s - 1n, 0n), value, m, false), forShort = s > 0n ? tokensOfUsd(s, value, m, true) : 0n;
+  const smaller = sellQuote(minB(q.stock, maxB(forLeft, forShort)), value, m, s > 0n ? 1n : minTokens);
+  return { q: smaller, capped: true };
 }
 
 /** Why a quote at the desk's value is refused by the program's bound, for the plan (null when it fits). */

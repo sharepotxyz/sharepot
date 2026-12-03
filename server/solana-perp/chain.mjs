@@ -1,7 +1,8 @@
 // SharePot Perp on Solana: the network, the program and the pools, shared by the daily job (perp.mjs), the site
 // (site.mjs), the demo bots (bot.mjs) and the vault keeper (../solana-vault). Config: server/solana-perps.json (or
 // SOLANA_PERPS_FILE), the entry named by SOLANA_PERP_NET (default devnet). Reads go through the RPC in CLUSTER_RPC when
-// set (the hosts' private endpoint), else the entry's public `rpc`. Every RPC request gives up after RPC_TIMEOUT_MS
+// set (the hosts' private endpoint), or the first https URL in the file CLUSTER_RPC_FILE (so the private URL never sits
+// on a command line or in a process environment others can list), else the entry's public `rpc`. Every RPC request gives up after RPC_TIMEOUT_MS
 // (30 s; a timeout is a transient error for withRetry), so a node that stops answering cannot hold a run forever.
 import fs from "node:fs";
 import path from "node:path";
@@ -20,7 +21,8 @@ export const cfg = JSON.parse(fs.readFileSync(CFG_FILE, "utf8"))[NET];
 if (!cfg) throw new Error(`${CFG_FILE}: no "${NET}" entry`);
 /** Names this network in data paths, logs and alerts: solana-devnet, solana-localnet … */
 export const CHAIN_KEY = `solana-${NET}`;
-export const RPC = process.env.CLUSTER_RPC || cfg.rpc;
+const rpcFromFile = (f) => { if (!f) return null; const m = fs.readFileSync(f, "utf8").match(/https?:\/\/\S+/); if (!m) throw new Error(`CLUSTER_RPC_FILE ${f} holds no URL`); return m[0]; };
+export const RPC = process.env.CLUSTER_RPC || rpcFromFile(process.env.CLUSTER_RPC_FILE) || cfg.rpc;
 const RPC_TIMEOUT_MS = Number(process.env.RPC_TIMEOUT_MS ?? 30_000);
 /** fetch with a deadline on every JSON-RPC request (web3.js has none of its own). */
 export const timedFetch = (url, opts = {}) => fetch(url, RPC_TIMEOUT_MS > 0 && !opts.signal ? { ...opts, signal: AbortSignal.timeout(RPC_TIMEOUT_MS) } : opts);
@@ -148,10 +150,11 @@ export function keypairFrom(file) {
   if (!file || !fs.existsSync(file)) throw new Error(`key file ${file ?? "(unset)"} is missing`);
   return Keypair.fromSecretKey(Uint8Array.from(JSON.parse(fs.readFileSync(file, "utf8"))));
 }
-/** Signs, sends and waits for confirmation: the signature. "Did not land" (blockhash expired) is an error. */
-export async function send(ixs, signers) {
+/** Signs, sends and waits for confirmation: the signature. "Did not land" (blockhash expired) is an error.
+ *  `beforeSend(sig)` runs once the signature is known, before anything reaches the network (to record it). */
+export async function send(ixs, signers, { beforeSend } = {}) {
   const tx = new Transaction().add(...ixs);
-  const { sig, landed } = await sendSigned(conn, tx, signers);
+  const { sig, landed } = await sendSigned(conn, tx, signers, { beforeSend });
   if (!landed) throw new Error(`transaction ${sig} did not land before its blockhash expired`);
   return sig;
 }
