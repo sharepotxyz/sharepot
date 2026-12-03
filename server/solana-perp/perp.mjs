@@ -3,9 +3,10 @@
 // next one still runs. The same three steps as the Base job (server/evm/perp.mjs):
 //   1. schedule — keeps the next PERP_AHEAD_DAYS of NYSE sessions scheduled on-chain (cutoff = that day's closing bell,
 //      early closes included), one Day account per session (the operator pays its rent).
-//   2. propose — once a session's close is final and confirmed by a second source, proposes the day's token value:
-//      the official close x the issuer's multiplier in effect at that close (value.mjs), with the sha256 of the
-//      evidence file it came from.
+//   2. propose — once a session's close is official (prices.mjs officialClose: Yahoo's final close on the same cent as
+//      Alpaca's SIP daily close, readable 15 min after the bell, with Nasdaq's official close a third check; Yahoo and
+//      Nasdaq to the cent when Alpaca cannot answer), proposes the day's token value: that close x the issuer's
+//      multiplier in effect at it (value.mjs), with the sha256 of the evidence file it came from.
 //   3. settle — after the dispute window (anyone may; the operator key pays the fee).
 // Nothing is ever paid out on a user's behalf: a filled entry is the user's position, a filled exit waits for its owner.
 //
@@ -25,20 +26,23 @@
 //   env: SOLANA_PERP_NET (devnet), CLUSTER_RPC, SOLANA_PERP_OPERATOR_KEY_FILE (the operator key), DATA_DIR,
 //        PERP_SYMBOL, PERP_AHEAD_DAYS (14), PERP_PROPOSE_DELAY_SECS (1800), PERP_HOLD_ALERT_SECS (8 h), MAINNET_RPC,
 //        PERP_RUN_DEADLINE_SECS (480; the crontab's `timeout` is a minute longer),
-//        SECOND_SOURCE_GRACE_SECS (prices.mjs; the crontab sets 6 h), SOLANA_PERP_FAKE_FILE (localnet only: fake sessions and closes, see sources.mjs)
+//        SECOND_SOURCE_GRACE_SECS (prices.mjs; the crontab sets 6 h), ALPACA_ENV_FILE (the Alpaca paper data key's file:
+//        without it the close waits for Nasdaq, the rule before Alpaca), SOLANA_PERP_FAKE_FILE (localnet only: fake sessions and closes, see sources.mjs)
 import fs from "node:fs";
 import path from "node:path";
 import { CHAIN_KEY, POOLS, State, chainNow, dataDir, ix, keypairFrom, readDay, readDays, readPool, selectedPools, send } from "./chain.mjs";
 import { sourcesFor } from "./sources.mjs";
 import { evidenceBytes, overCap, valueFor } from "./value.mjs";
 import { guardProcess, firstLine } from "../retry.mjs";
+import { assertPaperKey } from "../prices.mjs";
+import { verifyAction } from "../perp-verify.mjs";
 import { notify, notifyFlush } from "../notify.mjs";
 
 const AHEAD_DAYS = Number(process.env.PERP_AHEAD_DAYS ?? 14);
 const PROPOSE_DELAY = Number(process.env.PERP_PROPOSE_DELAY_SECS ?? 1800);
 const REJECT_UNVERIFIED_SECS = Number(process.env.PERP_REJECT_UNVERIFIED_SECS ?? 3600);
 const FAIL_ALERT_SECS = Number(process.env.PERP_FAIL_ALERT_SECS ?? 3600);
-// a day still unproposed this long after its bell is worth a human look; Solana waits for Nasdaq (hours after the bell)
+// a day still unproposed this long after its bell is worth a human look; without Alpaca, Solana waits for Nasdaq (hours after the bell)
 const HOLD_ALERT_SECS = Number(process.env.PERP_HOLD_ALERT_SECS ?? 8 * 3600);
 // a cron run (job or verify) that is still going after this stops itself; cron starts the next one every 10 min
 const RUN_DEADLINE_SECS = Number(process.env.PERP_RUN_DEADLINE_SECS ?? 480);
@@ -269,19 +273,18 @@ async function verifyProposal(pool, dataRoot, src, st, now) {
   let r;
   try { r = await valueFor(pool, date, e.cutoff, now, src, { closedSessions: skipped }); }
   catch (err) { r = { ok: false, reason: `the price sources failed: ${noUrl(err)}` }; }
-  if (!r.ok) {
-    const seen = readVerified(pool, dataRoot);
-    if (!r.alert && sameProposal(seen, e)) return `day ${day} (${date}) not recomputable right now (${r.reason}); this proposal already matched at ${seen.at}: not alerting`;
-    if (keyFile && !sameProposal(seen, e) && now >= e.proposedAt + st.disputeWindowSecs - REJECT_UNVERIFIED_SECS) {
-      return reject(`proposed ${Number(e.value) / 1e8} but this host could not recompute it before the dispute window's last hour (${r.reason})`);
-    }
+  // every run until the day settles, also after a match: Nasdaq publishes hours after a 30-minute proposal (perp-verify.mjs)
+  const seen = readVerified(pool, dataRoot), matched = sameProposal(seen, e);
+  const act = verifyAction({ r, proposed: e.value, matched, now, windowEnd: e.proposedAt + st.disputeWindowSecs, canReject: !!keyFile, rejectUnverifiedSecs: REJECT_UNVERIFIED_SECS });
+  if (act.act === "reject") return reject(`proposed ${Number(e.value) / 1e8}: ${act.why}`);
+  if (act.act === "wrong") {
+    notify(`${title(pool)}: day ${day} (${date}) WRONG — reject it`, `proposed ${e.value}: ${act.why}; reject before ${deadline}`, key, 30);
+    return `day ${day} WRONG: ${act.why}`;
+  }
+  if (act.act === "quiet") return `day ${day} (${date}) not recomputable right now (${r.reason}); this proposal already matched at ${seen.at}: not alerting`;
+  if (act.act === "unverifiable") {
     notify(`${title(pool)}: cannot verify day ${day} (${date})`, `${r.reason}\nproposed ${Number(e.value) / 1e8}; reject before ${deadline} if in doubt`, `${key}-${e.proposedAt}`, 360);
     return `day ${day} unverifiable: ${r.reason}`;
-  }
-  if (r.value !== e.value) {
-    if (keyFile) return reject(`MISMATCH: proposed ${e.value}, recomputed ${r.value}`);
-    notify(`${title(pool)}: day ${day} (${date}) WRONG — reject it`, `proposed ${e.value} but the sources give ${r.value}; reject before ${deadline}`, key, 30);
-    return `day ${day} MISMATCH: proposed ${e.value}, recomputed ${r.value}`;
   }
   writeAtomic(verifiedFile(pool, dataRoot), JSON.stringify({ day, proposedAt: e.proposedAt, value: e.value.toString(), at: new Date().toISOString() }));
   return `day ${day} (${date}) verified ${Number(e.value) / 1e8}`;
@@ -373,6 +376,7 @@ export function armDeadline(mode, secs = RUN_DEADLINE_SECS) {
 
 async function main() {
   guardProcess((...a) => log(null, ...a));
+  assertPaperKey();   // ALPACA_ENV_FILE naming a live trading key: refuse to start (prices.mjs)
   const mode = process.argv[2] ?? "run";
   if (mode === "run" || mode === "verify") armDeadline(mode);
   const dataRoot = process.env.DATA_DIR ?? path.join(process.cwd(), "data");

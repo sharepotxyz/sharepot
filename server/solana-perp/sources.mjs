@@ -1,9 +1,10 @@
 // Where the Solana perp job gets its sessions, closes and the issuer's multiplier. Production: the NYSE calendar and
-// the official close of server/prices.mjs (Yahoo's final daily close, matched to the cent by Nasdaq's official close)
-// and the real issuer mint's ScaledUiAmount multiplier read from Solana mainnet. A local test run (SOLANA_PERP_NET=
-// localnet only) can swap in a fake calendar and fake closes from a JSON file, so days are seconds long.
+// the official close of server/prices.mjs (officialClose: Yahoo's final daily close on the same cent as Alpaca's SIP
+// daily close, Nasdaq's official close a third check; Yahoo and Nasdaq to the cent when Alpaca cannot answer) and the
+// real issuer mint's ScaledUiAmount multiplier read from Solana mainnet. A local test run (SOLANA_PERP_NET=localnet
+// only) can swap in a fake calendar and fake closes from a JSON file, so days are seconds long.
 import fs from "node:fs";
-import { sessions, closeMove, nyDate, addDays, yahooDaily } from "../prices.mjs";
+import { sessions, closeMove, nyDate, addDays, yahooDaily, alpacaLatestTrade, alpacaClose } from "../prices.mjs";
 import { withRetry } from "../retry.mjs";
 import { NET, cfg } from "./chain.mjs";
 
@@ -49,10 +50,11 @@ export const realSources = {
   upcoming: async (now, aheadDays) => (await sessions(nyDate(now), addDays(nyDate(now), aheadDays))).map((s) => ({ date: s.date, close: s.close })),
   /** The session on `date`, or null when the NYSE does not trade that day. */
   sessionOn: async (date) => { const [s] = await sessions(date, date); return s ? { date: s.date, close: s.close } : null; },
-  /** `opts.closedSessions`: sessions skipped on-chain since the last settled day (see closeMove: an unscheduled closure). */
-  closeOf: (symbol, date, now, opts = {}) => closeMove(symbol, date, now, null, opts),
+  /** `opts.closedSessions`: sessions skipped on-chain since the last settled day (see closeMove: an unscheduled closure).
+   *  The perp pools' official close rule (prices.mjs officialClose). */
+  closeOf: (symbol, date, now, opts = {}) => closeMove(symbol, date, now, null, { ...opts, official: true }),
   multiplierAt: (pool, ts) => mainnetMultiplierAt(pool.mainnetMint, ts),
-  liveOf: (symbol, lastDate) => yahooLive(symbol, lastDate),
+  liveOf: (symbol, lastDate) => confirmedLive(symbol, lastDate),
 };
 
 /**
@@ -74,6 +76,40 @@ export async function yahooLive(symbol, lastDate, wall = Math.floor(Date.now() /
   const prev = cal.filter((s) => s.close <= wall).pop();
   if (!prev || y.lastTradeTs < prev.close - 120) return { ok: false, reason: `the market is closed and Yahoo's last ${symbol} trade (${new Date(y.lastTradeTs * 1000).toISOString()}) is not the ${prev?.date ?? "last"} session's close` };
   return { ok: true, price: y.lastTradePrice, at: wall, lastClose: last.close, open: false };
+}
+
+/** The age a live quote may have while a session is open (the keeper's VAULT_LIVE_MAX_AGE_SECS, 120 s by default). */
+const LIVE_MAX_AGE_SECS = Number(process.env.VAULT_LIVE_MAX_AGE_SECS ?? 120);
+/** How far apart Yahoo's and Alpaca's prices may be for the desk to trade: 0.2 %. */
+export const LIVE_MAX_APART = 0.002;
+/**
+ * The vault desk's live price: Yahoo's (yahooLive) confirmed by Alpaca, or no price — and then no trade, with the
+ * reason, which goes into the vault plan. While a NYSE session is open: Yahoo's last regular trade and Alpaca's latest
+ * IEX trade, each at most `maxAgeSecs` old, within 0.2 % of each other. While the market is closed: Yahoo's final price
+ * of the last session and Alpaca's SIP close of that session (readable 15 min after the bell; until then, no trade),
+ * within 0.2 %. Yahoo's price is the one traded at; `at` is the older quote's time, so the keeper's own age check
+ * (strategy.mjs deskValue) covers both. Never throws.
+ */
+export async function confirmedLive(symbol, lastDate, wall = Math.floor(Date.now() / 1000), { maxAgeSecs = LIVE_MAX_AGE_SECS, maxApart = LIVE_MAX_APART } = {}) {
+  let y;
+  try { y = await yahooLive(symbol, lastDate, wall); } catch (e) { return { ok: false, reason: `Yahoo failed: ${String(e?.message ?? e).replace(/https?:\/\/\S+/g, "<url>").slice(0, 100)}` }; }
+  if (!y.ok) return y;
+  const pctApart = (a) => Math.abs(a - y.price) / y.price;
+  const fmt = (x) => `${(x * 100).toFixed(3)} %`;
+  if (y.open) {
+    if (wall - y.at > maxAgeSecs) return { ok: false, reason: `Yahoo's last ${symbol} trade is ${wall - y.at} s old (at most ${maxAgeSecs} s)` };
+    const a = await alpacaLatestTrade(symbol);
+    if (!a.ok) return { ok: false, reason: `no second live price: ${a.reason}` };
+    if (wall - a.at > maxAgeSecs) return { ok: false, reason: `Alpaca's last IEX ${symbol} trade is ${wall - a.at} s old (at most ${maxAgeSecs} s)` };
+    if (pctApart(a.price) > maxApart) return { ok: false, reason: `Yahoo ${y.price} and Alpaca IEX ${a.price} are ${fmt(pctApart(a.price))} apart (at most ${fmt(maxApart)})` };
+    return { ...y, at: Math.min(y.at, a.at), check: { source: "alpaca-iex", price: a.price, at: a.at } };
+  }
+  const today = nyDate(wall), prev = (await sessions(addDays(today, -10), today)).filter((s) => s.close <= wall).pop();
+  if (!prev) return { ok: false, reason: "no session before now in the calendar" };
+  const a = await alpacaClose(symbol, prev.date, wall);
+  if (!a.ok) return { ok: false, reason: a.early ? `the market is closed and ${a.reason}: no trade until it confirms Yahoo's ${y.price}` : `no second price: ${a.reason}` };
+  if (pctApart(a.close) > maxApart) return { ok: false, reason: `the market is closed: Yahoo's final ${symbol} price ${y.price} and Alpaca's SIP close ${a.close} of ${prev.date} are ${fmt(pctApart(a.close))} apart (at most ${fmt(maxApart)})` };
+  return { ...y, check: { source: "alpaca-sip-close", date: prev.date, price: a.close } };
 }
 
 // ---------------------------------------------------------------- fake (local tests only)
@@ -99,7 +135,7 @@ function fakeSources(file) {
     closeOf: async (symbol, date) => {
       const f = read(), close = f.closes?.[date];
       if (!(close > 0)) return { ok: false, reason: `no fake close for ${symbol} ${date} yet` };
-      return { ok: true, value: 0, detail: { symbol, source: "fake", date, close, crossCheck: { source: "fake", agreed: true, close } }, evidence: { source: `fake:${file}`, response: JSON.stringify({ date, close }) } };
+      return { ok: true, value: 0, detail: { symbol, source: "fake", date, close, crossCheck: { source: "fake", agreed: true, close }, official: { rule: "fake", agreed: true, close } }, evidence: { source: `fake:${file}`, response: JSON.stringify({ date, close }) } };
     },
     multiplierAt: async (pool, ts) => ({ multiplier: String(read().multiplier ?? "1"), rule: "fake multiplier", config: null, evidence: { source: "fake", response: "{}" } }),
     // the vault desk's live price at chain time `now`: during session i the price is the last close (session i − 1)

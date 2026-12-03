@@ -4,7 +4,7 @@
 # real-money keys; the keeper must not run as root) and everything it may touch, nothing more:
 #   /srv/vault-keeper           root:vaultkeeper 750   its home
 #     app/                      root:root 755          the reviewed code (deploy-solana-perp.sh copies it; read-only to it)
-#     keys/                     root:vaultkeeper 750   copies of the keeper and desk keys and the devnet RPC URL, each
+#     keys/                     root:vaultkeeper 750   copies of the keeper and desk keys, the devnet RPC URL and Alpaca's paper data key, each
 #                                                      vaultkeeper 600 (it can read them, not add or swap files). Not the
 #                                                      faucet key (fix review R3-5: root restocks the desk; a copy left by
 #                                                      an earlier version is deleted)
@@ -37,6 +37,8 @@ copy "$D/vault-keeper.json" vault-keeper.json || ok=1
 copy "$D/vault-desk.json" vault-desk.json || ok=1
 if [ -e "$H/keys/faucet.json" ]; then rm -f "$H/keys/faucet.json"; echo "removed: $H/keys/faucet.json (root restocks the desk now)"; fi
 copy "$RPC_SRC" devnet-rpc || ok=1
+# Alpaca's paper data key, market data only (deploy/alpaca.md): the desk's second live price. Never a live trading key.
+copy /root/stocklana/secrets/alpaca-data.env alpaca-data.env || ok=1
 # no crontab or at jobs of its own (files created if missing: on Debian/Ubuntu a deny file only denies who is in it)
 for f in /etc/cron.deny /etc/at.deny; do
   if [ -f "$f" ] && grep -qx "$U" "$f"; then echo "$f: lists $U"; else (umask 022; echo "$U" >> "$f"); echo "$f: $U added"; fi
@@ -47,7 +49,7 @@ rsync -a --delete "$NODE_SRC/" "$NODE_DST/"
 chown -R root:root "$NODE_DST"; chmod -R u+rwX,go+rX,go-w "$NODE_DST"
 echo "node runtime: $NODE_DST/bin/node ($("$NODE_DST/bin/node" --version))"
 # what the keeper user must not reach
-for f in /root/.ssh/sharepot_ops /root/secrets/telegram.json /root/stocklana/secrets/devnet/faucet.json /root/stocklana/secrets/devnet/perp-guardian.json /root/stocklana/secrets/devnet-deployer.json /root/stocklana/secrets/devnet/vault-keeper.json; do
+for f in /root/.ssh/sharepot_ops /root/secrets/telegram.json /root/stocklana/secrets/devnet/faucet.json /root/stocklana/secrets/devnet/perp-guardian.json /root/stocklana/secrets/devnet-deployer.json /root/stocklana/secrets/devnet/vault-keeper.json /root/stocklana/secrets/alpaca-data.env /root/panel/.env; do
   if runuser -u "$U" -- test -r "$f" 2>/dev/null; then echo "WARNING: $U can read $f"; ok=1; else echo "ok: $U cannot read $f"; fi
 done
 if runuser -u "$U" -- test -w "$H/app/server" 2>/dev/null; then echo "WARNING: $U can write its own code"; ok=1; else echo "ok: $U cannot write $H/app"; fi

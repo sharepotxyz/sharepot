@@ -33,8 +33,10 @@ const SHOWN = 20;   // history rows before "show all"
 type Cat = "mine" | "fill" | "close";
 const CATS: Cat[] = ["mine", "fill", "close"];
 /** One history row; `hay` is its searchable text (what it shows, its date as 11/18 and 2026-11-18, its tx hash). */
-type H = { ts: number; order: number; v: PoolView; tier: number; what: string; detail: string; tx: string | null; cat: Cat; hay: string };
+type H = { ts: number; order: number; v: PoolView; tier: number; what: string; detail: string; tx: string | null; cat: Cat; hay: string; place?: string };
 let hist: H[] = [], q = "", fPool = "", fCat: Cat | "" = "";
+/** What the chain's site adds for this wallet (Solana: its vaults; nothing on Base), for the wallet it was read for. */
+let extra: { who: string; card: string; rows: ext.MeRow[] } | null = null;
 /** Lower case, the minus sign as "-", one space: so "-1.2" finds "−1.2". */
 const norm = (s: string) => s.toLowerCase().replace(/−/g, "-").replace(/\s+/g, " ").trim();
 /** The text of a bit of this page's markup. */
@@ -51,6 +53,7 @@ async function load() {
   const who = viewing();
   if (!who) { render(); return; }
   loading = true; render();
+  const more = ext.meExtra(who).catch(() => null);
   // the history index (the site's API) and the positions (the chain) fail apart: one never takes the other down
   let a: Act | null = null, aErr = "";
   try {
@@ -74,6 +77,9 @@ async function load() {
   // a failed index read keeps the last good one for this wallet (shown with its time); with none, results are hidden
   if (a) { act = a; actErr = ""; }
   else { actErr = aErr; if (!(act && act.address?.toLowerCase() === who.toLowerCase())) act = { address: who, indexedAt: null, pools: {}, rows: [] }; }
+  const x = await more;
+  if (who !== viewing()) return;
+  if (x) extra = { who, ...x }; else if (extra?.who !== who) extra = null;   // a failed read keeps this wallet's last one
   loading = false; render();
 }
 
@@ -145,7 +151,7 @@ function render() {
   // ---- history: the wallet's own requests and what each close did to it, newest first
   const byPool = new Map(views.map((v) => [v.pool.address.toLowerCase(), v]));
   hist = [];
-  const add = (h: Omit<H, "hay">) => hist.push({ ...h, hay: norm([fmtTime(h.ts), dateKeys(h.ts), h.v.pool.tokenSymbol, plain(label(h.v, h.tier)), plain(h.what), plain(h.detail), h.tx ?? ""].join(" ")) });
+  const add = (h: Omit<H, "hay">) => hist.push({ ...h, hay: norm([fmtTime(h.ts), dateKeys(h.ts), h.v.pool.tokenSymbol, plain(h.place ?? label(h.v, h.tier)), plain(h.what), plain(h.detail), h.tx ?? ""].join(" ")) });
   for (const r of rows) {
     const v = byPool.get(r.pool.toLowerCase()); if (!v) continue;
     const T = esc(v.pool.tokenSymbol), n = (x: string | null) => tok(BigInt(x ?? "0"));
@@ -163,6 +169,9 @@ function render() {
     else add({ ts: x.ts, order: x.kind === "exited" ? 2 : 3, v, tier: x.tier, what: esc(pt(`me.ev.${x.kind}`)),
       detail: pt(x.kind === "entered" ? "me.d.entered" : "me.d.exited", { n: `${plainTok(x.tokens)} ${T}`, fee: plainTok(x.fee) }), tx: x.tx, cat: "fill" });
   }
+  // the chain's own additions (Solana: the vaults' deposits, withdrawals and claims), with what they name instead of a tier
+  const xr = extra && extra.who === who ? extra : null;
+  for (const r of xr?.rows ?? []) { const v = byPool.get(r.pool.toLowerCase()); if (v) add({ ts: r.ts, order: 0, v, tier: -1, what: r.what, detail: r.detail, tx: r.tx, cat: "mine", place: r.place }); }
   hist.sort((a, b) => b.ts - a.ts || b.order - a.order);
   if (fPool && !hist.some((h) => poolKey(h.v) === fPool)) fPool = "";   // a stock this wallet has no rows in
   const idx = `<p class="note" id="pmeidx">${actErr && hist.length ? `<span class="warn">${esc(pt("me.histStale"))}</span> ` : ""}${act.indexedAt ? esc(pt("me.indexed", { time: fmtTime(act.indexedAt) })) : ""}</p>`;
@@ -174,12 +183,13 @@ function render() {
 
   // a reload (every minute) leaves the search box itself in place, so its focus, its caret, a word half typed with
   // an input method and the phone's keyboard survive it: only what is around the box is swapped
-  if (hist.length && document.getElementById("pmeq") && document.getElementById("pmehbody")) {
-    for (const [id, html] of [["pmehead", head], ["pmepos", positions], ["pmeidx", idx], ["pmeload", busy]]) { const el = document.getElementById(id); if (el) el.outerHTML = html; }
+  const xcard = xr?.card ?? "", xel = document.getElementById("pmex");
+  if (hist.length && document.getElementById("pmeq") && document.getElementById("pmehbody") && !!xcard === !!xel) {
+    for (const [id, html] of [["pmehead", head], ["pmepos", positions], ["pmex", xcard], ["pmeidx", idx], ["pmeload", busy]]) { const el = document.getElementById(id); if (el) el.outerHTML = html; }
     refreshHist();
     return;
   }
-  root.innerHTML = head + `<div class="pme">${positions}${history}</div>` + busy;
+  root.innerHTML = head + `<div class="pme">${positions}${xcard}${history}</div>` + busy;
   bindHist();
 }
 
@@ -207,7 +217,7 @@ function histBody() {
   const count = `<p class="note pfcount">${esc(filtered ? pt("me.f.count", { n: hits.length, all: hist.length }) : pt("me.f.total", { all: hist.length }))}${filtered ? ` ${clear}` : ""}</p>`;
   if (!hits.length) return count + `<p class="note">${esc(pt("me.f.none"))}</p>`;
   return count + `<div class="ptbl"><table class="tbl pmetbl"><thead><tr><th>${esc(pt("me.when"))}</th><th>${esc(pt("me.colPos"))}</th><th>${esc(pt("me.what"))}</th><th>${esc(pt("me.colDetail"))}</th><th></th></tr></thead><tbody>
-    ${shown.map((h) => `<tr><td class="nw when">${esc(fmtTime(h.ts))}</td><td class="nw">${label(h.v, h.tier)}</td><td class="nw">${h.what}</td><td>${h.detail}</td><td>${h.tx ? txLink(h.tx) : ""}</td></tr>`).join("")}
+    ${shown.map((h) => `<tr><td class="nw when">${esc(fmtTime(h.ts))}</td><td class="nw">${h.place ?? label(h.v, h.tier)}</td><td class="nw">${h.what}</td><td>${h.detail}</td><td>${h.tx ? txLink(h.tx) : ""}</td></tr>`).join("")}
     </tbody></table></div>${hits.length > shown.length ? `<p><button type="button" class="ghost" data-act="more">${esc(pt("me.more", { n: hits.length }))}</button></p>` : ""}`;
 }
 

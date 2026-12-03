@@ -12,6 +12,8 @@ let session: Session | null = null;
 let bals: (bigint | null)[] = POOLS.map(() => null), sol: bigint | null = null, busy = false, msg = "", done = false;
 /** The test USDC row: its balance, its own message and whether today's claim is used. */
 let usdc: bigint | null = null, uBusy = false, uMsg = "", uDone = false;
+/** A wallet was just connected and its balances are being read. */
+let reading = false;
 const TODAY_LIMIT = /already received test (tokens|USDC) today/i;
 
 async function refresh() {
@@ -24,6 +26,7 @@ async function refresh() {
       ...POOLS.map(async (p) => { try { return BigInt((await connection.getTokenAccountBalance(await ataOf(p, s.address), "confirmed")).value.amount); } catch { return 0n; } })]);
     if (session === s) { sol = BigInt(l); bals = bs; usdc = u; }
   } catch {}
+  if (session === s) reading = false;
   render(); refreshWallet();
 }
 
@@ -32,20 +35,20 @@ function render() {
   if (!TESTNET) { root.innerHTML = `<section class="phero"><h1>${esc(pt("fc.h1"))}</h1></section><div class="note">${esc(pt("fc.mainnet"))}</div>`; return; }
   const head = `<section class="phero"><h1>${esc(pt("fc.h1"))}</h1><p>${esc(pt("faucet.p", { tok: tokenList() }))}</p></section>`;
   const steps = `<div class="fcard"><ol class="fsteps"><li>${pt("fc.s1", { test: esc(pt("wallet.test")) })}</li><li>${esc(pt("fc.s2", { tok: tokenList() }))}</li><li>${pt("fc.s4")}</li>${health.usdcMint ? `<li>${pt("fc.s5")}</li>` : ""}</ol></div>`;
-  const have = (v: string | null) => (v == null ? "" : `<span class="note">${esc(pt("fc.bal", { v }))}</span>`);
+  const have = (v: string | null) => (v == null ? (reading ? `<span class="note">${esc(pt("fc.reading"))}</span>` : "") : `<span class="note">${esc(pt("fc.bal", { v }))}</span>`);
   const action = !session
     ? `<div class="fcard"><div class="note">${esc(pt("fc.connect"))}</div><button class="primary" id="fconnect">${esc(pt("wallet.connect"))}</button></div>`
     : `<div class="fcard">
       <div><div class="tlabel"><span>${esc(pt("fc.eth"))}</span>${have(sol == null ? null : `${(Number(sol) / 1e9).toFixed(4)} SOL`)}</div></div>
       ${POOLS.map((p, i) => `<div><div class="tlabel"><span>${esc(pt("fc.tok", { tok: p.tokenSymbol }))}</span>${have(bals[i] == null ? null : `${tok(bals[i]!)} ${p.tokenSymbol}`)}</div></div>`).join("")}
-      <div class="prow" style="margin-top:8px">${health.faucet ? `<button class="primary" id="pclaim" ${!session || busy || noSend() || done ? "disabled" : ""}>${esc(pt("faucet.claim", { tok: tokenList() }))}</button>` : `<span class="note">${esc(pt("fc.mainnet"))}</span>`}</div>
-      ${msg ? `<div class="note pmsg" style="margin-top:0">${msg}</div>` : ""}
-      ${bals.some((b) => b != null && b > 0n) ? `<a class="btn primary" href="/" style="text-align:center">${esc(pt("fc.toPool"))}</a>` : ""}
+      <div class="prow fprowtop">${health.faucet ? `<button class="primary" id="pclaim" ${!session || busy || noSend() || done ? "disabled" : ""}>${esc(pt("faucet.claim", { tok: tokenList() }))}</button>` : `<span class="note">${esc(pt("fc.mainnet"))}</span>`}</div>
+      ${msg ? `<div class="note pmsg fmsg">${msg}</div>` : ""}
+      ${bals.some((b) => b != null && b > 0n) ? `<a class="btn primary" href="/">${esc(pt("fc.toPool"))}</a>` : ""}
     </div>${health.usdcMint ? `<div class="fcard">
       <div><div class="tlabel"><span>${esc(pt("fc.usdc"))}</span>${have(usdc == null ? null : `${(Number(usdc) / 1e6).toLocaleString("en-US", { maximumFractionDigits: 2 })} USDC`)}</div><div class="note">${esc(pt("fc.usdcWhy"))}</div></div>
       <div class="prow">${health.faucet ? `<button class="primary" id="pusdc" ${!session || uBusy || noSend() || uDone ? "disabled" : ""}>${esc(pt("fc.usdcBtn"))}</button>` : `<span class="note">${esc(pt("fc.mainnet"))}</span>`}</div>
-      ${uMsg ? `<div class="note pmsg" style="margin-top:0">${uMsg}</div>` : ""}
-      ${usdc != null && usdc > 0n ? `<a class="btn" href="/vault" style="text-align:center">${esc(pt("fc.toVault"))}</a>` : ""}
+      ${uMsg ? `<div class="note pmsg fmsg">${uMsg}</div>` : ""}
+      ${usdc != null && usdc > 0n ? `<a class="btn" href="/vault">${esc(pt("fc.toVault"))}</a>` : ""}
     </div>` : ""}`;
   root.innerHTML = head + `<div class="fwrap">${steps}<div class="fcol">${action}</div></div>`;
   const c = document.getElementById("fconnect");
@@ -70,7 +73,9 @@ function render() {
 
 mountShell("faucet");
 document.title = `SharePot Perp · ${pt("fc.h1")}`;
-onSession((s) => { session = s; msg = ""; done = false; uMsg = ""; uDone = false; bals = POOLS.map(() => null); sol = null; usdc = null; refresh(); });
+// the page shows the wallet at once (its balances say "reading…" until they arrive: on a public RPC that can take
+// seconds, black-box 12-03 #03), not the "connect a wallet" card until then
+onSession((s) => { session = s; reading = !!s; msg = ""; done = false; uMsg = ""; uDone = false; bals = POOLS.map(() => null); sol = null; usdc = null; render(); refresh(); });
 onHealth(() => { render(); if (health.usdcMint) refresh(); });
 render();
 setInterval(() => { if (!busy && document.visibilityState === "visible") refresh(); }, 30_000);

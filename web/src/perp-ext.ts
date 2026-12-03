@@ -27,3 +27,10 @@ export const treasuryShown = (_st: St): boolean => true;
 export const forecastCard = (_st: St, _draft: OrderDraft): string => "";
 /** A replacement for the rules list's item `i` (HTML), or null. */
 export const rule = (_st: St, _i: number): string | null => null;
+/** A line under the order preview for an entry of `net` tokens in `tier` (HTML; "" = none). */
+export const previewAlt = (_st: St, _tier: Tier, _net: bigint): string => "";
+/** The last settled close's tile, when this chain names it otherwise (null: "Last settled close" and its date). */
+export const lastCloseTile = (_st: St): { label: string; sub: string; sub2: string } | null => null;
+/** /me: a card after the wallet's positions (HTML with id="pmex", "" = none) and rows for its history. */
+export type MeRow = { ts: number; pool: string; place: string; what: string; detail: string; tx: string | null };
+export const meExtra = async (_who: string): Promise<{ card: string; rows: MeRow[] } | null> => null;

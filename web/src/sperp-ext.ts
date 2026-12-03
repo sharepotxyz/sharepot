@@ -2,15 +2,22 @@
 // perp-ext.ts is the Base version, where every hook is a no-op). Same exports as perp-ext.ts.
 //   - the user lead: ordinary requests for a close stop pool.user_lead_secs before its bell (the gap is the two vaults'
 //     alone), so that moment is shown next to every close still ahead and the order panel locks at it;
-//   - the next close forecast (/api/vault-plan, or the chain's own queue when there is no plan): how much of each side
-//     will have someone across after this close, the funding, and the same for what the visitor is typing;
-//   - the two vaults' positions named in the pool's composition.
+//   - the next close forecast and the order preview: until that deadline they lead with what can no longer change
+//     (the positions in the pool and the exits asked: an exit cannot be taken back, an entry can), and show "if every
+//     entry waiting now stays" only beside it (black-box 12-03 #06: a big entry queued and taken back right before the
+//     deadline made the other side's preview jump from 53 % to 89 % matched). From the deadline on the queue is final
+//     and the forecast counts it, with the vaults' moves from their plan (/api/vault-plan) when it was written after
+//     the deadline. The numbers come from the chain as the page reads it; the plan only adds the vaults' moves and says
+//     how old it is (#11: it lagged a cancel by 2–4 minutes);
+//   - the last close's tile names the token's value (the close × the issuer's multiplier) and the stock's official
+//     close beside it (#20);
+//   - the two vaults' positions named in the pool's composition, and a wallet's vault money and requests on /me (#16).
 import { PublicKey } from "@solana/web3.js";
-import { LOCALE, PL, POOLS, esc, fmtTime, pct, pt, tierKey, tok, usd, type St, type Tier } from "./sperp-core";
+import { LOCALE, PL, POOLS, esc, fmtDate, fmtTime, pct, pt, spct, tierKey, tok, usd, type St, type Tier } from "./sperp-core";
 import { health, onHealth } from "./sperp-shell";
 import { decodePool, getMany } from "./sperp-chain";
 import { balanceChart } from "./perp-viz";
-import { fetchPlan, forecastOf, loadVaults, type Plan, type PlanVault, type Vaults } from "./sperp-vault-chain";
+import { KINDS, closeOf as vCloseOf, fetchPlan, forecastOf, loadMember, loadOpenDays, loadVaults, payout, sharesNum, usdNum, usdOf, type Plan, type PlanVault, type Vaults } from "./sperp-vault-chain";
 
 export type OrderDraft = { tier: Tier; amount: bigint | null };
 /** Two sentences side by side: a space in English, none after Chinese full stops. */
@@ -63,42 +70,132 @@ export const lockTexts = (st: St) => {
   return { btn: pt("vx.lockBtn"), note: pt("vx.lockNote", v), pos: pt("vx.lockPos", v) };
 };
 
-// ---------------------------------------------------------------- the vaults and their plan
+// ---------------------------------------------------------------- the vaults, their plan, the last close
 let plan: Plan | null = null, vaults: Vaults | null = null, planRead = false;
+/** The settled close the last close's tile names: the stock's official close and the issuer's multiplier at it. */
+let lastClose: { pool: string; day: number; close: number | null; multiplier: string | null } | null = null;
+let finalAt = 0, finalTimer = 0;
 export async function loadExtra(st: St) {
   seen(st);
   if (lead !== st.userLead) setLead(st.userLead);
-  const [p, v] = await Promise.all([fetchPlan(st.pool.address), loadVaults(st.pool, new Map(st.daysRead)).catch(() => null)]);
+  const [p, v] = await Promise.all([fetchPlan(st.pool.address), loadVaults(st.pool, new Map(st.daysRead)).catch(() => null), loadLastClose(st)]);
   plan = p; planRead = true;
   if (v) vaults = v;
+  armFinal(st);
+}
+/** Re-draws the moment the user deadline passes (the forecast is final from then), without waiting for the next read. */
+function armFinal(st: St) {
+  if (!st.open || !(st.userLead > 0)) return;
+  const at = st.open.cutoff - st.userLead;
+  if (at === finalAt) return;
+  finalAt = at; clearTimeout(finalTimer);
+  const ms = (at - chainNow() + 1) * 1000;
+  if (ms > 0 && ms < 2 ** 31 - 1) finalTimer = window.setTimeout(changed, ms);
+}
+/** The official close and the multiplier of the pool's last settled close, from the site's days (its evidence summary);
+ *  read again only when another close has settled. */
+async function loadLastClose(st: St) {
+  const d = st.settled?.day;
+  if (!d || (lastClose && lastClose.pool === st.pool.address && lastClose.day === d)) return;
+  try {
+    const r = await fetch(`/api/days?pool=${encodeURIComponent(st.pool.address)}`, { headers: { accept: "application/json" } });
+    const j = r.ok ? await r.json() : null;
+    if (!Array.isArray(j?.days)) return;
+    const ev = j.days.find((x: any) => x?.day === d)?.evidence;
+    const close = typeof ev?.close === "number" && ev.close > 0 ? ev.close : null;
+    const multiplier = typeof ev?.multiplier === "string" && /^\d{1,6}(\.\d{1,30})?$/.test(ev.multiplier) ? ev.multiplier : null;
+    lastClose = { pool: st.pool.address, day: d, close, multiplier };
+  } catch { /* the tile then shows the date only */ }
 }
 const planFor = (st: St) => (plan && st.open && plan.pool === st.pool.address && plan.day === st.open.day ? plan : null);
 /** Whether this pool has vaults at all (registered on the pool or found on-chain): without them the pool page stays as
  *  it was before the vaults. */
 const hasVaults = (st: St) => st.vaults.length > 0 || !!(vaults && (vaults.stable || vaults.stock));
 
-type Fc = { L: number; S: number; plan: Plan | null; final: boolean; userCutoff: number };
-/** Both sides after the open close: the plan's forecast, or, without one, the chain's queue (today's positions plus
- *  the entries and minus the exits waiting for that close; the vaults' own moves only once they are queued). */
+/** A plan older than this is said to be old (the keeper writes one every couple of minutes while a day is open). */
+const PLAN_OLD = 5 * 60;
+/** "just now" / "3 min ago", on the chain's clock (the plan's `at` is the chain's time of the run that wrote it). */
+const ago = (secs: number) => (secs < 60 ? pt("vx.ago0") : pt("vx.agoM", { m: Math.floor(secs / 60) }));
+
+type Side = { L: number; S: number };
+type Fc = {
+  /** What the card and the order preview lead with: `firm` until the user deadline; from it on every request queued
+   *  on-chain, plus the vaults' planned moves while they are not placed yet (`fromPlan`: a plan written after the
+   *  deadline, not older than PLAN_OLD; once they are placed the chain has them). */
+  main: Side;
+  /** The positions in the pool now, plus entries of an earlier close still waiting (they can no longer be taken back),
+   *  minus every exit asked for this close or before (an exit cannot be taken back). */
+  firm: Side;
+  /** `firm` plus every entry waiting for this close: each can still be taken back until the user deadline. */
+  queue: Side;
+  plan: Plan | null; planAge: number | null; fromPlan: boolean;
+  /** The user deadline has passed on the chain's clock: no user can change this close any more. */
+  final: boolean;
+  /** The site sends nothing more for this close (the deadline less the margin, as lockFrom). */
+  locked: boolean;
+  userCutoff: number;
+};
+/** Both sides after the open close, from the chain's own days (each side: Σ multiple × tokens over its tiers). */
+function chainSides(st: St): { firm: Side; queue: Side } {
+  const open = st.open!, firm = { L: 0, S: 0 }, queue = { L: 0, S: 0 };
+  for (const t of st.tiers) {
+    let out = 0n, earlier = 0n, waiting = 0n;
+    for (const [d, day] of st.daysRead) {
+      if (d <= st.lastSettled || d > open.day || day.state === 3 || day.state === 4) continue;
+      if (day.redGen[t.i] === t.gen) out += day.redQueued[t.i][0] + day.redQueued[t.i][1];
+      const dep = day.batches[t.i][0].depIn + day.batches[t.i][1].depIn;
+      if (d < open.day) earlier += dep; else waiting += dep;
+    }
+    const outTok = t.shares > 0n ? (out * t.held) / t.shares : 0n;
+    const add = (s: Side, x: bigint) => { const v = t.c * Number(x > 0n ? x : 0n); if (t.isLong) s.L += v; else s.S += v; };
+    add(firm, t.held + earlier - outTok);
+    add(queue, t.held + earlier + waiting - outTok);
+  }
+  return { firm, queue };
+}
 function forecast(st: St): Fc | null {
   if (!st.open || !hasVaults(st)) return null;
   const uc = st.open.cutoff - st.userLead, now = chainNow(), p = planFor(st);
-  // final from the moment the site stops sending for this close (the deadline less the margin, as lockFrom)
-  const closed = now >= uc - MARGIN;
-  if (p) return { L: Number(p.forecast.long), S: Number(p.forecast.short), plan: p, final: p.final || closed, userCutoff: uc };
-  let L = 0, S = 0;
-  for (const t of st.tiers) {
-    let out = 0n;
-    for (const [d, day] of st.daysRead) if (d > st.lastSettled && d <= st.open.day && day.state !== 3 && day.state !== 4 && day.redGen[t.i] === t.gen) out += day.redQueued[t.i][0] + day.redQueued[t.i][1];
-    const left = t.held + (st.waiting[t.i] ?? 0n) - (t.shares > 0n ? (out * t.held) / t.shares : 0n);
-    const x = t.c * Number(left > 0n ? left : 0n);
-    if (t.isLong) L += x; else S += x;
-  }
-  return { L, S, plan: null, final: closed, userCutoff: uc };
+  const final = st.userLead > 0 && now >= uc, locked = now >= uc - MARGIN;
+  const { firm, queue } = chainSides(st);
+  // from the deadline on the queue is what the close will see; until the vaults have placed their orders, a plan written
+  // after the deadline (so from the final queue) and still fresh adds their planned moves
+  const planAge = p ? Math.max(0, now - p.at) : null;
+  const fromPlan = final && !!p && !p.final && p.at >= uc && (planAge ?? Infinity) <= PLAN_OLD;
+  const main = !final ? firm : fromPlan ? { L: Number(p!.forecast.long), S: Number(p!.forecast.short) } : queue;
+  return { main, firm, queue, plan: p, planAge, fromPlan, final, locked, userCutoff: uc };
 }
-export const closeExposure = (st: St) => { const f = forecast(st); return f ? { L: f.L, S: f.S } : null; };
+export const closeExposure = (st: St) => { const f = forecast(st); return f ? f.main : null; };
+
+/** The share of an entry of `net` tokens in tier `t` that would have someone across, with the sides `s`. */
+const fillWith = (s: Side, t: Tier, net: bigint) => {
+  const add = t.c * Number(net > 0n ? net : 0n), L = s.L + (t.isLong ? add : 0), S = s.S + (t.isLong ? 0 : add), side = t.isLong ? L : S;
+  return side > 0 ? Math.min(L, S) / side : 0;
+};
+/** Under the order preview (which counts only what can no longer change): the same entry if every entry waiting now
+ *  stays; "" when that makes no difference, or once requests for this close have ended. */
+export function previewAlt(st: St, t: Tier, net: bigint): string {
+  const f = forecast(st);
+  if (!f || f.locked || f.final) return "";
+  const a = fillWith(f.firm, t, net), b = fillWith(f.queue, t, net);
+  if (Math.abs(a - b) < 0.005) return "";
+  const k = t.isLong ? 1 + t.c * b : 1 - t.c * b;
+  return `<div class="note pfcalt">${esc(pt("vx.prevAlt", { pct: pct(b, 0), sym: st.pool.symbol, x: spct(k / 100, 2), when: deadlineText(f.userCutoff) }))}</div>`;
+}
 
 const price = (st: St) => Number(st.lastValue) / 1e8;
+/** The last settled close's tile: the pool settles on the token's value (the official close × the issuer's
+ *  multiplier), so the tile is named for the token, with the stock's official close beside it, as /history shows both. */
+export const lastCloseTile = (st: St) => {
+  if (!st.settled) return null;
+  const c = lastClose && lastClose.pool === st.pool.address && lastClose.day === st.settled.day ? lastClose : null;
+  const m = c?.multiplier ? Number(c.multiplier).toLocaleString("en-US", { maximumFractionDigits: 6 }) : null;
+  return {
+    label: pt("vx.lastValue", { tok: st.pool.tokenSymbol }),
+    sub: c?.close != null ? pt("vx.lastClose", { date: fmtDate(st.settled.cutoff), sym: st.pool.symbol, px: usd(c.close) }) : fmtDate(st.settled.cutoff),
+    sub2: m ? pt("vx.lastMult", { m }) : "",
+  };
+};
 /** The vaults' positions in the pool, named as theirs (the stable vault's includes the fee shares when it is the
  *  pool's treasury: then it replaces the treasury's chip). */
 export const poolChips = (st: St) => {
@@ -121,28 +218,88 @@ export function forecastCard(st: St, draft: OrderDraft) {
   if (!f || !st.open) return "";
   // in dollars at the last close; before the first close, in tokens (multiple × tokens)
   const px = price(st), dollars = (x: number) => (px > 0 ? usd((x / 1e8) * px) : `${tok(BigInt(Math.round(x)))} ${st.pool.tokenSymbol}`);
-  const base = forecastOf(f.L, f.S, st.fundingBps);
-  const who = (b: { payer: string; fundingBpsPerDay: number }) => (b.fundingBpsPerDay === 0 || f.L === 0 || f.S === 0 ? pt("mk.noFundingEmpty") : b.payer === "long" ? pt("mk.longsPay") : b.payer === "short" ? pt("mk.shortsPay") : pt("mk.noFunding"));
+  const { L, S } = f.main, base = forecastOf(L, S, st.fundingBps), when = deadlineText(f.userCutoff);
+  const who = (b: { payer: string; fundingBpsPerDay: number }, l: number, s: number) => (b.fundingBpsPerDay === 0 || l === 0 || s === 0 ? pt("mk.noFundingEmpty") : b.payer === "long" ? pt("mk.longsPay") : b.payer === "short" ? pt("mk.shortsPay") : pt("mk.noFunding"));
   const head = `<div class="pmkh"><h2>${esc(pt("vx.fcTitle"))}</h2>${f.final ? `<span class="pill ok">${esc(pt("vx.final"))}</span>` : `<span class="pill">${esc(pt("vx.forecast"))}</span>`}</div>`;
-  const sub = `<p class="note pfcsub">${esc(join(pt("vx.fcSub", { time: fmtTime(st.open.cutoff) }), f.final ? pt(f.plan?.final ? "vx.finalNote" : "vx.finalUsers") : pt("vx.changes", { when: deadlineText(f.userCutoff) })))}</p>`;
-  if (f.L + f.S === 0) return `<section class="card pfc">${head}${sub}<div class="note">${esc(pt("vx.fcEmpty"))}</div></section>`;
-  const fund = `<div class="pfcfund"><span>${esc(pt("mk.funding"))}</span> <b>${esc(pt("mk.fundDay", { pct: pct(base.fundingBpsPerDay / 1e4, 3) }))}</b> <span class="note">${esc(who(base))}</span></div>`;
-  // the vaults' planned moves (they are in the numbers above), or why they are not
-  const moves = f.plan
-    ? `<ul class="pfcv">${(["stable", "stock"] as const).map((k) => { const pv = f.plan!.vaults[k]; return pv ? `<li><b>${esc(pt(`va.name.${k}`))}</b> ${esc(actionPhrase(pv, k, st))}</li>` : ""; }).join("")}</ul>`
-    : `<p class="note">${esc(pt(planRead ? "vx.noPlan" : "loading"))}</p>`;
-  // what the visitor is typing, with the same formulas
+  const sub = `<p class="note pfcsub">${esc(f.final
+    ? join(pt("vx.fcSubFinal", { time: fmtTime(st.open.cutoff) }), pt(f.plan?.final ? "vx.finalNote" : f.fromPlan ? "vx.finalUsers" : "vx.finalChain"))
+    : join(pt("vx.fcSub", { time: fmtTime(st.open.cutoff) }), pt("vx.changes", { when })))}</p>`;
+  const qd = f.queue.L !== f.firm.L || f.queue.S !== f.firm.S;   // entries are waiting for this close
+  if (L + S === 0 && (f.final || !qd)) return `<section class="card pfc">${head}${sub}<div class="note">${esc(pt("vx.fcEmpty"))}</div></section>`;
+  const chart = L + S === 0 ? `<div class="note">${esc(pt("vx.fcFirmEmpty", { when }))}</div>` : balanceChart(L, S, Math.min(L, S), dollars)
+    + `<div class="pfcfund"><span>${esc(pt("mk.funding"))}</span> <b>${esc(pt("mk.fundDay", { pct: pct(base.fundingBpsPerDay / 1e4, 3) }))}</b> <span class="note">${esc(who(base, L, S))}</span></div>`;
+  // beside it, never instead of it: the same close if every entry waiting now stays
+  let alt = "";
+  if (!f.final && qd) {
+    const q = f.queue, g = forecastOf(q.L, q.S, st.fundingBps);
+    alt = `<div class="pfcalt pfcbox"><b>${esc(pt("vx.altHead", { when }))}</b><span>${esc(pt("vx.altVal", { l: dollars(q.L), lp: pct(g.matchedLong, 0), s: dollars(q.S), sp: pct(g.matchedShort, 0), f: pct(g.fundingBpsPerDay / 1e4, 3) }))}</span></div>`;
+  }
+  // the vaults' planned moves (they count only once the queue is final), how old the plan is, or why there is none
+  let moves = "";
+  if (f.plan) {
+    const list = (["stable", "stock"] as const).map((k) => { const pv = f.plan!.vaults[k]; return pv ? `<li><b>${esc(pt(`va.name.${k}`))}</b> ${esc(actionPhrase(pv, k, st))}</li>` : ""; }).join("");
+    const age = ago(f.planAge ?? 0), m = Math.round(st.userLead / 60);
+    const headTxt = f.plan.final ? pt("vx.planPlaced", { age }) : f.final ? pt("vx.planGap", { age }) : pt("vx.planHead", { age, m });
+    moves = `<div class="pfcplan"><p class="note">${esc(headTxt)}</p><ul class="pfcv">${list}</ul>${(f.planAge ?? 0) > PLAN_OLD ? `<p class="note warn">${esc(pt("vx.planOld", { m: Math.floor((f.planAge ?? 0) / 60) }))}</p>` : ""}</div>`;
+  } else moves = `<p class="note">${esc(pt(planRead ? "vx.noPlan" : "loading"))}</p>`;
+  // what the visitor is typing, with the same formulas, on the same numbers
   let yours = "";
   const a = draft.amount, t = draft.tier;
-  if (f.final) yours = `<p class="note">${esc(pt("vx.yoursClosed"))}</p>`;
+  if (f.locked) yours = `<p class="note">${esc(pt("vx.yoursClosed"))}</p>`;
   else if (a && a > 0n && t) {
-    const net = Number(a - (a * BigInt(st.feeBps)) / 10_000n) * t.c;
-    const L = f.L + (t.isLong ? net : 0), S = f.S + (t.isLong ? 0 : net), g = forecastOf(L, S, st.fundingBps);
-    const mine = t.isLong ? g.matchedLong : g.matchedShort;
-    yours = `<div class="pfcyou"><b>${esc(pt("vx.yours", { n: tok(a), tok: st.pool.tokenSymbol, tier: pt(tierKey(t)), pct: pct(mine, 0) }))}</b><span>${esc(pt("vx.yoursFund", { pct: pct(g.fundingBpsPerDay / 1e4, 3), who: who(g) }))}</span></div>`;
+    const net = a - (a * BigInt(st.feeBps)) / 10_000n, add = Number(net) * t.c;
+    const g = forecastOf(L + (t.isLong ? add : 0), S + (t.isLong ? 0 : add), st.fundingBps);
+    const mine = fillWith(f.main, t, net), inQueue = fillWith(f.queue, t, net);
+    const also = !f.final && Math.abs(inQueue - mine) >= 0.005 ? pt("vx.yoursAlt", { pct: pct(inQueue, 0) }) : "";
+    yours = `<div class="pfcyou"><b>${esc(join(pt("vx.yours", { n: tok(a), tok: st.pool.tokenSymbol, tier: pt(tierKey(t)), pct: pct(mine, 0) }), also))}</b><span>${esc(pt("vx.yoursFund", { pct: pct(g.fundingBpsPerDay / 1e4, 3), who: who(g, L, S) }))}</span></div>`;
   } else yours = `<p class="note">${esc(pt("vx.typeAmount"))}</p>`;
   const how = `<details class="pdecay pfchow"><summary>${esc(pt("va.how"))}</summary><div class="note">${pt("vx.how", { bps: st.fundingBps })}</div></details>`;
-  return `<section class="card pfc">${head}${sub}${balanceChart(f.L, f.S, Math.min(f.L, f.S), dollars)}${fund}${yours}${moves}${how}</section>`;
+  return `<section class="card pfc">${head}${sub}${chart}${alt}${yours}${moves}${how}</section>`;
 }
 
 export const rule = (st: St, i: number) => (i === 1 && st.userLead > 0 ? pt("vx.rule1", { sym: esc(st.pool.symbol), m: Math.round(st.userLead / 60) }) : null);
+
+// ---------------------------------------------------------------- /me: the wallet's vaults
+export type MeRow = { ts: number; pool: string; place: string; what: string; detail: string; tx: string | null };
+type VRow = { sym: string; pool: string; kind: number; ev: string; ts: number | null; tx: string; day: number | null; usdc: string | null; stock: string | null; shares: string | null };
+const KN = ["stable", "stock"] as const;
+const rawOf = (x: unknown) => (typeof x === "string" && /^\d{1,40}$/.test(x) ? BigInt(x) : 0n);
+/** /me for `who`: a card with its money in each vault now (from the chain: worth, going in, coming out, to claim) and its
+ *  vault requests for the history (the site's index: deposits, withdrawals asked, claims; bookings are bookkeeping). */
+export async function meExtra(who: string): Promise<{ card: string; rows: MeRow[] } | null> {
+  const [act, held] = await Promise.all([
+    fetch(`/api/vault-activity/${encodeURIComponent(who)}?limit=200`, { headers: { accept: "application/json" } }).then((r) => (r.ok ? r.json() : null)).catch(() => null),
+    Promise.all(POOLS.map(async (pool) => {
+      const vs = await loadVaults(pool);
+      await loadOpenDays(pool, vs.pool, vs.days);
+      return { pool, vs, members: await Promise.all(KINDS.map(async (k) => { const w = k === 0 ? vs.stable : vs.stock; return w ? { w, m: await loadMember(w, who) } : null; })) };
+    })).catch(() => null),
+  ]);
+  if (!act && !held) return null;
+  const T = (p: string) => POOLS.find((x) => x.address === p)?.tokenSymbol ?? "";
+  const dec = (pool: string, kind: number) => held?.find((h) => h.pool.address === pool)?.members[kind]?.w.v.usdcDecimals ?? 6;
+  const money = (raw: bigint, d: number) => usd(Number(raw) / 10 ** d);
+  const rows: MeRow[] = [];
+  for (const r of (Array.isArray(act?.rows) ? act.rows : []) as VRow[]) {
+    if (typeof r?.pool !== "string" || (r.kind !== 0 && r.kind !== 1) || typeof r.tx !== "string") continue;
+    const d = dec(r.pool, r.kind), place = `${esc(r.sym)} · <b>${esc(pt(`va.name.${KN[r.kind]}`))}</b>`, usdc = rawOf(r.usdc), stock = rawOf(r.stock), ts = Number(r.ts) || 0;
+    if (r.ev === "Deposited") rows.push({ ts, pool: r.pool, place, what: esc(pt("me.ev.vDep")), detail: esc([usdc > 0n ? `${money(usdc, d)} USDC` : "", stock > 0n ? `${tok(stock)} ${T(r.pool)}` : ""].filter(Boolean).join(" + ")), tx: r.tx });
+    else if (r.ev === "WithdrawRequested") rows.push({ ts, pool: r.pool, place, what: esc(pt("me.ev.vOut")), detail: esc(pt("me.d.vOut", { n: (Number(rawOf(r.shares)) / 10 ** (6 + d)).toLocaleString("en-US", { maximumFractionDigits: 2 }) })), tx: r.tx });
+    else if (r.ev === "Claimed") rows.push({ ts, pool: r.pool, place, what: esc(pt("me.ev.vClaim")), detail: esc(pt("me.d.vClaim", { usd: money(usdc, d) })), tx: r.tx });
+  }
+  // the money in each vault now, as the vault page counts it
+  const lines: string[] = [];
+  for (const h of held ?? []) for (const x of h.members) {
+    if (!x) continue;
+    const { w, m } = x, v = w.v, n = KN[w.kind], when = async (d: number) => { const c = await vCloseOf(h.pool, d, h.vs.days).catch(() => null); return c ? fmtTime(c.cutoff) : "?"; };
+    const parts: string[] = [];
+    if (m.shares > 0n) parts.push(pt("me.v.worth", { usd: usd(usdNum(v, payout(w.nav, v.totalShares, m.shares))), n: sharesNum(v, m.shares).toLocaleString("en-US", { maximumFractionDigits: 2 }) }));
+    if (m.dep) parts.push(pt("me.v.in", { usd: usd(usdNum(v, m.dep.usdc + usdOf(v, m.dep.stock, h.vs.pool.lastValue))), time: await when(m.dep.day) }));
+    if (m.red) parts.push(pt("me.v.out", { n: sharesNum(v, m.red.shares).toLocaleString("en-US", { maximumFractionDigits: 2 }), usd: usd(usdNum(v, payout(w.nav, v.totalShares, m.red.shares))), time: await when(m.red.day) }));
+    if (m.owed > 0n) parts.push(pt("me.v.claim", { usd: usd(usdNum(v, m.owed)) }));
+    if (!parts.length) continue;
+    lines.push(`<div class="pvrow"><div><b>${esc(POOLS.length > 1 ? `${h.pool.symbol} · ${pt(`va.name.${n}`)}` : pt(`va.name.${n}`))}</b>${parts.map((p) => `<span class="note">${esc(p)}</span>`).join("")}</div><a class="btn" href="/vault?v=${n}">${esc(pt("me.v.open"))}</a></div>`);
+  }
+  const card = lines.length ? `<section class="card pmevault" id="pmex"><h2>${esc(pt("me.v.title"))}</h2><div class="pvrows">${lines.join("")}</div></section>` : "";
+  return { card, rows };
+}

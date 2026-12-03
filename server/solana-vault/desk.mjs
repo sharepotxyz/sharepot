@@ -1,7 +1,11 @@
 // The desk of the SharePot vaults on a test network: the counterparty of every vault trade. It trades only through the
 // vault program's `trade` instruction (the keeper and the desk both sign), at the live price — the last close moved by
-// the stock's move since (strategy.mjs deskValue: Yahoo's last regular trade, at most 2 minutes old while the market is
-// open) — with the rounding in the vault's favour: a purchase costs floor(usd(stock)), a sale pays ceil(usd(stock)).
+// the stock's move since (strategy.mjs deskValue) — with the rounding in the vault's favour: a purchase costs
+// floor(usd(stock)), a sale pays ceil(usd(stock)). The live price needs two feeds (solana-perp/sources.mjs
+// confirmedLive): while the market is open Yahoo's last regular trade and Alpaca's latest IEX trade, both at most
+// 2 minutes old and within 0.2 % of each other; while it is closed Yahoo's final price and Alpaca's SIP close of that
+// session (15 min after the bell), within 0.2 %. Otherwise there is no price and no trade, and the plan says why.
+// The keeper reads Alpaca's paper data key from ALPACA_ENV_FILE (Tokyo: the vaultkeeper's keys dir, deploy/alpaca.md).
 // So the stable vault buys its hedge at today's price, not yesterday's close (audit 2026-12-02, reliability 清單外-5:
 // it was not 0x on its entry day). The program bounds the price (±3 % of the last close): beyond it, no trade.
 // The desk key lives with the keeper on the Tokyo host, never on the web server (audit 清單外 D).
@@ -23,6 +27,7 @@ import { withRetry } from "../retry.mjs";
 import { notify } from "../notify.mjs";
 import { balanceOf } from "./vchain.mjs";
 import { withinBound } from "./strategy.mjs";
+import { sessions, nyDate, addDays, ALPACA_SIP_DELAY_SECS, ALPACA_SIP_MARGIN_SECS } from "../prices.mjs";
 
 const loadKey = (file) => {
   if (!file || !fs.existsSync(file)) return null;
@@ -90,6 +95,42 @@ export async function restock(desk, payer, { needUsdc = 0n, needStock = 0n } = {
   }
   const ixs = await faucetIxs(desk, desk.faucet, payer, shortU, shortS);
   return { ixs, signers: [desk.faucet], usdc: hasU + shortU, stock: hasS + shortS };
+}
+
+// ---------------------------------------------------------------- no confirmed price while leavers wait on a sale
+/** How long leavers may wait on a desk sale without a confirmed price before a human hears of it. */
+export const DESK_NO_PRICE_ALERT_SECS = Number(process.env.DESK_NO_PRICE_ALERT_SECS ?? 7200);
+/**
+ * Pure: members who left are owed USDC that only a desk sale can raise, and the desk has no confirmed price (two feeds:
+ * sources.mjs confirmedLive). `state` = { since, alerted } or null the first time. The wait counts from when a price
+ * could have been confirmed — never before the last session's SIP close is readable (`readableFrom`: its bell + 15 min
+ * + margin) — and one alert comes once it has lasted `alertAfterSecs`. Returns { state, alert }.
+ */
+export function noPriceWatch(state, { now, readableFrom = 0, alertAfterSecs = DESK_NO_PRICE_ALERT_SECS }) {
+  const s = { since: state?.since ?? now, alerted: !!state?.alerted };
+  if (!s.alerted && now - Math.max(s.since, readableFrom) >= alertAfterSecs) return { state: { ...s, alerted: true }, alert: true };
+  return { state: s, alert: false };
+}
+/** When the SIP close of the last session before `now` became readable (Alpaca serves it 15 min after the bell). */
+export async function lastSipReadable(now) {
+  const today = nyDate(now), prev = (await sessions(addDays(today, -10), today)).filter((s) => s.close <= now).pop();
+  return prev ? prev.close + ALPACA_SIP_DELAY_SECS + ALPACA_SIP_MARGIN_SECS : 0;
+}
+const readJson = (file) => { try { return JSON.parse(fs.readFileSync(file, "utf8")) ?? {}; } catch { return {}; } };
+const writeJson = (file, v) => { const tmp = `${file}.tmp${process.pid}`; fs.writeFileSync(tmp, JSON.stringify(v)); fs.renameSync(tmp, file); };
+/** The keeper's side of noPriceWatch: the stall of vault `kind` is kept in `file` (the pool's desk-noprice.json), and
+ *  one Telegram goes out when it is due. Never throws: a watch must not break a run. */
+export async function watchNoPrice(file, kind, { now, title, owed, why, key }) {
+  try {
+    const all = readJson(file), w = noPriceWatch(all[kind] ?? null, { now, readableFrom: await lastSipReadable(now) });
+    all[kind] = w.state; writeJson(file, all);
+    if (w.alert) notify(title, `Members who left are owed ${owed} that only a desk sale can pay, and the desk has had no confirmed price for ${Math.round((now - Math.max(w.state.since, await lastSipReadable(now))) / 60)} min: ${why}. The sale waits for a price (Yahoo and Alpaca within 0.2 %). If Alpaca is the missing one, check the keeper's key (deploy/alpaca.md step 4); otherwise the admin's top_up pays them now.`, key, 1440);
+    return w;
+  } catch { return null; }
+}
+/** The price is back, or nobody waits on a sale: the stall of vault `kind` ends (the next one alerts again). */
+export function clearNoPrice(file, kind) {
+  try { const all = readJson(file); if (all[kind]) { delete all[kind]; writeJson(file, all); } } catch {}
 }
 
 /** The desk's side of a quote: what it pays out (stock on a vault's buy, USDC on its sale). */

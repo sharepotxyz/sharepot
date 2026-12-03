@@ -1,5 +1,5 @@
 // node --test server/solana-perp/value.test.mjs — the Solana perp job's pure parts: the multiplier rule, the token
-// value arithmetic, the operator's cap, the two-source rule, the session check. No network.
+// value arithmetic, the operator's cap, the official close rule, the session check. No network.
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -10,6 +10,8 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "sperp-test-"));
 fs.writeFileSync(path.join(tmp, "perps.json"), JSON.stringify({ localnet: { rpc: "http://127.0.0.1:1", programId: "HyjRRsY22B6WBYqUH44ztH2J77E7kMNQ4A24rYcVzQ7X", pools: [] } }));
 process.env.SOLANA_PERPS_FILE = path.join(tmp, "perps.json");
 process.env.SOLANA_PERP_NET = "localnet";
+process.env.PRICES_RETRY_MS = "1";
+delete process.env.ALPACA_ENV_FILE;   // no Alpaca unless a test gives it one: the rule before Alpaca (Yahoo + Nasdaq)
 const { scaleDecimal, multiplierFromConfig } = await import("./sources.mjs");
 const { valueOf, overCap, valueFor, evidenceBytes } = await import("./value.mjs");
 const { realSession } = await import("./perp.mjs");
@@ -51,7 +53,7 @@ test("overCap: only a move strictly past the cap needs the admin; nothing before
 
 const pool = { symbol: "SPY", tokenSymbol: "SPYx", mainnetMint: "XsoCS1TfEyfFhfvj8EtZ528L3CaKBDBRqRapnBbDF2W" };
 const src = (over = {}) => ({
-  closeOf: async () => ({ ok: true, detail: { close: 732.92, crossCheck: { source: "nasdaq", agreed: true, close: 732.92 } }, evidence: { source: "y", response: "{}" } }),
+  closeOf: async () => ({ ok: true, detail: { close: 732.92, crossCheck: { source: "nasdaq", agreed: true, close: 732.92 }, official: { rule: "yahoo+nasdaq", agreed: true, close: 732.92 } }, evidence: { source: "y", response: "{}" } }),
   multiplierAt: async (_p, ts) => ({ ...multiplierFromConfig({ multiplier: "1.0057321559499792", newMultiplier: "1.007474126658766", newMultiplierEffectiveTimestamp: 1793454300 }, ts), config: {}, evidence: { source: "m", response: "{}" } }),
   ...over,
 });
@@ -69,9 +71,9 @@ test("valueFor: close x the multiplier at that close, with the evidence", async 
   assert.deepEqual(a.hash, b.hash);   // the file's bytes re-hash to the same 32 bytes
 });
 
-test("valueFor holds without a second source, and passes the primary's own hold through", async () => {
+test("valueFor holds a close that is not official (one source), and passes the primary's own hold through", async () => {
   const alone = await valueFor(pool, "2026-11-30", 1796072400, 1796080000, src({ closeOf: async () => ({ ok: true, detail: { close: 732.92, crossCheck: { source: "nasdaq", agreed: null, note: "no second-source close within the grace period" } }, evidence: {} }) }));
-  assert.equal(alone.ok, false); assert.equal(alone.alert, true); assert.match(alone.reason, /only one source/);
+  assert.equal(alone.ok, false); assert.equal(alone.alert, true); assert.match(alone.reason, /not confirmed as official/);
   const notYet = await valueFor(pool, "2026-11-30", 1796072400, 1796080000, src({ closeOf: async () => ({ ok: false, reason: "no SPY daily close for 2026-11-30 yet" }) }));
   assert.equal(notYet.ok, false); assert.equal(notYet.alert, false); assert.match(notYet.reason, /no SPY daily close/);
   const multFail = await valueFor(pool, "2026-11-30", 1796072400, 1796080000, src({ multiplierAt: async () => { throw new Error("429 https://api.mainnet-beta.solana.com busy"); } }));
@@ -126,5 +128,39 @@ test("closure: holds unless the day is skipped on-chain AND both sources lack it
   held(await priceD1(sourcesWith({ nasdaq: ["2026-12-03", "2026-12-04", "2026-12-07", D0] }), { closedSessions: [D] }), /waiting for Nasdaq/);
   held(await priceD1(sourcesWith({ nasdaq: [D1] }), { closedSessions: [D] }), /does not reach back/, true);
   held(await priceD1(sourcesWith({ nasdaqStatus: 403 }), { closedSessions: [D] }), /unreachable/);
-  held(await priceD1(sourcesWith({ nasdaqClose: { [D1]: closeOn(D1) + 0.5 } }), { closedSessions: [D] }), /different ranges|only one source/, true);
+  held(await priceD1(sourcesWith({ nasdaqClose: { [D1]: closeOn(D1) + 0.5 } }), { closedSessions: [D] }), /not on one cent/, true);
+});
+
+// ---------------------------------------------------------------- the official close with Alpaca (server/fixtures/prices)
+// NVDA 2026-12-02 (recorded responses; see server/official-close.test.mjs): Yahoo's 151.72 and Alpaca's SIP 151.72 on
+// one cent 30 min after the bell, Nasdaq not published yet. A Solana value is close x multiplier: no dividend enters it,
+// so the Base incident (a dividend Yahoo had not posted yet) cannot happen here, and the day is priced at once.
+test("official close via Alpaca: priced 30 min after the bell without waiting for Nasdaq; with no Alpaca key it waits", async () => {
+  const FX = (n) => fs.readFileSync(new URL(`../fixtures/prices/${n}`, import.meta.url), "utf8");
+  const yahoo = (() => { const j = JSON.parse(FX("yahoo-NVDA-2026-12-02.json")); delete j.chart.result[0].events; return JSON.stringify(j); })();
+  const nasdaq = (() => { const j = JSON.parse(FX("nasdaq-hist-NVDA-2026-12-02.json")); j.data.tradesTable.rows = j.data.tradesTable.rows.filter((r) => r.date !== "12/02/2026"); return JSON.stringify(j); })();
+  const keyFile = path.join(tmp, "alpaca.env"); fs.writeFileSync(keyFile, "ALPACA_KEY_ID=PKTESTKEY0001\nALPACA_SECRET_KEY=TESTSECRET\n", { mode: 0o600 });
+  const stub = async (url, opt) => {
+    const u = String(url), ok = (b) => new Response(b, { status: 200 });
+    if (u.includes("query1.finance.yahoo.com/v8/finance/chart/NVDA")) return ok(yahoo);
+    if (u.includes("api.nasdaq.com/api/quote/NVDA/historical")) return ok(nasdaq);
+    if (u.includes("data.alpaca.markets/v2/stocks/bars?symbols=NVDA&")) return ok(FX("alpaca-sip-NVDA-2026-12-02.json"));
+    if (opt?.method === "POST") return ok(JSON.stringify({ result: { value: { data: { parsed: { info: { extensions: [{ extension: "scaledUiAmountConfig", state: { multiplier: "1", newMultiplier: "1.000537939576369481", newMultiplierEffectiveTimestamp: 1790000000 } }] } } } } } }));
+    throw new Error("unexpected fetch " + u);
+  };
+  const nv = { symbol: "NVDA", tokenSymbol: "NVDAx", mainnetMint: "Xsc9qvGR1efVDFGLrVsmkzv3qi45LTBjeUKSPmx9qEh" };
+  const bell = nyToUnix("2026-12-02", "16:00"), keep = globalThis.fetch;
+  globalThis.fetch = stub;
+  try {
+    process.env.ALPACA_ENV_FILE = keyFile;
+    const r = await valueFor(nv, "2026-12-02", bell, bell + 1800, realSources);
+    assert.equal(r.ok, true, r.reason);
+    assert.equal(r.doc.close, 151.72);
+    assert.equal(r.value, valueOf(151.72, "1.000537939576369481"));
+    assert.equal(r.doc.sessions[0].official.rule, "yahoo+alpaca-sip");
+    assert.equal(r.doc.evidence[1].source, "alpaca-sip");   // named by its source, no URL (fix review item 4)
+    delete process.env.ALPACA_ENV_FILE;
+    const w = await valueFor(nv, "2026-12-02", bell, bell + 1800, realSources);
+    assert.equal(w.ok, false); assert.equal(w.alert, false); assert.match(w.reason, /ALPACA_ENV_FILE is not set.*waiting for Yahoo and Nasdaq/);
+  } finally { globalThis.fetch = keep; delete process.env.ALPACA_ENV_FILE; }
 });

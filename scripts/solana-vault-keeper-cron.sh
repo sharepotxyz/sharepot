@@ -62,7 +62,7 @@ cd "$H/app" || refuse "cannot enter $H/app"
 KEEPER=(/usr/bin/timeout -k 5 125 /usr/bin/prlimit --nproc=256 --nofile=1024 --fsize=67108864 --core=0 --
   /usr/bin/env -i HOME="$H" PATH=/usr/bin:/bin LANG=C.UTF-8
   SOLANA_PERP_NET=$NET CLUSTER=$NET CLUSTER_RPC_FILE="$H/keys/devnet-rpc" DATA_DIR="$H/data"
-  VAULT_KEEPER_KEY_FILE="$H/keys/vault-keeper.json" VAULT_DESK_KEY_FILE="$H/keys/vault-desk.json"
+  VAULT_KEEPER_KEY_FILE="$H/keys/vault-keeper.json" VAULT_DESK_KEY_FILE="$H/keys/vault-desk.json" ALPACA_ENV_FILE="$H/keys/alpaca-data.env"
   NOTIFY_SPOOL="$H/spool/alerts.jsonl" NOTIFY_STATE="$H/data/notify-state.json" TELEGRAM_CONFIG=/nonexistent VAULT_RUN_DEADLINE_SECS=100
   "$NODE" "$H/app/server/solana-vault/keeper.mjs")
 if [ -d /run/systemd/system ] && [ -x "$SYSRUN" ] || [ -n "${SYSTEMD_RUN_BIN:-}" ]; then

@@ -30,18 +30,21 @@ export function overCap(last, value, capBps) {
 
 /**
  * The value of `pool`'s token at the session on `date` (closing bell `cutoff`). { ok: true, value, doc } or
- * { ok: false, reason, alert }. Two sources must agree on the close before a value goes on-chain: the primary's final
- * close and Nasdaq's official close to the cent; with Nasdaq silent past the grace period the day is held for a human
- * (Base has Chainlink as a second second source; Pyth's historical prices need an API key since 2026-12, so Solana has
- * none). `doc` is the evidence: the close, the multiplier and the raw responses; its sha256 goes on-chain.
+ * { ok: false, reason, alert }. The close must be official before a value goes on-chain (prices.mjs officialClose,
+ * the same rule as Base's): Yahoo's final close on the same cent as Alpaca's SIP daily close, Nasdaq's official close
+ * a third check when it has the day; Yahoo and Nasdaq to the cent when Alpaca cannot answer; never one source alone.
+ * The value is close x multiplier, so a dividend never enters it (the issuer folds it into the multiplier).
+ * `doc` is the evidence: the close, the multiplier and the raw responses (Yahoo's, Alpaca's bar, the mint's); its
+ * sha256 goes on-chain.
  * `closedSessions`: the sessions skipped on-chain since the last settled day. The primary's bars may lack them (an
  * unscheduled closure the NYSE table cannot know) only if Nasdaq lacks them too (closeMove); anything else holds.
  */
 export async function valueFor(pool, date, cutoff, now, sources, { closedSessions = [] } = {}) {
   const m = await sources.closeOf(pool.symbol, date, now, { closedSessions });
-  if (!m.ok) return { ok: false, reason: m.reason, alert: !!m.alert };
-  if (m.detail?.crossCheck?.agreed !== true) {
-    return { ok: false, alert: true, reason: `only one source for ${date}: Nasdaq ${m.detail?.crossCheck?.note ?? "has not confirmed the close"} — holding until a second source agrees` };
+  // `conflict`: Nasdaq's official close is on another cent (prices.mjs officialClose): a verifier rejects on it
+  if (!m.ok) return { ok: false, reason: m.reason, alert: !!m.alert, conflict: !!m.conflict, wait: m.wait ?? null };
+  if (m.detail?.official?.agreed !== true) {
+    return { ok: false, alert: true, reason: `the ${date} close is not confirmed as official (${m.detail?.official?.rule ?? m.detail?.crossCheck?.note ?? "no confirming source"}) — holding until two sources agree to the cent` };
   }
   const close = m.detail.close;
   if (!(close > 0)) return { ok: false, alert: true, reason: `${date}: the close ${close} is not a price` };
@@ -52,7 +55,7 @@ export async function valueFor(pool, date, cutoff, now, sources, { closedSession
   try { value = valueOf(close, mult.multiplier); } catch (e) { return { ok: false, alert: true, reason: `${date}: ${e.message}` }; }
   const doc = {
     symbol: pool.symbol, token: pool.tokenSymbol, mainnetMint: pool.mainnetMint, date, cutoff, close, multiplier: mult.multiplier, multiplierRule: mult.rule, multiplierConfig: mult.config ?? null,
-    value: value.toString(), formula: "floor(round(close x 1e4) x 1e4 x floor(multiplier x 1e18) / 1e18)", sessions: [m.detail], evidence: [m.evidence, mult.evidence],
+    value: value.toString(), formula: "floor(round(close x 1e4) x 1e4 x floor(multiplier x 1e18) / 1e18)", sessions: [m.detail], evidence: [m.evidence, ...(m.moreEvidence ?? []), mult.evidence],
   };
   return { ok: true, value, doc };
 }
