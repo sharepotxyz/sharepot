@@ -394,7 +394,11 @@ commit time: see the commit message (54 single mutations, 36 naive groups; over 
 | | | N33 | a window below the floor is "too soon", the ack does not release it (FR-K4) |
 | | | N34 | a pool listed later has no reference (C6) |
 | | | N35 | the guardian rejects an acknowledged close (C7) |
-| | | N36 | one exit a day (FR-C8) |
+| M55 | a rejection covers its own day only (R3-1) | N36 | one exit a day (FR-C8) |
+| M56 | an ack of a rejected close forgets the earlier rejections | N37 | a second rejection makes the first trusted (R3-1) |
+| M57 | a late rejection leaves the reference on the rejected close (R3-2) | N38 | a late rejection leaves the reference (R3-2) |
+| M58 | the admin's rejection keeps his own ack | | |
+| M59 | the reference before the stored one is not kept | | |
 
 ## 7. Deployment (Base Sepolia, `script/DeployVaults.s.sol`, not run on Base Sepolia)
 
@@ -495,4 +499,4 @@ fail there, all pass here), and a naive group puts the reviewed line back.
 | R3-4, R3-5, R3-6 (info) | documented (§8) | — |
 
 All four R3 behaviour tests fail on c76dde5 and pass here (the fifth, a real close after a rejection, passes on both:
-it guards against over-blocking).
+it guards against over-blocking). Mutations M55-M59 and N37, N38 (and the reworded M42, M50): all caught.
