@@ -20,8 +20,10 @@ export const KEEPER_SETTINGS = Object.freeze({
   VAULT_LIVE_MAX_AGE_SECS: [120, "int", 5, 3600],
   // how long a keeper authorization (EIP-712 Trade / HedgeBuy / HedgeExit) is valid: the desk sends it at once
   VAULT_AUTH_SECS: [90, "int", 15, 900],
-  // a transaction unmined this long is replaced at its nonce by a cancel (fees +30 %), with an alert
+  // a transaction unmined this long is replaced at its nonce by a cancel (fees +30 %, within the cap below), with an alert
   VAULT_INFLIGHT_SECS: [180, "int", 30, 3600],
+  // a replacement's fee cap: at most this many gwei a gas, and at most this share (bps) of the key's ETH for its gas
+  VAULT_MAX_FEE_GWEI: [5, "num", 0.001, 10_000], VAULT_MAX_FEE_BALANCE_BPS: [1000, "int", 1, 10_000],
   // alert when the keeper's or the desk's ETH (each pays its own transactions) is below this
   VAULT_KEEPER_MIN_ETH: [0.005, "num", 0, 1000],
   // the site's host: the keeper copies its public files there after writing them (unset = the site reads DATA_DIR)

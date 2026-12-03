@@ -101,22 +101,31 @@ export async function within(label, secs, fn) {
 // that cannot be written stops the send). Each run looks the records up, per sender and nonce: one of them mined, or the
 // sender's mined nonce past it → done with; else it may still land and that SENDER sends nothing more this run — until
 // it has been unmined for VAULT_INFLIGHT_SECS: then it is replaced at the same nonce by a cancel (a 0-ETH transfer to
-// itself, fees 30 % over the stuck one's and over what the chain asks now), with an alert; the next run recomputes from
-// the chain and sends again what is still needed. A cancel stuck as long is bumped again. A node that drops a
+// itself, fees 30 % over the highest the node took at that nonce and 25 % over what the chain asks now, capped at
+// VAULT_MAX_FEE_GWEI and at VAULT_MAX_FEE_BALANCE_BPS of the key's ETH), with an alert; the next run recomputes from
+// the chain and sends again what is still needed. A cancel stuck as long is bumped again, up to the cap; at the cap a
+// human is asked (the alert gives the steps: more ETH, or base-vault-init.mjs unstick). A replacement the node refuses
+// is dropped at once: it never went out, so it is never the base of the next (fix review K2/S1). A node that drops a
 // transaction (mempool eviction, a restart, fees that rose) therefore costs one expiry, never the keeper for good.
 const inflightFile = (dataRoot) => path.join(dataDir(dataRoot), "vault-inflight.json");
 /** Writes the records (atomic); throws when it cannot (the send that needed it does not go out). */
 function saveInflight(rec) { writeAtomic(rec.file, JSON.stringify(rec.list)); }
 const isRec = (x) => x && /^0x[0-9a-f]{64}$/i.test(x.hash) && /^0x[0-9a-fA-F]{40}$/.test(x.from) && Number.isInteger(x.nonce) && Number.isFinite(x.at);
 /** The records' state at the start of a run (see above). `wallets` = the keeper's and the desk's (they replace their
- *  own stuck transactions). Returns the busy senders (lower-case); RUN.stuck lists what was replaced or is stuck. */
+ *  own stuck transactions). Returns the busy senders (lower-case); RUN.stuck lists what was replaced or is stuck.
+ *  Per nonce at most 3 records are kept (the first, the last one the node took, the newest); a replacement outbids
+ *  only one the node TOOK (`sent`), never a refused one, and never past VAULT_MAX_FEE_GWEI or VAULT_MAX_FEE_BALANCE_BPS
+ *  of the key's balance (fix review K2/S1: the fee used to compound 30 % a bump without end, on refused ones too, until
+ *  the key could never send again). At the cap it stops and asks a human, with the steps. */
 export async function inflightCheck(dataRoot, wallets = []) {
   const rec = { file: inflightFile(dataRoot), list: [] };
   try { const l = JSON.parse(fs.readFileSync(rec.file, "utf8")); if (Array.isArray(l)) rec.list = l.filter(isRec); } catch {}
   const mine = new Map(wallets.filter((w) => w?.account).map((w) => [low(w.address), w]));
+  const roleOf = new Map(wallets.filter((w) => w?.address).map((w, i) => [low(w.address), i === 0 ? "keeper" : "desk"]));
   const groups = new Map();
   for (const x of rec.list) { const k = `${low(x.from)}:${x.nonce}`; if (!groups.has(k)) groups.set(k, []); groups.get(k).push(x); }
   const busy = new Set(), keep = [], stuck = [];
+  const capWei = BigInt(Math.round(CFG.maxFeeGwei * 1e9));
   for (const xs of groups.values()) {
     const x0 = xs[0], from = low(x0.from);
     let done = false, known = true;
@@ -125,18 +134,38 @@ export async function inflightCheck(dataRoot, wallets = []) {
       if (!done && (await publicClient.getTransactionCount({ address: x0.from, blockTag: "latest" })) > x0.nonce) done = true;
     } catch { known = false; }   // the chain could not be read: it may still land
     if (done) continue;
-    keep.push(...xs); busy.add(from);
-    const last = xs.reduce((a, x) => (x.at > a.at ? x : a)), age = wallNow() - last.at;
+    busy.add(from);
+    // every record found here went out or may have (a refused one is dropped the moment it is refused): the one with
+    // the highest fee is what a replacement must outbid
+    const newest = xs.reduce((a, x) => (x.at > a.at ? x : a));
+    const base = xs.reduce((a, x) => (BigInt(x.maxFeePerGas ?? 0) > BigInt(a.maxFeePerGas ?? 0) ? x : a));
+    const root = x0.label && !String(x0.label).startsWith("cancel") ? x0.label : x0.of ?? "a transaction";
+    // at most three records a nonce: the first, the highest fee, the newest
+    const kept = [...new Set([x0, base, newest])];
+    keep.push(...kept);
+    const age = wallNow() - newest.at;
     if (!known || age < CFG.inflightSecs) continue;
-    const w = mine.get(from), what = `${last.label ?? "a transaction"} ${last.hash} from ${x0.from} (nonce ${x0.nonce})`;
-    stuck.push({ from: x0.from, nonce: x0.nonce, ageSecs: age, label: last.label ?? null });
+    const w = mine.get(from), what = `${root} from ${x0.from} (nonce ${x0.nonce})`;
+    stuck.push({ from: x0.from, nonce: x0.nonce, ageSecs: age, label: root });
+    const human = (why) => notify(`${title()}: a stuck transaction needs a human`, `${what} has been unmined for ${Math.round(age / 60)} min and the keeper will not outbid it further: ${why}. Nothing more is sent from that key until that nonce is used. Steps: (1) if the key's ETH is low, send Base ETH to ${x0.from}; the keeper's cap then rises with it (${CFG.maxFeeBalanceBps / 100} % of the balance, at most VAULT_MAX_FEE_GWEI ${CFG.maxFeeGwei}) and it tries again by itself. (2) Or, on Tokyo as root, cancel it at a fee you choose: cd /root/stocklana/repo && EVM_CHAIN=${CHAIN_KEY} EVM_RPC_FILE=/root/stocklana/secrets/base-sepolia-rpc node scripts/base-vault-init.mjs unstick --key /root/stocklana/secrets/evm/base-vault-${roleOf.get(from) ?? "<keeper|desk>"}.key --nonce ${x0.nonce} --max-fee-gwei <gwei> (prints what it would send; add --yes to send). ${LOG_HINT}`, `vault-stuck-human-${CHAIN_KEY}-${from.slice(0, 10)}-${x0.nonce}`, 360);
     if (!w) { notify(`${title()}: a transaction of an unknown sender has been unmined for ${Math.round(age / 60)} min`, `${what}: not the keeper's or the desk's key now, so it is not replaced. ${LOG_HINT}`, `vault-stuck-${CHAIN_KEY}-${x0.from.slice(0, 10)}-${x0.nonce}`, 360); continue; }
+    let n = null;
     try {
-      const h = await V.replaceStuck(w, last, { onSigned: (e) => { const n = { ...e, from: w.address, at: wallNow(), replaces: last.hash }; keep.push(n); rec.list = keep; saveInflight(rec); } });
-      log(null, `replaced the stuck ${what} with a cancel at the same nonce (${h})`);
-      notify(`${title()}: a transaction was unmined for ${Math.round(age / 60)} min: replaced`, `${what} was not mined within ${CFG.inflightSecs} s (dropped by the node, or its fee too low). It was replaced at the same nonce by a cancel with fees 30 % higher (${h}); the next run sends again what is still needed. If this repeats, look at the node and the fees. ${LOG_HINT}`, `vault-stuck-${CHAIN_KEY}-${from.slice(0, 10)}-${x0.nonce}`, 30);
+      const r = await V.replaceStuck(w, { nonce: x0.nonce, base, capWei, balanceBps: CFG.maxFeeBalanceBps }, {
+        onSigned: (e) => { n = { ...e, from: w.address, at: wallNow(), of: root, sent: false }; rec.list = [...keep, n]; saveInflight(rec); },
+        onSent: () => { n.sent = true; rec.list = [...keep, n]; saveInflight(rec); },
+      });
+      // the node took it: it is the new base; the older ones but the first go
+      keep.length = 0; keep.push(...rec.list.filter((x) => !(low(x.from) === from && x.nonce === x0.nonce)), ...[...new Set([x0, n])]);
+      log(null, `replaced the stuck ${what} with a cancel at the same nonce (${r.hash}, ${r.fees.fee} wei a gas${r.fees.capped ? ", at the cap" : ""})`);
+      notify(`${title()}: a transaction was unmined for ${Math.round(age / 60)} min: replaced`, `${what} was not mined within ${CFG.inflightSecs} s (dropped by the node, or its fee too low). It was replaced at the same nonce by a cancel (${r.hash}, max ${r.fees.fee} wei a gas${r.fees.capped ? `: the cap, ${r.fees.wanted} wanted` : ""}); the next run sends again what is still needed. ${LOG_HINT}`, `vault-stuck-${CHAIN_KEY}-${from.slice(0, 10)}-${x0.nonce}`, 30);
+      if (r.fees.capped) human(`its replacement is at the cap (${r.fees.fee} wei a gas; ${r.fees.wanted} wanted)`);
     } catch (e) {
-      notify(`${title()}: a stuck transaction could not be replaced`, `${what}, unmined for ${Math.round(age / 60)} min: the cancel at the same nonce failed (${noUrl(e)}). Nothing more is sent from that key until it is mined or replaced. ${LOG_HINT}`, `vault-stuck-${CHAIN_KEY}-${from.slice(0, 10)}-${x0.nonce}-fail`, 60);
+      rec.list = keep;   // a refused (or unsent) replacement never went out: it is not kept, nor a base for the next
+      try { saveInflight(rec); } catch (err) { RUN.inflightError = noUrl(err); }
+      if (e.capped) human(noUrl(e));
+      else notify(`${title()}: a stuck transaction could not be replaced`, `${what}, unmined for ${Math.round(age / 60)} min: the cancel at the same nonce failed (${noUrl(e)}); the keeper tries again next run within its cap. ${LOG_HINT}`, `vault-stuck-${CHAIN_KEY}-${from.slice(0, 10)}-${x0.nonce}-fail`, 60);
+      if (e.rejected && e.fees?.capped) human(`even at the cap the node refused it (${noUrl(e)})`);
     }
   }
   rec.list = keep;
@@ -148,17 +177,18 @@ async function ksend(b, wallet, address, abi, fn, args) {
   b?.check();
   if (RUN.busy?.has(low(wallet.address))) throw new Error(`${fn}: a transaction of ${wallet.address} from the last run may still land (it waits rather than send twice)`);
   if (RUN.inflightError) throw new Error(`${fn}: the in-flight record cannot be written (${RUN.inflightError}): nothing is sent unrecorded`);
-  RUN.sends++;
   const rec = RUN.inflight;
+  if (!rec) throw new Error(`${fn}: no in-flight record open: nothing is sent unrecorded`);
+  RUN.sends++;
   let entry = null;
   const drop = () => { if (rec && entry) { rec.list = rec.list.filter((x) => x !== entry); try { saveInflight(rec); } catch (e) { RUN.inflightError = noUrl(e); } } };
   const onSigned = (e) => {
-    if (!rec) return;
-    entry = { ...e, from: wallet.address, at: wallNow() };
+    entry = { ...e, from: wallet.address, at: wallNow(), sent: false };
     rec.list.push(entry);
     try { saveInflight(rec); } catch (err) { rec.list = rec.list.filter((x) => x !== entry); entry = null; RUN.inflightError = noUrl(err); throw err; }
   };
-  try { const h = await io.send(wallet, address, abi, fn, args, { onSigned, beforeSend: () => b?.check() }); drop(); return h; }
+  const onSent = () => { if (entry) { entry.sent = true; try { saveInflight(rec); } catch {} } };
+  try { const h = await io.send(wallet, address, abi, fn, args, { onSigned, onSent, beforeSend: () => b?.check() }); drop(); return h; }
   catch (e) { if (!entry || e.refused || e.rejected || e.mined) drop(); throw e; }
 }
 /** The desk allows `spender` exactly `need` of `token` before a trade that pulls it (never an open-ended approval:
@@ -1049,7 +1079,7 @@ const failStreak = (dataRoot, err) => ST.failStreak(dataDir(dataRoot), err, { al
  *  stable vault's sessions waiting on a late pool, transactions stuck unmined (audit 2026-12-03 R11). */
 function writeStatus(dataRoot, { error, failing, keeper, desk }) {
   const g = loadGap(dataRoot);
-  const pools = Object.fromEntries(VAULT_POOLS.map((p) => [low(p.address), { symbol: p.symbol, gap: g.pools[low(p.address)]?.current ?? null, lastGap: g.pools[low(p.address)]?.last ?? null }]));
+  const pools = Object.fromEntries(VAULT_POOLS.map((p) => [low(p.address), { symbol: p.symbol, gap: ST.publicGap(g.pools[low(p.address)]?.current), lastGap: ST.publicGap(g.pools[low(p.address)]?.last) }]));
   ST.writeStatus(dataDir(dataRoot), { error, failing, chain: CHAIN_KEY, stable: STABLE_VAULT, keeper, desk, pools, insolvent: [...RUN.insolvent], sessions: RUN.sessions, stuckTx: RUN.stuck, held: RUN.held, recovery: RUN.recovery });
   RUN.statusWritten = true;
 }

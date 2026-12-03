@@ -30,6 +30,10 @@
 //   close ack|reject SYM --vault stable|stock --admin-key F [--yes]
 //           a close the vaults' guard holds (evm/VAULT-SPEC.md §3b; the keeper's alert names it): `ack` = the admin prices
 //           it anyway (a real move over 25 %), `reject` = never at this close (the admin, or the pool's guardian's key)
+//   unstick --key F --nonce N --max-fee-gwei G [--yes]
+//           a transaction of that key stuck unmined at nonce N, which the keeper no longer outbids (its alert "a stuck
+//           transaction needs a human"): replaced by a 0-ETH transfer to the key itself at N, G gwei a gas (tip
+//           included); the keeper sees the nonce used on its next run and sends again what is still needed
 //   seed    --seed-key F [--usdc 1000] [--yes]
 //           the platform's seed deposit: $1,000 of test USDC (minted, public) in the stable vault and in each stock
 //           vault, never withdrawn (a vault whose members all leave keeps a NAV, and a fall before its exits fill is
@@ -156,6 +160,27 @@ if (cmd === "retire-treasury") {
   }
   say(JSON.stringify({ result: failed ? "failed" : sent ? "sent" : would ? "dry-run" : "nothing-to-do", sent, would, failed }));
   process.exit(failed ? 1 : 0);
+}
+if (cmd === "unstick") {
+  // a transaction of the keeper or the desk stuck unmined at a nonce the keeper no longer outbids (its alert "needs a
+  // human"): a 0-ETH transfer to the key itself at that nonce, at the fee given (gwei a gas, tip included)
+  const me = V.walletFrom(opt("key") ?? (say("--key is required"), process.exit(2)));
+  const nonce = Number(opt("nonce")), gwei = Number(opt("max-fee-gwei"));
+  if (!Number.isInteger(nonce) || nonce < 0 || !(gwei > 0 && gwei <= 10_000)) { say("usage: unstick --key F --nonce N --max-fee-gwei G [--yes]"); process.exit(2); }
+  const [mined, pending, bal] = await Promise.all([publicClient.getTransactionCount({ address: me.address, blockTag: "latest" }), publicClient.getTransactionCount({ address: me.address, blockTag: "pending" }), publicClient.getBalance({ address: me.address })]);
+  if (mined > nonce) { say(`done: ${me.address} nonce ${nonce} is already used (mined nonce ${mined}); the keeper sees it on its next run`); process.exit(0); }
+  if (mined < nonce) { say(`${me.address}: nonce ${mined} is not mined yet either: unstick that one first (--nonce ${mined})`); process.exit(2); }
+  const fee = BigInt(Math.round(gwei * 1e9)), cost = fee * 21_000n;
+  const label = `cancel ${me.address} nonce ${nonce} (pending up to ${pending}) at ${gwei} gwei a gas, at most ${Number(cost) / 1e18} ETH of its ${Number(bal) / 1e18}`;
+  if (cost > bal) { say(`FAILED: ${label}: the key has not that much ETH (send it some first)`); process.exit(1); }
+  if (!YES) { say(`would: ${label}`); say(JSON.stringify({ result: "dry-run", would: 1 })); process.exit(0); }
+  try {
+    const hash = await me.client.sendTransaction({ account: me.account, to: me.address, value: 0n, gas: 21_000n, nonce, maxFeePerGas: fee, maxPriorityFeePerGas: fee });
+    say(`sent: ${label} (${hash})`);
+    const r = await publicClient.waitForTransactionReceipt({ hash, timeout: 120_000 }).catch(() => null);
+    say(r ? `mined in block ${r.blockNumber}` : "not mined within 2 min: run again with a higher --max-fee-gwei (each must be 10 % over the last)");
+    process.exit(r ? 0 : 1);
+  } catch (e) { say(`FAILED: ${label}: ${V.revertReason(e)}`); process.exit(1); }
 }
 const { STABLE_VAULT, USDC, VAULT_POOLS, VAULTS_ON, stableVaultAbi, stockVaultAbi, tokenAbi, walletFrom, send, revertReason } = V;
 if (!VAULTS_ON || !VAULT_POOLS.length) { say(`chains.json ${CHAIN_KEY} has no vaults yet (usdc, stableVault, the pools' stockVault): run "config" first`); process.exit(2); }

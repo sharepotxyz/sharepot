@@ -50,6 +50,7 @@ import { perpAbi, readEpoch, readState, POOLS, PLACEHOLDERS, poolDir, CAL } from
 import { STABLE_VAULT, USDC, VAULTS_ON, VAULTS_DEPLOY_BLOCK, vaultList, stableVaultAbi, stockVaultAbi } from "../evm-vault/vchain.mjs";
 import { notify } from "../notify.mjs";
 import { memberRowsToDrop } from "../vault-index.mjs";
+import { publicGap } from "../evm-vault/status.mjs";
 
 const PORT = Number(process.env.PORT ?? 5043);
 const STATIC = path.resolve(process.env.STATIC_DIR ?? new URL("../../web/dist-base", import.meta.url).pathname);
@@ -199,8 +200,9 @@ if (VAULTS_ON && !VAULTS_DEPLOY_BLOCK) throw new Error(`chains.json ${CHAIN_KEY}
 /** Keeps one vault's index bounded without letting anyone push out other people's history (as the Solana site's
  *  boundVaultIndex): the vault's own events a bucket of their own (newest VAULT_EVENTS_MAX); members' rows the newest
  *  ROWS_PER_ADDRESS per address, and past MEMBER_ROWS_MAX the allowance per address shrinks until they fit (the longest
- *  histories lose their oldest rows first), never below VAULT_ROWS_FLOOR (the newest addresses go whole below it:
- *  server/vault-index.mjs); no MemberSynced that booked nothing. Rewritten in one rename when anything is dropped. */
+ *  histories lose their oldest rows first), never below VAULT_ROWS_FLOOR (the least active addresses go whole below
+ *  it, a one-row flood first: server/vault-index.mjs); no MemberSynced that booked nothing. Rewritten in one rename
+ *  when anything is dropped. */
 function boundVaultIndex(V) {
   const rows = V.rows, keep = rows.map(() => true);
   const userOf = (r) => (MEMBER_EVENTS.has(r.ev) && typeof r.a?.user === "string" && !emptySync(r) ? r.a.user : null);
@@ -327,7 +329,7 @@ const KINDS = new Set(["settings", "keys", "code", "timeout", "config", "insolve
 function keeperHealth() {
   let s = null; try { s = JSON.parse(fs.readFileSync(path.join(STABLE_DIR, "vault-status.json"), "utf8")); } catch {}
   const now = Math.floor(Date.now() / 1000), at = Number(s?.at) || null;
-  const gap = (g) => (g && typeof g === "object" ? { day: g.day ?? null, cutoff: g.cutoff ?? null, result: g.result ?? null, vaults: g.vaults ?? null } : null);
+  const gap = publicGap;   // never the keeper's notes (its error text: fix review S2)
   const eth = (x) => (typeof x?.eth === "number" ? x.eth : null);
   // error KINDS only (a few fixed words: whitebox-app S6): never a message, which could name the keeper host's paths
   const kind = typeof s?.error === "string" ? (KINDS.has(s.error) ? s.error : "error") : null;

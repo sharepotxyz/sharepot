@@ -17,8 +17,10 @@
 #      dir on the VPS with root's ssh key, and forwards (a few of) the keeper's alerts to Telegram through this host's
 #      notifier (scripts/solana-vault-publish.py --kind evm: no link is followed, no text passes through a shell);
 #   3. alerts itself (through the notifier) when it cannot run the keeper, its lock is stuck, the keeper left processes
-#      behind, or the keeper exits non-zero 3 runs in a row or is killed by its timeout (audit 2026-12-03 R7: a keeper
-#      that dies before it can record anything is still heard).
+#      behind, the keeper is killed by its timeout or exits with anything but 0 or 1, or exits 1 without having
+#      recorded it (no vault-status.json / failing-vault.json written during the run) — audit 2026-12-03 R7: a keeper
+#      that dies before it can record anything is still heard. An exit 1 the keeper recorded is its own to alert (its
+#      failing streak, VAULT_FAIL_ALERT_SECS): never a second alert for the same cause here (fix review K5).
 # Installed by hand (deploy/base-vault.md): this file and solana-vault-publish.py go to /root/stocklana/, the line of
 # deploy/crontab-base-vault.txt to root's crontab. It logs to LOG itself (trimmed to its last 5 MB past 20 MB) and
 # prints no key and no RPC URL. The *_BIN / KEEPER_* / SITE_* / PUBLISH_* / ROOT_* variables exist for its sandbox test.
@@ -65,6 +67,8 @@ KEEPER=(/usr/bin/timeout -k 5 125 /usr/bin/prlimit --nproc=256 --nofile=1024 --f
   VAULT_KEEPER_KEY_FILE="$H/keys/base-vault-keeper.key" VAULT_DESK_KEY_FILE="$H/keys/base-vault-desk.key" ALPACA_ENV_FILE="$H/keys/alpaca-data.env"
   NOTIFY_SPOOL="$H/spool/alerts.jsonl" NOTIFY_STATE="$H/data/notify-state.json" TELEGRAM_CONFIG=/nonexistent VAULT_RUN_DEADLINE_SECS=100
   "$NODE" "$H/app/server/evm-vault/keeper.mjs")
+mkdir -p "$OUT" && chmod 700 "$OUT"
+STAMP="$OUT/keeper-run.stamp"; : > "$STAMP"
 if [ -d /run/systemd/system ] && [ -x "$SYSRUN" ] || [ -n "${SYSTEMD_RUN_BIN:-}" ]; then
   /usr/bin/env -i PATH=/usr/bin:/bin "$SYSRUN" --quiet --scope --collect --uid="$U" --gid="$U" -p MemoryMax=768M -p TasksMax=96 -p CPUQuota=100% -- "${KEEPER[@]}" 9>&- 2>&1
 else
@@ -72,14 +76,17 @@ else
 fi | head -c 2000000 | while IFS= read -r l; do if [ -n "$RPC" ]; then printf '%s\n' "${l//"$RPC"/<rpc>}"; else printf '%s\n' "$l"; fi; done
 rc=${PIPESTATUS[0]}
 if "$PKILL" -KILL -u "$U" >/dev/null 2>&1; then say "killed what the keeper user had left running"; alert "the keeper left processes behind" "They were killed after its run; a keeper that leaves processes is not behaving as written." leftover; fi
-# a keeper that keeps failing, or is killed by its timeout, is heard here too (it may have died before recording
-# anything itself): at once for a kill (124: timeout's TERM, 137: its KILL), after 3 failing runs in a row otherwise
-mkdir -p "$OUT" && chmod 700 "$OUT"
+# a keeper killed by its timeout, one that exits with anything but 0/1, or one that exits 1 without having recorded
+# it, is heard here (it may have died before recording anything itself); an exit 1 it recorded is its own to alert
+# (fix review K5). Only regular files written during this run count (a symlink planted by the keeper does not).
+recorded=$(find "$H/data/perp/$CHAIN" -mindepth 2 -maxdepth 2 -type f \( -name vault-status.json -o -name failing-vault.json \) -newer "$STAMP" 2>/dev/null | head -1)
 fails=$(cat "$OUT/keeper-fails" 2>/dev/null || echo 0); case "$fails" in ''|*[!0-9]*) fails=0;; esac
 if [ "$rc" = 0 ]; then echo 0 > "$OUT/keeper-fails"; else
   fails=$((fails + 1)); echo "$fails" > "$OUT/keeper-fails"
-  if [ "$rc" = 124 ] || [ "$rc" = 137 ]; then alert "the keeper was killed by its timeout" "The run was still going after 125 s and was killed (exit $rc); its own 100 s deadline did not fire (a blocked event loop?). The next run records it." killed
-  elif [ "$fails" -ge 3 ]; then alert "the keeper has failed $fails runs in a row" "Last exit $rc. See /root/stocklana/logs/vault-keeper-$CHAIN.log." rc; fi
+  if [ "$rc" = 124 ] || [ "$rc" = 137 ]; then alert "the keeper was killed by its timeout" "The run was still going after 125 s and was killed (exit $rc); its own 100 s deadline did not fire (a blocked event loop?). The next run records it. See /root/stocklana/logs/vault-keeper-$CHAIN.log." killed
+  elif [ "$rc" != 1 ]; then alert "the keeper exited $rc" "Not an exit the keeper gives itself (0 ok, 1 a failure it recorded): it crashed or could not start ($fails failing run(s) in a row). See /root/stocklana/logs/vault-keeper-$CHAIN.log." rc
+  elif [ -z "$recorded" ]; then alert "the keeper failed without recording it" "Exit 1 with no status or failing file written during the run ($fails failing run(s) in a row): it died before it could record anything. See /root/stocklana/logs/vault-keeper-$CHAIN.log." unrecorded
+  else say "keeper exit 1, recorded by the keeper itself ($fails in a row): its own failing streak alerts"; fi
 fi
 # 2. as root: the desk's top-ups (the seed key stays here), then what the keeper wrote goes to the site and its alerts
 #    to Telegram — after its run, never inside its gap work

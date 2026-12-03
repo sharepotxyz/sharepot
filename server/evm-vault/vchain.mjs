@@ -190,15 +190,15 @@ const REJECTED = /insufficient funds|nonce too low|intrinsic gas|underpriced|exc
  *      record (it may still land: the next run looks it up, and replaces it past its expiry).
  * Throws on a revert. Returns the hash.
  */
-export function send(wallet, address, abi, functionName, args, { onSigned, beforeSend } = {}) {
+export function send(wallet, address, abi, functionName, args, { onSigned, onSent, beforeSend } = {}) {
   return withWalletLock(wallet.address, async () => {
     let request;
     try { ({ request } = await publicClient.simulateContract({ address, abi, functionName, args, account: wallet.account })); }
     catch (e) { throw Object.assign(new Error(`${functionName} refused: ${revertReason(e)}`), { refused: true, reason: revertReason(e) }); }
-    return sendPrepared(wallet, { to: address, data: encodeFunctionData({ abi, functionName, args }), gas: request.gas }, functionName, { onSigned, beforeSend });
+    return sendPrepared(wallet, { to: address, data: encodeFunctionData({ abi, functionName, args }), gas: request.gas }, functionName, { onSigned, onSent, beforeSend });
   });
 }
-async function sendPrepared(wallet, tx, label, { onSigned, beforeSend, nonce = null, fees = null } = {}) {
+async function sendPrepared(wallet, tx, label, { onSigned, onSent, beforeSend, nonce = null, fees = null } = {}) {
   beforeSend?.();
   const n = nonce ?? await freeNonce(wallet.address);
   const prepared = await wallet.client.prepareTransactionRequest({ account: wallet.account, chain, ...tx, nonce: n, ...(fees ?? {}) });
@@ -209,29 +209,51 @@ async function sendPrepared(wallet, tx, label, { onSigned, beforeSend, nonce = n
   catch (e) { throw Object.assign(new Error(`${label}: the transaction could not be recorded before sending (${String(e?.message ?? e).slice(0, 120)}): nothing was sent`), { refused: true }); }
   try { await publicClient.sendRawTransaction({ serializedTransaction: raw }); }
   catch (e) { if (REJECTED.test(String(e?.details ?? e?.shortMessage ?? e?.message ?? e))) throw Object.assign(new Error(`${label} rejected by the node: ${revertReason(e)}`), { rejected: true, hash }); throw e; }
+  onSent?.(hash);   // the node took it: from now on it may be mined, and it is the base a replacement must outbid
   const receipt = await publicClient.waitForTransactionReceipt({ hash, confirmations: 1, timeout: 90_000 });
   if (receipt.status !== "success") throw Object.assign(new Error(`${label} reverted in ${hash}`), { mined: true, hash });
   return hash;
 }
 /**
- * Replaces a transaction stuck unmined (same nonce) with a 0-ETH transfer to the sender itself — a cancel; the next
- * run recomputes from the chain and sends again what is still needed — at fees at least `bumpPct` % over the stuck
- * one's and over what the chain asks now. `rec` = the record (nonce, maxFeePerGas, maxPriorityFeePerGas as decimal
- * strings). Recorded through `onSigned` like any send. Returns the new hash (not waiting for it).
+ * The fees of a replacement at a stuck nonce (pure; audit 2026-12-03 fix review K2/S1): 30 % over the last transaction
+ * the node TOOK at that nonce (`base`: a refused one never counts, so a refusal cannot compound) and 25 % over what the
+ * chain asks now, for both the fee cap and the tip — capped at `capWei` (VAULT_MAX_FEE_GWEI) and at `balanceBps` of the
+ * key's balance for its 21,000 gas. Returns { fee, prio, capped } (capped: what was wanted was over the cap; the fee is
+ * the cap).
  */
-export function replaceStuck(wallet, rec, { onSigned, bumpPct = 30 } = {}) {
+export function replacementFees({ base = null, now = null, capWei, balanceWei, balanceBps }) {
+  const up = (x, pct) => (x == null ? 0n : (BigInt(x) * BigInt(100 + pct) + 99n) / 100n);
+  const mx = (a, b) => (a > b ? a : b);
+  let prio = mx(up(base?.maxPriorityFeePerGas, 30), up(now?.maxPriorityFeePerGas, 25));
+  let fee = mx(up(base?.maxFeePerGas, 30), up(now?.maxFeePerGas, 25));
+  if (fee === 0n) fee = 1_000_000_000n;
+  if (prio > fee) prio = fee;
+  const byBalance = (BigInt(balanceWei) * BigInt(balanceBps)) / 10_000n / 21_000n;
+  const cap = BigInt(capWei) < byBalance ? BigInt(capWei) : byBalance;
+  if (fee <= cap) return { fee, prio, capped: false, cap };
+  return { fee: cap, prio: prio > cap ? cap : prio, capped: true, cap, wanted: fee };
+}
+/**
+ * Replaces a transaction stuck unmined at `nonce` with a 0-ETH transfer to the sender itself — a cancel; the next run
+ * recomputes from the chain and sends again what is still needed — at replacementFees(base = the last one the node
+ * took). Recorded through `onSigned` before it is broadcast and marked taken through `onSent`; a node's refusal throws
+ * `rejected` (the caller drops that record: it never went out). Returns { hash, fees }.
+ */
+export function replaceStuck(wallet, { nonce, base, capWei, balanceBps }, { onSigned, onSent } = {}) {
   return withWalletLock(wallet.address, async () => {
-    const now = await publicClient.estimateFeesPerGas().catch(() => null);
-    const up = (x) => (x == null ? null : (BigInt(x) * BigInt(100 + bumpPct) + 99n) / 100n);
-    const max = (a, b) => (a == null ? b : b == null ? a : a > b ? a : b);
-    let prio = max(up(rec.maxPriorityFeePerGas), now?.maxPriorityFeePerGas ? (now.maxPriorityFeePerGas * 2n) : null) ?? 1_000_000n;
-    let fee = max(up(rec.maxFeePerGas), now?.maxFeePerGas ? now.maxFeePerGas * 2n : null) ?? prio * 2n;
-    if (fee < prio) fee = prio;
-    const raw = await wallet.account.signTransaction(await wallet.client.prepareTransactionRequest({ account: wallet.account, chain, to: wallet.address, value: 0n, gas: 21_000n, nonce: rec.nonce, maxFeePerGas: fee, maxPriorityFeePerGas: prio }));
+    const [now, bal, blk] = await Promise.all([publicClient.estimateFeesPerGas().catch(() => null), publicClient.getBalance({ address: wallet.address }), publicClient.getBlock().catch(() => null)]);
+    const f = replacementFees({ base, now, capWei, balanceWei: bal, balanceBps });
+    const over = base?.maxFeePerGas ? (BigInt(base.maxFeePerGas) * 110n + 99n) / 100n : 0n;   // a node takes a replacement 10 % over
+    if (f.capped && f.fee < over) throw Object.assign(new Error(`a replacement within the cap (${f.cap} wei a gas: VAULT_MAX_FEE_GWEI and ${balanceBps / 100} % of the key's ${bal} wei) cannot outbid the stuck one (${base.maxFeePerGas} wei a gas)`), { capped: true, fees: f });
+    const floor = blk?.baseFeePerGas ?? 0n;   // below the block's base fee it could not be mined at all
+    if (f.fee === 0n || f.fee < floor) throw Object.assign(new Error(`a replacement within the cap (${f.cap} wei a gas: VAULT_MAX_FEE_GWEI and ${balanceBps / 100} % of the key's ${bal} wei) is below the chain's base fee now (${floor} wei a gas)`), { capped: true, fees: f });
+    const raw = await wallet.account.signTransaction(await wallet.client.prepareTransactionRequest({ account: wallet.account, chain, to: wallet.address, value: 0n, gas: 21_000n, nonce, maxFeePerGas: f.fee, maxPriorityFeePerGas: f.prio }));
     const hash = keccak256(raw);
-    onSigned?.({ hash, nonce: rec.nonce, maxFeePerGas: fee.toString(), maxPriorityFeePerGas: prio.toString(), label: `cancel of ${rec.label ?? "a transaction"}` });
-    await publicClient.sendRawTransaction({ serializedTransaction: raw });
-    return hash;
+    onSigned?.({ hash, nonce, maxFeePerGas: f.fee.toString(), maxPriorityFeePerGas: f.prio.toString(), label: "cancel" });
+    try { await publicClient.sendRawTransaction({ serializedTransaction: raw }); }
+    catch (e) { throw Object.assign(new Error(`the replacement was refused by the node: ${revertReason(e)}`), { rejected: true, hash, fees: f }); }
+    onSent?.(hash);
+    return { hash, fees: f };
   });
 }
 /** ETH of an address, as a number of ETH (display and alerts). */

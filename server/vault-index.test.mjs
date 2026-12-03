@@ -27,3 +27,19 @@ test("under the total nothing goes but each address's rows past perAddress; over
   assert.equal(rows.filter((r, i) => r.a.user === "long" && !drop.has(i)).length, 100);
   assert.equal(memberRowsToDrop([{ ev: "Closed", a: {} }], userOf).size, 0, "rows that are not members' are not counted");
 });
+
+test("after a flood, a member who joins later still gets its floor: a real deposit or a few rows rank above one-row flooders (fix review S3)", () => {
+  const dep = (u, i, usdc) => ({ ev: "Deposited", tx: `0x${i}`, a: { user: u, usdc: String(usdc), stock: "0" } });
+  const rows = [];
+  for (let i = 0; i < 150; i++) rows.push(row("old-member", i));
+  for (let i = 0; i < 50_001; i++) rows.push(dep(`flood${i}`, 150 + i, 1_000_000));
+  for (let i = 0; i < 5; i++) rows.push(row("new-member", 60_000 + i));
+  rows.push(dep("new-depositor", 70_000, 25_000_000));
+  const drop = memberRowsToDrop(rows, userOf, { perAddress: 200, total: 50_000, floor: 20 });
+  const kept = (u) => rows.filter((r, i) => r.a.user === u && !drop.has(i)).length;
+  assert.equal(kept("old-member"), 20, "a member from before keeps its floor");
+  assert.equal(kept("new-member"), 5, "a member who came after the flood keeps its rows (0 before)");
+  assert.equal(kept("new-depositor"), 1, "a newcomer whose one row is a real deposit is kept");
+  assert.ok(rows.length - drop.size <= 50_000);
+});
+

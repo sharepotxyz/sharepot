@@ -24,6 +24,12 @@ let anvil = null;
 after(() => { try { anvil?.kill("SIGKILL"); } catch {} });
 process.on("exit", () => { try { anvil?.kill("SIGKILL"); } catch {} fs.rmSync(S, { recursive: true, force: true }); });
 const rpc = (method, params = []) => fetch(RPC, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) }).then((r) => r.json());
+async function startAnvil() {
+  if (anvil) return;
+  anvil = spawn(ANVIL, ["--port", String(PORT), "--silent"], { stdio: "ignore" });
+  anvil.unref();
+  for (let i = 0; i < 100; i++) { try { if ((await rpc("eth_blockNumber")).result) break; } catch {} await new Promise((r) => setTimeout(r, 100)); }
+}
 const keyFile = (i) => { const f = path.join(S, `k${i}`); if (!fs.existsSync(f)) fs.writeFileSync(f, spawnSync(CAST, ["wallet", "private-key", "--mnemonic", MN, "--mnemonic-index", String(i)], { encoding: "utf8" }).stdout.trim(), { mode: 0o600 }); return f; };
 
 test("a keeper that cannot even load its keys records the failure (failing streak, status with the error's kind only) and alerts at once (R7)", () => {
@@ -40,11 +46,118 @@ test("a keeper that cannot even load its keys records the failure (failing strea
   const alerts = fs.readFileSync(path.join(d, "spool.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
   assert.ok(alerts.some((a) => /the keeper cannot run/.test(a.title) && /key file/.test(a.body)), JSON.stringify(alerts));
   assert.ok(!fs.existsSync(path.join(dir, "run-started.json")), "a run that ended (badly) leaves no marker");
-  // a run that never finished (killed at its timeout) leaves its marker: the next run counts it and alerts
+  // a run that never finished (killed at its timeout) leaves its marker: the next run records it in its failing
+  // streak — no alert of its own (the wrapper alerted the kill: fix review K5)
   fs.writeFileSync(path.join(dir, "run-started.json"), JSON.stringify({ at: 1, pid: 1 }));
   fs.writeFileSync(path.join(d, "spool.jsonl"), "");
+  fs.rmSync(path.join(d, "ns.json"), { force: true });
   spawnSync(process.execPath, [path.join(REPO, "server/evm-vault/keeper.mjs")], { cwd: d, env, encoding: "utf8", timeout: 60_000 });
-  assert.ok(fs.readFileSync(path.join(d, "spool.jsonl"), "utf8").includes("did not finish"));
+  const sp = fs.readFileSync(path.join(d, "spool.jsonl"), "utf8");
+  assert.ok(!sp.includes("did not finish"), "no second alert for a kill");
+  assert.ok(sp.includes("the keeper cannot run"), "its own failure still alerts");
+  assert.ok(!fs.existsSync(path.join(dir, "run-started.json")), "the marker was taken up");
+});
+
+test("a node that keeps dropping the cancels: the fee never passes the cap (gwei and a share of the key's ETH), at most 3 records a nonce, a refused one is never kept nor outbid, at the cap a human is asked; more ETH and a node that behaves clear it (fix review K2/S1)", { skip: !fs.existsSync(ANVIL) && "no anvil" }, async () => {
+  await startAnvil();
+  const V = await import("./vchain.mjs");
+  const run = await import("./run.mjs");
+  const { parseConfig } = await import("./config.mjs");
+  run.configure(parseConfig({ CLUSTER: "k-local", EVM_CHAIN: "k-local", VAULT_INFLIGHT_SECS: "60", VAULT_MAX_FEE_GWEI: "50", VAULT_MAX_FEE_BALANCE_BPS: "1000" }).cfg);
+  const { publicClient } = await import("../evm/chain.mjs");
+  const w = V.walletFrom(keyFile(8)), me = w.address.toLowerCase();
+  const dataRoot = path.join(S, "data-k2"), F = path.join(run.dataDir(dataRoot), "vault-inflight.json");
+  const BAL = 1_050_000_000_000_000n;   // 0.00105 ETH: 10 % of it pays 21,000 gas at 5 gwei — the cap
+  const CAP = (BAL * 1000n) / 10_000n / 21_000n;
+  await rpc("anvil_setBalance", [w.address, "0x" + BAL.toString(16)]);
+  await rpc("anvil_setNextBlockBaseFeePerGas", ["0x" + (10_000_000n).toString(16)]);   // 0.01 gwei, as on Base
+  await rpc("evm_mine");
+  await rpc("evm_setAutomine", [false]);
+  const pend = async () => Object.values((await rpc("txpool_content")).result.pending ?? {}).flatMap((o) => Object.values(o)).map((t) => t.hash);
+  const dropAll = async () => { for (const h of await pend()) await rpc("anvil_dropTransaction", [h]); };
+  const nonce = await publicClient.getTransactionCount({ address: w.address });
+  const f0 = 20_000_000n;   // 0.02 gwei
+  const h0 = await w.client.sendTransaction({ account: w.account, to: w.address, value: 0n, gas: 21_000n, nonce, maxFeePerGas: f0, maxPriorityFeePerGas: f0 });
+  const age = (secs) => fs.writeFileSync(F, JSON.stringify(JSON.parse(fs.readFileSync(F, "utf8")).map((x) => ({ ...x, at: x.at - secs }))));
+  fs.writeFileSync(F, JSON.stringify([{ hash: h0, from: w.address, nonce, at: Math.floor(Date.now() / 1000) - 400, maxFeePerGas: String(f0), maxPriorityFeePerGas: String(f0), label: "perpExit" }]));
+  // a refused replacement: the pending transaction pays more than the record says, the cancel at record x 1.3 is
+  // "underpriced" — it is not kept (k04: it used to be, and the next was priced over it)
+  await dropAll();
+  const hi = await w.client.sendTransaction({ account: w.account, to: w.address, value: 0n, gas: 21_000n, nonce, maxFeePerGas: 3_000_000_000n, maxPriorityFeePerGas: 3_000_000_000n });
+  await run.inflightCheck(dataRoot, [w]);
+  assert.deepEqual(JSON.parse(fs.readFileSync(F, "utf8")).map((x) => x.hash), [h0], "the refused cancel is not on record");
+  assert.ok(spool().some((a) => /could not be replaced/.test(a.title)), JSON.stringify(spool().map((a) => a.title)));
+  assert.deepEqual(await pend(), [hi]);
+  // from here the node drops everything it is sent: the keeper bumps, never past the cap
+  await dropAll();
+  const fees = [];
+  for (let i = 0; i < 12; i++) {
+    age(200);
+    const busy = await run.inflightCheck(dataRoot, [w]);
+    assert.ok(busy.has(me));
+    const l = JSON.parse(fs.readFileSync(F, "utf8"));
+    assert.ok(l.length <= 3, `at most 3 records a nonce (run ${i}: ${l.length})`);
+    assert.ok(l.every((x) => !/cancel of/.test(x.label ?? "")), "no recursive labels");
+    for (const x of l) assert.ok(BigInt(x.maxFeePerGas) <= CAP, `a fee past the cap: ${x.maxFeePerGas} > ${CAP}`);
+    fees.push(BigInt(l.reduce((a, x) => (x.at > a.at ? x : a)).maxFeePerGas));
+    await dropAll();
+    await rpc("evm_mine");
+  }
+  for (let i = 1; i < fees.length; i++) assert.ok(fees[i] >= fees[i - 1], "the fee only rises");
+  assert.equal(fees.at(-1), fees.at(-2), "at the cap it stops sending");
+  const human = spool().filter((a) => /needs a human/.test(a.title));
+  assert.equal(human.length, 1, "one alert (throttled), not one a run");
+  assert.ok(/send Base ETH to/.test(human[0].body) && /unstick --key \S+base-vault-keeper\.key --nonce \d+/.test(human[0].body), human[0].body);
+  // the key gets ETH and the node behaves again: the next replacement goes out at a fee that outbids the last one
+  await rpc("anvil_setBalance", [w.address, "0x" + (10n ** 17n).toString(16)]);
+  await rpc("evm_setAutomine", [true]);
+  age(200);
+  await run.inflightCheck(dataRoot, [w]);
+  await rpc("evm_mine");
+  assert.equal((await run.inflightCheck(dataRoot, [w])).size, 0, "the cancel took the nonce: the key sends again");
+  assert.equal(await publicClient.getTransactionCount({ address: w.address }), nonce + 1);
+});
+
+test("base-vault-init.mjs unstick: a dry run says what it would send; --yes cancels the stuck nonce; a used nonce is done", { skip: !fs.existsSync(ANVIL) && "no anvil" }, async () => {
+  await startAnvil();
+  await rpc("evm_setAutomine", [false]);
+  const V = await import("./vchain.mjs");
+  const w = V.walletFrom(keyFile(9));
+  const h = await w.client.sendTransaction({ account: w.account, to: w.address, value: 0n, gas: 21_000n, nonce: 0, maxFeePerGas: 2_000_000_000n, maxPriorityFeePerGas: 1n });
+  await rpc("anvil_dropTransaction", [h]);
+  await rpc("evm_setAutomine", [true]);
+  const init = (...a) => spawnSync(process.execPath, [path.join(REPO, "scripts/base-vault-init.mjs"), "unstick", "--key", keyFile(9), ...a], { env: process.env, encoding: "utf8", timeout: 60_000 });
+  let r = init("--nonce", "0", "--max-fee-gwei", "3");
+  assert.equal(r.status, 0, r.stdout + r.stderr); assert.match(r.stdout, /would: cancel .* nonce 0 .* at 3 gwei/);
+  r = init("--nonce", "0", "--max-fee-gwei", "3", "--yes");
+  assert.equal(r.status, 0, r.stdout + r.stderr); assert.match(r.stdout, /mined in block/);
+  r = init("--nonce", "0", "--max-fee-gwei", "3", "--yes");
+  assert.match(r.stdout, /done: .* nonce 0 is already used/);
+  assert.ok(!/[0-9a-f]{64}/i.test(r.stdout.replace(/0x[0-9a-f]{64}/gi, "")), "no key printed");
+});
+
+test("a gap as /api/health shows it never carries the keeper's notes (its error text: paths, reasons) — fix review S2", async () => {
+  const { publicGap } = await import("./status.mjs");
+  const g = { day: 20800, cutoff: 1796000000, at: 1, result: "missed", concluded: true, vaults: { stable: { action: "enter", amount: "5000000000", done: "0", left: true, note: "stable NVDA: gap action FAILED: perpEnter: the in-flight record cannot be written (EACCES: permission denied, open '/srv/vault-keeper-base/data/x.tmp')" }, stock: { action: "<b>x</b>", amount: "1e9", done: 7, left: "yes" } } };
+  const p = publicGap(g);
+  assert.deepEqual(p, { day: 20800, cutoff: 1796000000, result: "missed", vaults: { stable: { action: "enter", amount: "5000000000", done: "0", left: true }, stock: { action: null, amount: null, done: null, left: false } } });
+  assert.ok(!JSON.stringify(p).includes("srv"), "no path");
+  assert.equal(publicGap(null), null); assert.equal(publicGap("x"), null);
+  const site = fs.readFileSync(path.join(REPO, "server/evm/perp-site.mjs"), "utf8");
+  assert.match(site, /const gap = publicGap;/, "the site passes the gaps of a status file through the same filter (it may be an older keeper's)");
+});
+
+test("replacementFees: 30 % over the base the node took, 25 % over the chain, the lower of the two caps", async () => {
+  const { replacementFees } = await import("./vchain.mjs");
+  const g = 1_000_000_000n;
+  let f = replacementFees({ base: { maxFeePerGas: String(g), maxPriorityFeePerGas: String(g / 10n) }, now: { maxFeePerGas: g / 2n, maxPriorityFeePerGas: g / 100n }, capWei: 10n * g, balanceWei: 10n ** 18n, balanceBps: 1000 });
+  assert.equal(f.fee, 1_300_000_000n); assert.equal(f.prio, 130_000_000n); assert.equal(f.capped, false);
+  f = replacementFees({ base: null, now: { maxFeePerGas: 4n * g, maxPriorityFeePerGas: g }, capWei: 10n * g, balanceWei: 10n ** 18n, balanceBps: 1000 });
+  assert.equal(f.fee, 5n * g, "25 % over what the chain asks");
+  f = replacementFees({ base: { maxFeePerGas: String(9n * g) }, now: null, capWei: 10n * g, balanceWei: 10n ** 18n, balanceBps: 1000 });
+  assert.equal(f.fee, 10n * g); assert.equal(f.capped, true, "VAULT_MAX_FEE_GWEI");
+  f = replacementFees({ base: { maxFeePerGas: String(g) }, now: null, capWei: 10n * g, balanceWei: 21_000n * g * 10n, balanceBps: 500 });
+  assert.equal(f.fee, g / 2n); assert.equal(f.capped, true, "5 % of the key's ETH for 21,000 gas");
 });
 
 test("a retired pool: dust and its treasury's own fee shares do not keep it alive; anyone else's real position or entry does", async () => {
@@ -60,9 +173,7 @@ test("a retired pool: dust and its treasury's own fee shares do not keep it aliv
 });
 
 test("a transaction the node dropped is replaced at its nonce after the expiry and stops blocking its sender (R16); no send while one is pending (I13)", { skip: !fs.existsSync(ANVIL) && "no anvil" }, async () => {
-  anvil = spawn(ANVIL, ["--port", String(PORT), "--silent"], { stdio: "ignore" });
-  anvil.unref();
-  for (let i = 0; i < 100; i++) { try { if ((await rpc("eth_blockNumber")).result) break; } catch {} await new Promise((r) => setTimeout(r, 100)); }
+  await startAnvil();
   const V = await import("./vchain.mjs");
   const run = await import("./run.mjs");
   const { parseConfig } = await import("./config.mjs");

@@ -55,6 +55,17 @@ export function failStreak(dir, err, { alertSecs = 1800, onAlert = null } = {}) 
   return st;
 }
 
+/** A gap as /api/health shows it: day, cutoff, result and per vault { action, amount, done, left } — never a note (it
+ *  carries the keeper's own error text: paths, reasons; fix review S2). Every field checked; anything else is dropped. */
+export function publicGap(g) {
+  if (!g || typeof g !== "object") return null;
+  const int = (x) => (Number.isSafeInteger(x) && x >= 0 ? x : null);
+  const raw = (x) => (typeof x === "string" && /^\d{1,40}$/.test(x) ? x : null);
+  const word = (x, n) => (typeof x === "string" && new RegExp(`^[a-z-]{1,${n}}$`).test(x) ? x : null);
+  const one = (x) => (x && typeof x === "object" ? { action: word(x.action, 16), amount: raw(x.amount), done: raw(x.done), left: x.left === true } : null);
+  const v = g.vaults && typeof g.vaults === "object" ? { stable: one(g.vaults.stable), stock: one(g.vaults.stock) } : null;
+  return { day: int(g.day), cutoff: int(g.cutoff), result: word(g.result, 12), vaults: v };
+}
 /** Writes vault-status.json. `s` = { error (message: only its kind is written), failing, ...the rest as given }. */
 export function writeStatus(dir, { error = null, failing = null, chain, stable, ...rest }) {
   const s = { at: wallNow(), stable, chain, ok: !error, error: errorKind(error), failingSince: failing?.since ?? null, ...rest };

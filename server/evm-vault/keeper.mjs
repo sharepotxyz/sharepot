@@ -56,7 +56,9 @@ async function main() {
   if (mode !== "run" && mode !== "plan") throw new StartupError("usage: keeper.mjs [run|plan]");
   if (T) {
     const prev = startRun(T.dir);
-    if (prev) recordFailure(`the previous keeper run (started ${new Date(prev.at * 1000).toISOString()}) did not finish: killed at its timeout or crashed past every handler`, { atOnce: true, titleText: "the previous keeper run did not finish" });
+    // recorded only (its failing streak alerts if it goes on): the wrapper already alerted the kill when it happened
+    // (fix review K5: one cause, one alert)
+    if (prev) recordFailure(`the previous keeper run (started ${new Date(prev.at * 1000).toISOString()}) did not finish: killed at its timeout or crashed past every handler`);
   }
   const { cfg, errors } = parseConfig(process.env);
   if (errors.length) throw new StartupError(`bad settings: ${errors.join("; ")}`);

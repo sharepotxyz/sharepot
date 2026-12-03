@@ -33,7 +33,8 @@
 // C, reliability I12, fix review FR-6): a MemberSynced that booked nothing is not kept; the vaults' own events keep
 // their newest VAULT_EVENTS_MAX per vault in a bucket of their own; members' rows keep their newest
 // VAULT_ROWS_PER_ADDRESS per address, and past VAULT_MEMBER_ROWS_MAX for the pool the longest histories shrink first,
-// never below VAULT_ROWS_FLOOR rows an address (the newest addresses go whole below it: server/vault-index.mjs)
+// never below VAULT_ROWS_FLOOR rows an address (the least active addresses go whole below it, a one-row flood first:
+// server/vault-index.mjs)
 // (the file is rewritten in one rename when anything is dropped); one round reads at most VAULT_SYNC_MAX_TX of a
 // vault's new transactions (the rest next round). The keeper's files
 // (vault-plan.json, vault-history.json, vault-status.json) are copied into DATA_DIR by the keeper from its own host
@@ -190,7 +191,7 @@ function boundVaultIndex(S) {
     const n = (perKind.get(r.kind) ?? 0) + 1; perKind.set(r.kind, n); if (n > VAULT_EVENTS_MAX) keep[i] = false;
   }
   // members' rows: the newest ROWS_PER_ADDRESS each; past MEMBER_ROWS_MAX the longest histories shrink first, never
-  // below VAULT_ROWS_FLOOR rows an address — below it the newest addresses go whole (audit 2026-12-03 whitebox-app #4:
+  // below VAULT_ROWS_FLOOR rows an address — below it the least active addresses go whole (audit 2026-12-03 whitebox-app #4:
   // more distinct addresses than MEMBER_ROWS_MAX used to cut every member to 0 rows)
   for (const i of memberRowsToDrop(rows, userOf, { perAddress: ROWS_PER_ADDRESS, total: MEMBER_ROWS_MAX, floor: ROWS_FLOOR })) keep[i] = false;
   if (keep.every(Boolean)) return false;

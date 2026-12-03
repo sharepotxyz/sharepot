@@ -52,6 +52,7 @@ fs.writeFileSync(x + "/vault-plan.json", JSON.stringify({ at: 1, stable: { vault
 const line = (o) => fs.appendFileSync(H + "/spool/alerts.jsonl", JSON.stringify(o) + "\\n");
 line({ at: 1, title: "SharePot [base-sepolia] · Vaults base-sepolia TSLA: the vaults missed day 9's close", body: "see https://evil.example", key: "base-sepolia:vault-missed-base-sepolia-TSLA-9" });
 line({ at: 1, title: "SharePot [base-sepolia] · Vaults base-sepolia: the keeper is low on ETH", body: "b", key: "base-sepolia:vault-keeper-eth-base-sepolia-desk" });
+if (fs.existsSync(S + "/fake-record")) fs.writeFileSync(a + "/failing-vault.json", JSON.stringify({ since: 1, runs: 1 }));
 process.exit(Number(fs.existsSync(S + "/fake-exit") ? fs.readFileSync(S + "/fake-exit", "utf8") : 0));
 `);
 
@@ -108,7 +109,7 @@ test("its alerts come from its own spool, with root's keys by kind", () => {
   assert.equal(fs.statSync(`${H}/spool/alerts.jsonl`).size, 0);
 });
 
-test("a keeper that dies before recording anything is still heard: killed by its timeout at once, a non-zero exit after 3 runs in a row", () => {
+test("a keeper that dies before recording anything is still heard (killed, another exit code, an exit 1 it did not record); an exit 1 it recorded is never a second alert (fix review K5)", () => {
   fs.rmSync(path.join(S, "alerts.bin"), { force: true });
   fs.writeFileSync(path.join(S, "fake-exit"), "124");
   run();
@@ -116,10 +117,17 @@ test("a keeper that dies before recording anything is still heard: killed by its
   fs.rmSync(path.join(S, "alerts.bin"), { force: true });
   fs.writeFileSync(path.join(S, "fake-exit"), "1");
   run();
-  assert.ok(!alerts().some((x) => /runs in a row/.test(x.title)), "not before 3");
+  assert.ok(alerts().some((x) => /failed without recording it/.test(x.title) && x.key === "vaultkeeper:base-sepolia-wrapper-unrecorded"), "an exit 1 with nothing written: at once");
+  // the keeper records its failure itself (its failing file): its own streak alerts, the wrapper stays quiet
+  fs.writeFileSync(path.join(S, "fake-record"), "1");
+  fs.rmSync(path.join(S, "alerts.bin"), { force: true });
+  for (let i = 0; i < 3; i++) run();
+  assert.deepEqual(alerts().filter((x) => /wrapper-(rc|unrecorded|killed)$/.test(x.key)), [], JSON.stringify(alerts().map((x) => x.title)));
+  assert.match(logText(), /keeper exit 1, recorded by the keeper itself/);
+  fs.writeFileSync(path.join(S, "fake-exit"), "3");
   run();
-  assert.ok(alerts().some((x) => /failed 3 runs in a row/.test(x.title)), JSON.stringify(alerts().map((x) => x.title)));
-  fs.rmSync(path.join(S, "fake-exit"));
+  assert.ok(alerts().some((x) => /the keeper exited 3/.test(x.title) && x.key === "vaultkeeper:base-sepolia-wrapper-rc"), "an exit the keeper never gives itself: at once");
+  fs.rmSync(path.join(S, "fake-exit")); fs.rmSync(path.join(S, "fake-record"));
   run();
   assert.equal(fs.readFileSync(path.join(OUT, "keeper-fails"), "utf8").trim(), "0", "a good run resets the count");
 });
