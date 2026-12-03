@@ -94,7 +94,9 @@ USDC/stock `approve` + `deposit`, `withdraw`, `claim`, `syncMember`, mock USDC m
   serves them); `vaults: { stable, stock: [{ symbol, vault, pool }] }` or `null` without vaults; `usdc`; `userLeadSecs`
   (the first live pool's, re-read every minute); `treasury` = the stable vault; `vaultKeeper` = one entry per live pool,
   the Solana fields with ETH for SOL: `{ symbol, pool, at, ageSecs, stale, ok, failingSince, failing, error, keeperEth,
-  keeperEthLow, deskEth, deskEthLow, gap, lastGap }`; `ok` is false while the keeper is stale (600 s) or failing (30 min).
+  keeperEthLow, deskEth, deskEthLow, gap, lastGap }` (`gap`/`lastGap` = `{ day, cutoff, result, vaults: { stable, stock:
+  { action, amount, done, left } } }` — never the keeper's notes: fix review S2); `ok` is false while the keeper is
+  stale (600 s) or failing (30 min).
   Since the audit of 2026-12-03 (R11, S6) each entry also has `keeperEthUnknown`, `deskEthUnknown` (the balance could not
   be read: not counted as fine), `missed` (its last gap was missed in the last 24 h), `insolvent` (`["stable" | "stock
   SYM"]`), `sessionsBlocked` (the stable vault's sessions wait on a late pool: 3 of its 4 slots open, or the oldest 12 h
@@ -102,9 +104,10 @@ USDC/stock `approve` + `deposit`, `withdraw`, `claim`, `syncMember`, mock USDC m
   stale or failing); the top-level `ok` is false while any entry is `bad`. `error` is a KIND, never a message: one of
   `settings keys code config timeout insolvent transaction rpc gap-action error`, or null.
   After the contracts' audit fixes (evm/VAULT-SPEC.md §3, §3b): `heldCloses` = `[{ vault: "stable" | "stock", symbol,
-  day, reason: "too soon" | "moved" | "rejected", until }]` (closes the vaults' guard will not price yet; `until` = when
-  one releases itself, null for a rejection: it waits for the pool's next close or the admin's ack; any held close
-  makes the entry `bad`), `waiting` = `{ open, pool, symbol, why, oldestKey, lateSecs }` (the stable vault's open
+  day, reason: "too soon" | "moved" | "rejected" | "window", until }]` (closes the vaults' guard will not price yet;
+  `until` = when one releases itself, null for a rejection: it waits for the pool's next close or the admin's ack, and
+  null for "window": the pool's dispute window is below the vaults' floor, so time never releases it — the pool's
+  admin raises the window, or the vaults' admin acks the close; any held close makes the entry `bad`), `waiting` = `{ open, pool, symbol, why, oldestKey, lateSecs }` (the stable vault's open
   sessions and the pool holding them up: why 1–3 its close is held, 4 its last day is not a settlement, 5 it is behind
   the others; pool null when none), `recoveryPending` (a pool removed from the stable vault still holds something of it:
   the vault refuses deposits, `RecoveryPending`, until the keeper has recovered it). Plan: a vault whose close is held
