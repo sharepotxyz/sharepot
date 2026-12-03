@@ -367,6 +367,120 @@ export type SharepotVault = {
       ]
     },
     {
+      "name": "deskSell",
+      "docs": [
+        "Desk alone, stable vault only: buys `amount_in` of the vault's own (loose) stock for `amount_out` USDC, at no",
+        "less than the pool's last close − trade_bound_bps, within the turnover cap (a sale that only raises what the",
+        "vault owes is exempt, as in `trade`). The stable vault's loose stock is exposure it should not have: the desk",
+        "can take it out even when the keeper does not."
+      ],
+      "discriminator": [
+        246,
+        101,
+        25,
+        58,
+        54,
+        71,
+        112,
+        40
+      ],
+      "accounts": [
+        {
+          "name": "vault",
+          "writable": true
+        },
+        {
+          "name": "desk",
+          "signer": true,
+          "relations": [
+            "vault"
+          ]
+        },
+        {
+          "name": "perpPool",
+          "relations": [
+            "vault"
+          ]
+        },
+        {
+          "name": "authority",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  97,
+                  117,
+                  116,
+                  104
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "vault"
+              }
+            ]
+          }
+        },
+        {
+          "name": "position",
+          "docs": [
+            "for the turnover cap."
+          ]
+        },
+        {
+          "name": "usdcMint",
+          "relations": [
+            "vault"
+          ]
+        },
+        {
+          "name": "stockMint",
+          "relations": [
+            "vault"
+          ]
+        },
+        {
+          "name": "usdcAccount",
+          "writable": true,
+          "relations": [
+            "vault"
+          ]
+        },
+        {
+          "name": "stockAccount",
+          "writable": true,
+          "relations": [
+            "vault"
+          ]
+        },
+        {
+          "name": "deskUsdc",
+          "writable": true
+        },
+        {
+          "name": "deskStock",
+          "writable": true
+        },
+        {
+          "name": "usdcTokenProgram"
+        },
+        {
+          "name": "stockTokenProgram"
+        }
+      ],
+      "args": [
+        {
+          "name": "amountIn",
+          "type": "u64"
+        },
+        {
+          "name": "amountOut",
+          "type": "u64"
+        }
+      ]
+    },
+    {
       "name": "hedgeBuy",
       "docs": [
         "Keeper and desk, stable vault only: buys `stock_out` stock from the desk for `usdc_in` of the vault's own",
@@ -919,7 +1033,8 @@ export type SharepotVault = {
     {
       "name": "perpExit",
       "docs": [
-        "Keeper: queues `shares` of the vault's perp position to exit at the current perp day's close."
+        "Keeper: queues `shares` of the vault's perp position to exit at the current perp day's close. The stable",
+        "vault's exit also needs the desk's signature (`desk`), unless the admin signs as the keeper."
       ],
       "discriminator": [
         86,
@@ -939,6 +1054,14 @@ export type SharepotVault = {
         {
           "name": "keeper",
           "signer": true
+        },
+        {
+          "name": "desk",
+          "docs": [
+            "The vault's desk, co-signing: required for the stable vault (unless `keeper` is the admin), else optional."
+          ],
+          "signer": true,
+          "optional": true
         },
         {
           "name": "authority",
@@ -1277,6 +1400,12 @@ export type SharepotVault = {
               }
             ]
           }
+        },
+        {
+          "name": "position",
+          "docs": [
+            "for the turnover cap."
+          ]
         },
         {
           "name": "usdcMint",
@@ -3031,7 +3160,8 @@ export type SharepotVault = {
           {
             "name": "turnoverBps",
             "docs": [
-              "Turnover cap on desk trades (≤ MAX_TURNOVER_BPS, default DEFAULT_TURNOVER_BPS)."
+              "Turnover cap on desk trades: the daily part, bps of the vault's current value (≤ MAX_TURNOVER_BPS, default",
+              "DEFAULT_TURNOVER_BPS)."
             ],
             "type": "u16"
           },
@@ -3045,14 +3175,17 @@ export type SharepotVault = {
           {
             "name": "turnoverUsed",
             "docs": [
-              "USDC notional of the desk trades (trade, hedge_buy) since `turnover_day` became the pool's last settled day."
+              "USDC notional of the counted desk trades (trade, hedge_buy, desk_sell) taken from the daily part since",
+              "`turnover_day` became the pool's last settled day."
             ],
             "type": "u64"
           },
           {
-            "name": "lastFlowUsd",
+            "name": "flowLeft",
             "docs": [
-              "USD value of the member flows priced by the last close_day (Σ dep_usd + Σ usdc_out), at `last_priced_day`."
+              "Flow allowance left (USDC raw): the USD value of deposits priced by close_day, added at each close (capped at",
+              "the vault's NAV after that close) and used by counted trades beyond the daily part. Carried across perp days",
+              "(and skips) until used."
             ],
             "type": "u64"
           }

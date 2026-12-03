@@ -560,9 +560,16 @@ impl World {
         })
     }
 
+    /// perp_exit signed by `signer` alone (no desk co-signature: refused for the stable vault unless the admin).
     fn exit(&mut self, signer: U, shares: u128) -> Result<u64> {
+        self.exit_with(signer, None, shares)
+    }
+
+    /// perp_exit signed by `signer` and, if given, the desk account `desk` (required for the stable vault).
+    fn exit_with(&mut self, signer: U, desk: Option<U>, shares: u128) -> Result<u64> {
         self.atomic(|w| {
             engine::require_keeper(&w.v, &key(signer))?;
+            engine::require_exit_cosigner(&w.v, &key(signer), desk.map(key).as_ref())?;
             let (a, t) = (w.auth(), w.tier());
             let mut pos = w.ppos.get(&(a, t)).cloned().ok_or_else(|| error!(VaultError::WrongAccount))?;
             let dn = w.perp_day();
@@ -657,12 +664,13 @@ impl World {
             engine::require_keeper(&w.v, &key(signer))?;
             require!(w.pool.last_value != 0, VaultError::NoPrice);
             require!(amount_in != 0 && amount_out != 0, VaultError::Zero);
+            let nav = w.nav_now();
             engine::check_trade_buy(&w.v, w.usdc, amount_in)?;
             w.usdc -= amount_in;
             *w.uu.get_mut(&DESK).unwrap() += amount_in;
             *w.us.get_mut(&DESK).unwrap() -= amount_out;
             w.stock += amount_out;
-            engine::bought(&mut w.v, &w.pool, amount_in, amount_out)
+            engine::bought(&mut w.v, &w.pool, nav, amount_in, amount_out)
         })
     }
 
@@ -672,13 +680,35 @@ impl World {
             require!(w.pool.last_value != 0, VaultError::NoPrice);
             require!(amount_in != 0 && amount_out != 0, VaultError::Zero);
             engine::check_sell(&w.v, w.stock, amount_in)?;
-            let u0 = w.usdc;
-            w.stock = w.stock.checked_sub(amount_in).ok_or_else(|| error!(VaultError::MathOverflow))?;
-            *w.us.get_mut(&DESK).unwrap() += amount_in;
-            *w.uu.get_mut(&DESK).unwrap() -= amount_out;
-            w.usdc += amount_out;
-            engine::sold(&mut w.v, &w.pool, u0, amount_in, amount_out)
+            w.sell_transfers(amount_in, amount_out)
         })
+    }
+
+    /// The desk's and the vault's transfers of a sale, then the engine's checks and books.
+    fn sell_transfers(&mut self, amount_in: u64, amount_out: u64) -> Result<()> {
+        let nav = self.nav_now();
+        let u0 = self.usdc;
+        self.stock = self.stock.checked_sub(amount_in).ok_or_else(|| error!(VaultError::MathOverflow))?;
+        *self.us.get_mut(&DESK).unwrap() += amount_in;
+        *self.uu.get_mut(&DESK).unwrap() -= amount_out;
+        self.usdc += amount_out;
+        engine::sold(&mut self.v, &self.pool, nav, u0, amount_in, amount_out)
+    }
+
+    /// desk_sell (stable vault): the desk alone buys the vault's loose stock.
+    fn desk_sell(&mut self, signer: U, amount_in: u64, amount_out: u64) -> Result<()> {
+        self.atomic(|w| {
+            engine::require_desk(&w.v, &key(signer))?;
+            require!(w.pool.last_value != 0, VaultError::NoPrice);
+            require!(amount_in != 0 && amount_out != 0, VaultError::Zero);
+            engine::check_desk_sell(&w.v, w.stock, amount_in)?;
+            w.sell_transfers(amount_in, amount_out)
+        })
+    }
+
+    /// engine::nav_now on the World's accounts (the turnover cap's base).
+    fn nav_now(&self) -> u128 {
+        engine::nav_now(&self.v, &self.pool, self.vpos().as_ref(), &self.auth(), self.usdc, self.stock).unwrap()
     }
 
     /// hedge_buy (stable vault): the desk trade and the entry of exactly the stock received into the hedge tier
@@ -695,11 +725,12 @@ impl World {
             let r = (|| -> Result<u64> {
                 engine::check_perp_action(&w.v, &w.pool, &day, &pos, &a)?;
                 engine::check_hedge_buy(&w.v, w.usdc, usdc_in)?;
+                let nav = engine::nav_now(&w.v, &w.pool, Some(&pos), &a, w.usdc, w.stock)?;
                 w.usdc -= usdc_in;
                 *w.uu.get_mut(&DESK).unwrap() += usdc_in;
                 *w.us.get_mut(&DESK).unwrap() -= stock_out;
                 w.stock += stock_out;
-                engine::bought(&mut w.v, &w.pool, usdc_in, stock_out)?;
+                engine::bought(&mut w.v, &w.pool, nav, usdc_in, stock_out)?;
                 let book = w.perp_book_days(a, t);
                 let refs: Vec<&Day> = book.iter().collect();
                 w.stock -= stock_out;
@@ -1093,7 +1124,8 @@ fn stable_vault_full_cycle_is_price_neutral() {
     w.wd(ALICE, sh).unwrap();
     w.at_gap(6);
     let pos_sh = w.vpos().unwrap().shares;
-    w.exit(KEEPER, pos_sh * 7 / 10).unwrap();
+    assert_err!(w.exit(KEEPER, pos_sh * 7 / 10), NotDesk); // the stable vault's exit needs the desk too
+    w.exit_with(KEEPER, Some(DESK), pos_sh * 7 / 10).unwrap();
     w.settle(6, val(93));
     assert_err!(w.close(), ExitUnclaimed); // the vault's filled exit must be claimed first
     let tok = w.vclaim(6).unwrap();
@@ -1297,7 +1329,7 @@ fn with_filled_exit(into_vault: bool) -> (World, u64, u64) {
     w.dep(MALLORY, 1_000 * USD, 0).unwrap(); // the would-be beneficiary of a NAV missing the exit
     w.at_gap(4);
     let ps = w.vpos().unwrap().shares;
-    w.exit(KEEPER, ps).unwrap();
+    w.exit_with(KEEPER, Some(DESK), ps).unwrap();
     w.settle(4, val(100));
     let tok = w.outsider_claim(4, into_vault);
     (w, 4, tok)
@@ -1316,7 +1348,7 @@ fn exit_claimed_elsewhere_blocks_close_until_swept_and_resolved() {
     // the keeper's perp actions are blocked too
     w.at_gap(5);
     assert_err!(w.enter(KEEPER, 1), ExitClaimedElsewhere);
-    assert_err!(w.exit(KEEPER, 1), ExitClaimedElsewhere);
+    assert_err!(w.exit_with(KEEPER, Some(DESK), 1), ExitClaimedElsewhere);
     // resolving before the tokens are in the vault's account is refused
     assert_err!(w.resolve(d), NotArrived);
     assert_err!(w.resolve(d + 1), UnknownExit);
@@ -1404,8 +1436,8 @@ fn vault_claim_path_and_record() {
     w.vcredit();
     w.at_gap(4);
     let one = w.vpos().unwrap().shares / 10; // a token's worth of hedge shares
-    w.exit(KEEPER, one).unwrap();
-    w.exit(KEEPER, 2 * one).unwrap(); // same day: merged, as in the perp
+    w.exit_with(KEEPER, Some(DESK), one).unwrap();
+    w.exit_with(ADMIN, None, 2 * one).unwrap(); // same day: merged, as in the perp (the admin needs no desk)
     assert_eq!((w.v.n_pexits, w.v.pexits[0].day, w.v.pexits[0].red), (1, 4, 3 * one));
     assert_perr!(w.vclaim(4), NotSettled);
     w.settle(4, val(100));
@@ -1686,6 +1718,9 @@ fn fuzz_members_keeper_and_closes() {
         if kind == KIND_STABLE && seed % 4 == 0 {
             perp::configure(&mut w.pool, &key(ADMIN), perp::Setting::Treasury(auth_key(KIND_STABLE))).unwrap();
         }
+        // the turnover cap: the default, 100 % and the maximum
+        let bps = [DEFAULT_TURNOVER_BPS, 10_000, MAX_TURNOVER_BPS][(seed / 2 % 3) as usize];
+        engine::configure(&mut w.v, &key(ADMIN), Setting::Turnover(bps)).unwrap();
         let mut rng = Rng(seed * 7919 + 1);
         let mut value = val(100);
         w.at_member(1);
@@ -1765,7 +1800,15 @@ fn fuzz_members_keeper_and_closes() {
                 2 => {
                     let amt = rng.below(w.stock / 2 + 1);
                     let out = w.usd_for(amt) * (10_000 + rng.below(bound + 1)) / 10_000 + 1;
-                    if amt == 0 { Ok(()) } else { w.sell(KEEPER, amt, out) }
+                    if amt == 0 {
+                        Ok(())
+                    } else if kind == KIND_STABLE && k % 3 == 0 {
+                        let r = w.desk_sell(DESK, amt, out); // the desk alone takes the stable vault's loose stock
+                        tick("desk sell", r.is_ok());
+                        r
+                    } else {
+                        w.sell(KEEPER, amt, out)
+                    }
                 }
                 _ => Ok(()),
             };
@@ -1773,7 +1816,7 @@ fn fuzz_members_keeper_and_closes() {
             tick("trade refused (price)", is_verr(&res, VaultError::PriceOutOfBound));
             tick("trade refused (turnover)", is_verr(&res, VaultError::TurnoverCap));
             assert!(
-                allowed(&res, &[VaultError::SpendsOwed, VaultError::PriceOutOfBound, VaultError::NoPrice, VaultError::TurnoverCap, VaultError::EarlierDayOpen], &[PerpError::TooManyPending]),
+                allowed(&res, &[VaultError::SpendsOwed, VaultError::PriceOutOfBound, VaultError::NoPrice, VaultError::TurnoverCap, VaultError::EarlierDayOpen, VaultError::NotOwnStock], &[PerpError::TooManyPending]),
                 "seed {seed} day {day} trade: {res:?}"
             );
             let p = rng.next();
@@ -1797,7 +1840,7 @@ fn fuzz_members_keeper_and_closes() {
                 }
                 2 => {
                     let have = w.vpos().map(|p| p.shares).unwrap_or(0);
-                    if have == 0 { Ok(()) } else { w.exit(KEEPER, 1 + rng.next() as u128 % have).map(|_| ()) }
+                    if have == 0 { Ok(()) } else { w.exit_with(KEEPER, Some(DESK), 1 + rng.next() as u128 % have).map(|_| ()) }
                 }
                 3 => {
                     // the keeper may not take an entry back (F-D); the admin may, in an emergency
@@ -1895,7 +1938,7 @@ fn fuzz_members_keeper_and_closes() {
             if let Some(p) = w.vpos() {
                 let _ = w.cancel(ADMIN, 0);
                 if p.shares != 0 {
-                    let _ = w.exit(KEEPER, p.shares);
+                    let _ = w.exit_with(KEEPER, Some(DESK), p.shares);
                 }
             }
             w.settle(d, value);
@@ -1912,9 +1955,19 @@ fn fuzz_members_keeper_and_closes() {
                 w.close().unwrap();
             }
             if w.stock != 0 {
+                // sell it all if the cap allows, else just what members are owed (exempt from the cap; rounded up)
                 let s = w.stock;
-                let out = w.usd_for(s).max(1);
-                w.sell(KEEPER, s, out).unwrap();
+                let r = w.sell(KEEPER, s, w.usd_for(s).max(1));
+                if is_verr(&r, VaultError::TurnoverCap) {
+                    let short = (w.v.owed_usdc + w.v.pending_usdc).saturating_sub(w.usdc.min(w.v.usdc_ledger));
+                    if short != 0 {
+                        let need = ((short as f64 / px(w.pool.last_value)).ceil() as u64).min(s);
+                        let out = (need as f64 * px(w.pool.last_value)).ceil() as u64;
+                        w.sell(KEEPER, need, out.max(short).max(1)).unwrap();
+                    }
+                } else {
+                    r.unwrap();
+                }
             }
             for &u in &members {
                 let r = w.claim(u);
@@ -1943,7 +1996,7 @@ fn fuzz_members_keeper_and_closes() {
     println!("fuzz activity: {n:?}");
     for (k, min) in [("deposit", 2_000), ("withdraw", 500), ("claim", 100), ("close", 1_000), ("trade", 500), ("perp enter", 300),
         ("perp exit", 100), ("exit claimed elsewhere", 10), ("perp enter refused (1x)", 10), ("seed fully unwound", 120),
-        ("hedge buy", 100), ("perp cancel", 50)]
+        ("hedge buy", 100), ("perp cancel", 50), ("desk sell", 20)]
     {
         assert!(n.get(k).copied().unwrap_or(0) >= min, "fuzz did too little {k}: {:?}", n.get(k));
     }

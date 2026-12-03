@@ -33,6 +33,11 @@
 //!   trades are capped per perp day (`turnover_bps`); the stable vault buys stock only straight into its hedge
 //!   (`hedge_buy`); `perp_cancel` is the admin's (emergencies), not the keeper's; `perp_claim` drops an exit record
 //!   only when the exit's tokens arrived; a skipped perp day does not block the keeper's next perp actions.
+//!
+//! Fix review (2026-12-03, Deviations 18-23): the turnover cap's base is the vault's value at trade time and the flow
+//! allowance is carried until used; the stable vault's perp_exit needs the desk (or admin) too, and its loose stock
+//! can be sold by the desk alone (`desk_sell`); sells are own stock only; a sale paying what is owed may round up
+//! by one stock unit; only days close_day can price right now block the keeper's perp actions.
 
 use anchor_lang::prelude::*;
 use anchor_spl::token_2022::spl_token_2022::{
@@ -284,10 +289,13 @@ pub mod sharepot_vault {
         Ok(())
     }
 
-    /// Keeper: queues `shares` of the vault's perp position to exit at the current perp day's close.
+    /// Keeper: queues `shares` of the vault's perp position to exit at the current perp day's close. The stable
+    /// vault's exit also needs the desk's signature (`desk`), unless the admin signs as the keeper.
     pub fn perp_exit<'info>(mut ctx: Context<'info, PerpExitCtx<'info>>, shares: u128) -> Result<()> {
         let a = &mut ctx.accounts;
         engine::require_keeper(&a.vault, &a.keeper.key())?;
+        let desk = a.desk.as_ref().map(|d| d.key());
+        engine::require_exit_cosigner(&a.vault, &a.keeper.key(), desk.as_ref())?;
         engine::check_perp_action(&a.vault, &a.perp_pool, &a.day, &a.position, &a.authority.key())?;
         let vault_key = a.vault.key();
         let tier = a.vault.tier;
@@ -430,6 +438,8 @@ pub mod sharepot_vault {
         let auth = a.authority.to_account_info();
         let desk = a.desk.to_account_info();
         let (u0, s0) = (a.usdc_account.amount, a.stock_account.amount);
+        let pos = load_position(&a.position.to_account_info())?;
+        let nav = engine::nav_now(&a.vault, &a.perp_pool, pos.as_ref(), &a.authority.key(), u0, s0)?;
         let of = || error!(VaultError::MathOverflow);
         if buy_stock {
             engine::check_trade_buy(&a.vault, u0, amount_in)?;
@@ -439,7 +449,7 @@ pub mod sharepot_vault {
             a.stock_account.reload()?;
             let paid = u0.checked_sub(a.usdc_account.amount).ok_or_else(of)?;
             let got = a.stock_account.amount.checked_sub(s0).ok_or_else(of)?;
-            engine::bought(&mut a.vault, &a.perp_pool, paid, got)?;
+            engine::bought(&mut a.vault, &a.perp_pool, nav, paid, got)?;
             emit!(Traded { vault: vault_key, buy_stock, paid, received: got });
         } else {
             engine::check_sell(&a.vault, s0, amount_in)?;
@@ -449,9 +459,35 @@ pub mod sharepot_vault {
             a.stock_account.reload()?;
             let sent = s0.checked_sub(a.stock_account.amount).ok_or_else(of)?;
             let got = a.usdc_account.amount.checked_sub(u0).ok_or_else(of)?;
-            engine::sold(&mut a.vault, &a.perp_pool, u0, sent, got)?;
+            engine::sold(&mut a.vault, &a.perp_pool, nav, u0, sent, got)?;
             emit!(Traded { vault: vault_key, buy_stock, paid: sent, received: got });
         }
+        Ok(())
+    }
+
+    /// Desk alone, stable vault only: buys `amount_in` of the vault's own (loose) stock for `amount_out` USDC, at no
+    /// less than the pool's last close − trade_bound_bps, within the turnover cap (a sale that only raises what the
+    /// vault owes is exempt, as in `trade`). The stable vault's loose stock is exposure it should not have: the desk
+    /// can take it out even when the keeper does not.
+    pub fn desk_sell(mut ctx: Context<DeskSell>, amount_in: u64, amount_out: u64) -> Result<()> {
+        let a = &mut ctx.accounts;
+        require!(a.perp_pool.last_value != 0, VaultError::NoPrice);
+        require!(amount_in != 0 && amount_out != 0, VaultError::Zero);
+        let vault_key = a.vault.key();
+        let seeds: &[&[u8]] = &[b"auth", vault_key.as_ref(), &[a.vault.auth_bump]];
+        let (u0, s0) = (a.usdc_account.amount, a.stock_account.amount);
+        engine::check_desk_sell(&a.vault, s0, amount_in)?;
+        let pos = load_position(&a.position.to_account_info())?;
+        let nav = engine::nav_now(&a.vault, &a.perp_pool, pos.as_ref(), &a.authority.key(), u0, s0)?;
+        let of = || error!(VaultError::MathOverflow);
+        xfer(&a.stock_account, &a.stock_mint, &a.desk_stock, &a.authority.to_account_info(), &a.stock_token_program, amount_in, Some(seeds))?;
+        xfer(&a.desk_usdc, &a.usdc_mint, &a.usdc_account, &a.desk.to_account_info(), &a.usdc_token_program, amount_out, None)?;
+        a.usdc_account.reload()?;
+        a.stock_account.reload()?;
+        let sent = s0.checked_sub(a.stock_account.amount).ok_or_else(of)?;
+        let got = a.usdc_account.amount.checked_sub(u0).ok_or_else(of)?;
+        engine::sold(&mut a.vault, &a.perp_pool, nav, u0, sent, got)?;
+        emit!(Traded { vault: vault_key, buy_stock: false, paid: sent, received: got });
         Ok(())
     }
 
@@ -468,6 +504,7 @@ pub mod sharepot_vault {
         engine::check_perp_action(&a.vault, &a.perp_pool, &a.day, &a.position, &a.authority.key())?;
         let (u0, s0) = (a.usdc_account.amount, a.stock_account.amount);
         engine::check_hedge_buy(&a.vault, u0, usdc_in)?;
+        let nav = engine::nav_now(&a.vault, &a.perp_pool, Some(&a.position), &a.authority.key(), u0, s0)?;
         let vault_key = a.vault.key();
         let tier = a.vault.tier;
         let seeds: &[&[u8]] = &[b"auth", vault_key.as_ref(), &[a.vault.auth_bump]];
@@ -478,7 +515,7 @@ pub mod sharepot_vault {
         a.stock_account.reload()?;
         let paid = u0.checked_sub(a.usdc_account.amount).ok_or_else(of)?;
         let got = a.stock_account.amount.checked_sub(s0).ok_or_else(of)?;
-        engine::bought(&mut a.vault, &a.perp_pool, paid, got)?;
+        engine::bought(&mut a.vault, &a.perp_pool, nav, paid, got)?;
         let before = a.stock_account.amount;
         sharepot_perp::cpi::request_deposit(
             CpiContext::new(
@@ -600,7 +637,7 @@ pub enum VaultConfig {
     CapUsd(u64),
     TradeBound(u16),
     ExposureSlack(u16),
-    /// Desk-trade turnover cap per perp day, bps of last_nav (0..=MAX_TURNOVER_BPS = 20_000).
+    /// Desk-trade turnover cap per perp day, bps of the vault's value at trade time (0..=MAX_TURNOVER_BPS = 20_000).
     Turnover(u16),
 }
 
@@ -792,6 +829,8 @@ pub struct PerpExitCtx<'info> {
         has_one = perp_pool @ VaultError::WrongPool)]
     pub vault: Box<Account<'info, Vault>>,
     pub keeper: Signer<'info>,
+    /// The vault's desk, co-signing: required for the stable vault (unless `keeper` is the admin), else optional.
+    pub desk: Option<Signer<'info>>,
     /// CHECK: the vault's Authority PDA; signs the perp request.
     #[account(seeds = [b"auth", vault.key().as_ref()], bump = vault.auth_bump)]
     pub authority: UncheckedAccount<'info>,
@@ -903,6 +942,44 @@ pub struct Trade<'info> {
     /// CHECK: the vault's Authority PDA (signs the vault's side).
     #[account(seeds = [b"auth", vault.key().as_ref()], bump = vault.auth_bump)]
     pub authority: UncheckedAccount<'info>,
+    /// CHECK: the vault's perp position PDA (address checked here; may not exist yet): part of the vault's value
+    /// for the turnover cap.
+    #[account(seeds = [b"pos", perp_pool.key().as_ref(), authority.key().as_ref(), &[vault.tier]], bump,
+        seeds::program = sharepot_perp::ID)]
+    pub position: UncheckedAccount<'info>,
+    #[account(mint::token_program = usdc_token_program)]
+    pub usdc_mint: Box<InterfaceAccount<'info, Mint>>,
+    #[account(mint::token_program = stock_token_program)]
+    pub stock_mint: Box<InterfaceAccount<'info, Mint>>,
+    #[account(mut)]
+    pub usdc_account: Box<InterfaceAccount<'info, TokenAccount>>,
+    #[account(mut)]
+    pub stock_account: Box<InterfaceAccount<'info, TokenAccount>>,
+    #[account(mut, token::mint = usdc_mint, token::authority = desk, token::token_program = usdc_token_program)]
+    pub desk_usdc: Box<InterfaceAccount<'info, TokenAccount>>,
+    #[account(mut, token::mint = stock_mint, token::authority = desk, token::token_program = stock_token_program)]
+    pub desk_stock: Box<InterfaceAccount<'info, TokenAccount>>,
+    pub usdc_token_program: Interface<'info, TokenInterface>,
+    pub stock_token_program: Interface<'info, TokenInterface>,
+}
+
+#[derive(Accounts)]
+pub struct DeskSell<'info> {
+    #[account(mut, seeds = [b"vault", vault.perp_pool.as_ref(), &[vault.kind]], bump = vault.bump,
+        has_one = perp_pool @ VaultError::WrongPool, has_one = desk @ VaultError::NotDesk,
+        has_one = usdc_mint @ VaultError::WrongAccount, has_one = stock_mint @ VaultError::WrongAccount,
+        has_one = usdc_account @ VaultError::WrongAccount, has_one = stock_account @ VaultError::WrongAccount)]
+    pub vault: Box<Account<'info, Vault>>,
+    pub desk: Signer<'info>,
+    pub perp_pool: Box<Account<'info, Pool>>,
+    /// CHECK: the vault's Authority PDA (signs the vault's side).
+    #[account(seeds = [b"auth", vault.key().as_ref()], bump = vault.auth_bump)]
+    pub authority: UncheckedAccount<'info>,
+    /// CHECK: the vault's perp position PDA (address checked here; may not exist yet): part of the vault's value
+    /// for the turnover cap.
+    #[account(seeds = [b"pos", perp_pool.key().as_ref(), authority.key().as_ref(), &[vault.tier]], bump,
+        seeds::program = sharepot_perp::ID)]
+    pub position: UncheckedAccount<'info>,
     #[account(mint::token_program = usdc_token_program)]
     pub usdc_mint: Box<InterfaceAccount<'info, Mint>>,
     #[account(mint::token_program = stock_token_program)]

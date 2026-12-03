@@ -20,7 +20,8 @@ fi
 
 mkdir -p /root/stocklana/logs
 rm -rf "$LEDGER"
-solana-test-validator --reset --quiet --ledger "$LEDGER" --mint "$(solana-keygen pubkey "$WALLET")" \
+# Like test-perp-local.sh: a CPU-starved validator's clock lags and jumps, and the member windows here are seconds long.
+nice -n -10 solana-test-validator --reset --quiet --ledger "$LEDGER" --mint "$(solana-keygen pubkey "$WALLET")" \
   --rpc-port "$RPC_PORT" --faucet-port 29900 --gossip-port 28001 --dynamic-port-range 28002-28030 \
   --bpf-program "$PERP_ID" target/deploy/sharepot_perp.so \
   --bpf-program "$VAULT_ID" target/deploy/sharepot_vault.so > /root/stocklana/logs/validator-vault.log 2>&1 &

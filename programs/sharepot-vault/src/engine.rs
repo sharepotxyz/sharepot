@@ -467,7 +467,9 @@ pub fn close_day(
     v.last_nav = u64::try_from(after).unwrap_or(u64::MAX);
     v.last_priced_day = s.day;
     v.last_value = val;
-    v.last_flow_usd = u64::try_from(add(dep_usd_sum, owed_add)?).unwrap_or(u64::MAX);
+    // the flow allowance: priced deposits (withdrawals are paid by exempt sales), carried until used, never above
+    // the vault's NAV after this close (so it cannot be pumped up over many closes)
+    v.flow_left = u64::try_from(add(v.flow_left as u128, dep_usd_sum)?.min(after)).unwrap_or(u64::MAX);
     Ok(Closed {
         day: s.day,
         value: val,
@@ -489,20 +491,34 @@ pub fn require_keeper(v: &Vault, signer: &Pubkey) -> Result<()> {
 }
 
 /// Common precondition of perp_enter / perp_exit / perp_cancel / hedge_buy, with `cur` the perp day the request
-/// goes into: every earlier vault day that a SETTLED perp day has filled (so close_day could price it now) has been
-/// priced, the vault's record of its exits matches the position, and `pos` is the vault's own position. Vault days
-/// rolled by a skip (or whose perp day is not settled yet) do not block: they are priced together with the next
-/// settled day, which also fills this request.
+/// goes into: no earlier vault day is left that close_day could price right now (the pool's latest processed day
+/// is a settled one, `skip_run == 0`, and covers it), the vault's record of its exits matches the position, and
+/// `pos` is the vault's own position. Days close_day cannot price yet (their perp day not settled, rolled by a skip,
+/// or settled but followed by a skip) do not block: they are priced together with the next settled day, which also
+/// fills this request.
 pub fn check_perp_action(v: &Vault, pool: &Pool, cur: &Day, pos: &Position, authority: &Pubkey) -> Result<()> {
     require_keys_eq!(cur.pool, v.perp_pool, VaultError::WrongPool);
     require!(pos.pool == v.perp_pool && pos.owner == *authority && pos.tier == v.tier, VaultError::WrongAccount);
     exits_in_sync(v, pos)?;
-    // the last perp day filled by a settlement (days after it up to last_settled were skipped)
-    let filled = pool.last_settled.saturating_sub(pool.skip_run);
+    let priceable = |d: u64| pool.skip_run == 0 && d <= pool.last_settled;
     require!(
-        !v.open_days[..v.n_open as usize].iter().any(|&d| d < cur.day && d <= filled),
+        !v.open_days[..v.n_open as usize].iter().any(|&d| d < cur.day && priceable(d)),
         VaultError::EarlierDayOpen
     );
+    Ok(())
+}
+
+/// perp_exit of the STABLE vault also needs the desk's signature (or the admin as the signer): the keeper alone could
+/// otherwise take the hedge apart and leave the claimed stock unsold, i.e. make the 0x vault long the stock.
+pub fn require_exit_cosigner(v: &Vault, signer: &Pubkey, desk: Option<&Pubkey>) -> Result<()> {
+    if v.kind == KIND_STABLE && *signer != v.admin {
+        require!(desk == Some(&v.desk), VaultError::NotDesk);
+    }
+    Ok(())
+}
+
+pub fn require_desk(v: &Vault, signer: &Pubkey) -> Result<()> {
+    require!(*signer == v.desk, VaultError::NotDesk);
     Ok(())
 }
 
@@ -649,53 +665,106 @@ pub fn check_hedge_buy(v: &Vault, usdc_balance: u64, amount_in: u64) -> Result<(
     check_buy(v, usdc_balance, amount_in)
 }
 
-/// After the transfers of a buy (trade or hedge_buy): `paid` USDC left the vault, `got` stock arrived. Price bound,
-/// turnover cap, books.
-pub fn bought(v: &mut Vault, pool: &Pool, paid: u64, got: u64) -> Result<()> {
+/// After the transfers of a buy (trade or hedge_buy): `paid` USDC left the vault, `got` stock arrived (`nav_now` =
+/// the vault's value before the trade). Price bound, turnover cap, books.
+pub fn bought(v: &mut Vault, pool: &Pool, nav_now: u128, paid: u64, got: u64) -> Result<()> {
     check_buy_price(v, pool, paid, got)?;
-    use_turnover(v, pool, paid)?;
+    use_turnover(v, pool, nav_now, paid)?;
     v.usdc_ledger = sub64(v.usdc_ledger, paid)?;
     ledger_in(v, got)
 }
 
-/// trade(sell), before any transfer: only stock the vault's books explain.
+/// trade(sell), before any transfer: only the vault's own stock (its books, not members' pending stock deposits).
+/// Stock that pays withdrawals is the vault's own.
 pub fn check_sell(v: &Vault, stock_balance: u64, amount_in: u64) -> Result<()> {
     require!(amount_in != 0, VaultError::Zero);
-    require!(amount_in <= stock_held(v, stock_balance), VaultError::NotOwnStock);
+    require!(amount_in <= own_stock(v, stock_balance), VaultError::NotOwnStock);
     Ok(())
 }
 
+/// desk_sell: the stable vault's loose stock, sold by the desk alone (so a keeper cannot keep it unhedged by not
+/// selling). Same price bound and turnover cap as trade(sell).
+pub fn check_desk_sell(v: &Vault, stock_balance: u64, amount_in: u64) -> Result<()> {
+    require!(v.kind == KIND_STABLE, VaultError::WrongKind);
+    check_sell(v, stock_balance, amount_in)
+}
+
 /// After the transfers of a sell: `sent` stock left, `got` USDC arrived (`usdc_before` = the vault's USDC balance
-/// before the trade). Price bound, turnover cap, books. The part of `got` that only raises the USDC the vault is
-/// short of (owed + pending deposits − held) does not count against the cap: members must always be payable, and
-/// that part cannot be traded back (a buy spends only own USDC, which is zero while the vault is short).
-pub fn sold(v: &mut Vault, pool: &Pool, usdc_before: u64, sent: u64, got: u64) -> Result<()> {
+/// before the trade, `nav_now` = its value before the trade). Price bound, turnover cap, books. The part of `got`
+/// that only raises the USDC the vault is short of (owed + pending deposits − held), plus one stock unit's worth at
+/// the top of the price bound (so a sale rounded up to cover what is owed to the last raw unit is not refused), does
+/// not count against the cap: members must always be payable, and that part cannot be traded back (a buy spends only
+/// own USDC, which is zero while the vault is short).
+pub fn sold(v: &mut Vault, pool: &Pool, nav_now: u128, usdc_before: u64, sent: u64, got: u64) -> Result<()> {
     check_sell_price(v, pool, sent, got)?;
     let short = (v.owed_usdc as u128 + v.pending_usdc as u128).saturating_sub(usdc_held(v, usdc_before) as u128);
-    use_turnover(v, pool, to64((got as u128).saturating_sub(short))?)?;
+    let exempt = if short == 0 { 0 } else { add(short, unit_tolerance(v, pool)?)? };
+    use_turnover(v, pool, nav_now, to64((got as u128).saturating_sub(exempt))?)?;
     ledger_out(v, sent)?;
     v.usdc_ledger = add64(v.usdc_ledger, got)?;
     Ok(())
 }
 
-/// What desk trades may still move in the current perp day (USDC raw): last_nav × turnover_bps / 10_000 + the USD
-/// value of the member flows priced at that day's close, minus what was traded since that day settled. A perp day
-/// here runs from one settled (or skipped) day to the next (`pool.last_settled`).
-pub fn turnover_left(v: &Vault, pool: &Pool) -> Result<u128> {
-    let used = if v.turnover_day == pool.last_settled { v.turnover_used as u128 } else { 0 };
-    let flows = if v.last_priced_day == pool.last_settled { v.last_flow_usd as u128 } else { 0 };
-    let cap = add(md(v.last_nav as u128, v.turnover_bps as u128, BPS)?, flows)?;
-    Ok(cap.saturating_sub(used))
+/// One raw stock unit's worth at the top of the price bound (rounded up): the rounding a sale covering an exact
+/// USDC amount needs.
+pub fn unit_tolerance(v: &Vault, pool: &Pool) -> Result<u128> {
+    mdc(usd(v, 1, pool.last_value, true)?, BPS + v.trade_bound_bps as u128, BPS)
 }
 
-/// Counts `notional` USDC of a desk trade against the turnover cap (`TurnoverCap` beyond it).
-pub fn use_turnover(v: &mut Vault, pool: &Pool, notional: u64) -> Result<()> {
-    require!(notional as u128 <= turnover_left(v, pool)?, VaultError::TurnoverCap);
+/// The vault's value now, for the turnover cap: its books (USDC, stock) + its perp position (booked tokens, the
+/// treasury's waiting fee shares, entries not filled yet) at the pool's last close − owed − pending deposits.
+/// Exits in flight are left out (they come back as stock before they are sold). Never above what the books hold;
+/// a gift into the token accounts does not count.
+pub fn nav_now(
+    v: &Vault,
+    pool: &Pool,
+    pos: Option<&Position>,
+    authority: &Pubkey,
+    usdc_balance: u64,
+    stock_balance: u64,
+) -> Result<u128> {
+    let lv = pool.last_value;
+    let (tok, _) = pos_tokens(v, pool, pos, authority)?;
+    let mut stock = add(stock_held(v, stock_balance) as u128, tok)?;
+    if let Some(p) = pos {
+        let filled = pool.last_settled.saturating_sub(pool.skip_run); // the last perp day a settlement filled
+        for e in &p.entries[..p.n_entries as usize] {
+            if e.day > filled {
+                stock = add(stock, e.dep as u128)?;
+            }
+        }
+    }
+    let assets = add(usdc_held(v, usdc_balance) as u128, usd(v, stock, lv, false)?)?;
+    let owe = add(add(v.owed_usdc as u128, v.pending_usdc as u128)?, usd(v, v.pending_stock as u128, lv, true)?)?;
+    Ok(assets.saturating_sub(owe))
+}
+
+/// What counted desk trades may still move (USDC raw): the daily part — the vault's value now × turnover_bps /
+/// 10_000, minus what was used since the pool's last settled (or skipped) day — plus the flow allowance left.
+pub fn turnover_room(v: &Vault, pool: &Pool, nav_now: u128) -> Result<u128> {
+    let used = if v.turnover_day == pool.last_settled { v.turnover_used as u128 } else { 0 };
+    let day = md(nav_now, v.turnover_bps as u128, BPS)?.saturating_sub(used);
+    add(day, v.flow_left as u128)
+}
+
+/// A client's estimate of `turnover_room` with the last close's NAV as the vault's value (the program itself uses the
+/// value at trade time, `nav_now`, which needs the perp position).
+pub fn turnover_left(v: &Vault, pool: &Pool) -> Result<u128> {
+    turnover_room(v, pool, v.last_nav as u128)
+}
+
+/// Counts `notional` USDC of a desk trade against the turnover cap: the daily part first, then the flow allowance
+/// (`TurnoverCap` beyond both).
+pub fn use_turnover(v: &mut Vault, pool: &Pool, nav_now: u128, notional: u64) -> Result<()> {
+    require!(notional as u128 <= turnover_room(v, pool, nav_now)?, VaultError::TurnoverCap);
     if v.turnover_day != pool.last_settled {
         v.turnover_day = pool.last_settled;
         v.turnover_used = 0;
     }
-    v.turnover_used = add64(v.turnover_used, notional)?;
+    let day_left = md(nav_now, v.turnover_bps as u128, BPS)?.saturating_sub(v.turnover_used as u128);
+    let from_day = (notional as u128).min(day_left) as u64;
+    v.turnover_used = add64(v.turnover_used, from_day)?;
+    v.flow_left = sub64(v.flow_left, notional - from_day)?;
     Ok(())
 }
 

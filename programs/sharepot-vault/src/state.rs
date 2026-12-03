@@ -28,9 +28,11 @@ pub const MAX_SHARES_PER_UNIT: u128 = 1_000_000_000_000_000_000; // 1e18
 /// (share price / initial price − 1) raw USDC units of the members' NAV (dust that stays in the vault).
 pub const VIRTUAL_SHARES: u128 = INITIAL_SHARES;
 pub const VIRTUAL_USD: u128 = 1;
-/// Desk trades of one perp day (between two settled/skipped perp days) may move at most
-/// last_nav × turnover_bps / 10_000 + the USD value of the member flows priced at that day's close (USDC side).
-pub const DEFAULT_TURNOVER_BPS: u16 = 10_000;
+/// Desk trades (USDC side) of one perp day — between two settled/skipped perp days — may move at most the vault's
+/// current value (its books + its perp position at the pool's last close) × turnover_bps / 10_000, plus what is left
+/// of the flow allowance (the USD value of priced deposits, carried until used). Sales that only raise USDC the vault
+/// owes are exempt.
+pub const DEFAULT_TURNOVER_BPS: u16 = 2_500;
 pub const MAX_TURNOVER_BPS: u16 = 20_000;
 
 /// An exit the vault queued in its perp position, mirrored here so that an exit claimed by someone else (into a
@@ -93,14 +95,18 @@ pub struct Vault {
     /// USDC in `usdc_account` the vault can explain (every movement through this program, measured). NAV, claims
     /// and trades read min(usdc_ledger, balance): USDC sent straight to the account is ignored (dust).
     pub usdc_ledger: u64,
-    /// Turnover cap on desk trades (≤ MAX_TURNOVER_BPS, default DEFAULT_TURNOVER_BPS).
+    /// Turnover cap on desk trades: the daily part, bps of the vault's current value (≤ MAX_TURNOVER_BPS, default
+    /// DEFAULT_TURNOVER_BPS).
     pub turnover_bps: u16,
     /// The perp day (`pool.last_settled` when counting started) that `turnover_used` belongs to.
     pub turnover_day: u64,
-    /// USDC notional of the desk trades (trade, hedge_buy) since `turnover_day` became the pool's last settled day.
+    /// USDC notional of the counted desk trades (trade, hedge_buy, desk_sell) taken from the daily part since
+    /// `turnover_day` became the pool's last settled day.
     pub turnover_used: u64,
-    /// USD value of the member flows priced by the last close_day (Σ dep_usd + Σ usdc_out), at `last_priced_day`.
-    pub last_flow_usd: u64,
+    /// Flow allowance left (USDC raw): the USD value of deposits priced by close_day, added at each close (capped at
+    /// the vault's NAV after that close) and used by counted trades beyond the daily part. Carried across perp days
+    /// (and skips) until used.
+    pub flow_left: u64,
 }
 
 /// One per vault and perp day that received a request.
