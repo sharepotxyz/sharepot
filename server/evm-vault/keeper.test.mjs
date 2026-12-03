@@ -152,11 +152,11 @@ test("a held close: a pool's dispute window below the floor says how to fix it a
   const V = await import("./vchain.mjs");
   const v = { kind: V.STOCK, minDisputeSecs: 3600, maxMoveBps: 2500, closeDelaySecs: 86_400, guard: { ref: 10_000_000_000n } };
   const P = { pool: { symbol: "NVDA", address: "0x3333333333333333333333333333333333333333" }, st: { disputeWindowSecs: 1800 } };
-  // what the contracts before the fix answer: reason 1 with `until` long past
-  let n = run.heldNote(v, P, 7, { why: 1, value: 10_100_000_000n, until: 4600 });
+  // the contracts' own reason 4 (VaultPools HELD_WINDOW), until 0
+  let n = run.heldNote(v, P, 7, { why: 4, value: 10_100_000_000n, until: 0 });
   assert.ok(n.alert, "alerted: time never releases it");
   assert.match(n.alert.title, /dispute window is below the floor/); assert.equal(n.rec.reason, "window");
-  assert.match(n.alert.body, /setDisputeWindow\(3600\) on 0x3333/);
+  assert.match(n.alert.body, /setDisputeWindow\(3600\) on 0x3333/); assert.match(n.alert.body, /close ack NVDA --vault stock/);
   assert.ok(!/released by itself|priced from|1970/.test(n.alert.body), n.alert.body);
   assert.equal(n.rec.until, null);
   n = run.heldNote(v, { ...P, st: { disputeWindowSecs: 3600 } }, 7, { why: 1, value: 10_100_000_000n, until: 2_000_000_000 });

@@ -126,28 +126,60 @@ export function stableCapOf({ hold, keepUsd, heldUsd, room, value, m }) {
 }
 
 // ---------------------------------------------------------------- the close guard (evm/VAULT-SPEC.md §3b)
-export const HELD_REASONS = Object.freeze({ 1: "too soon", 2: "moved", 3: "rejected" });
+export const HELD_REASONS = Object.freeze({ 1: "too soon", 2: "moved", 3: "rejected", 4: "window" });
+const SETTLED = 3, SKIPPED = 4, MAX_BACK = 8;
+/** VaultPools._trusted: a settled close the vault may take as its reference — not rejected, and acked, or at least
+ *  max(closeDelaySecs, minDisputeSecs) old under a dispute window of at least minDisputeSecs (`windowOk`). */
+const trusted = (e, ep, g, windowOk, now, delay, minDispute) =>
+  !!ep && ep.state === SETTLED && g.rejected !== e && (g.acked === e || (windowOk && now >= ep.proposedAt + Math.max(delay, minDispute)));
+/** VaultPools._ref: the reference for the close of day `day` — the pool's previous settled close (over at most 8
+ *  skipped days) when it is newer than the stored one and trusted, else the stored one. Returns { ref, refDay }. */
+function refFor({ guard, day, epochs, windowOk, now, closeDelaySecs, minDisputeSecs }) {
+  const refDay = Number(guard.refDay ?? 0);
+  let e = day;
+  for (let i = 0; i < MAX_BACK && e > refDay + 1; i++) {
+    e--;
+    const ep = epochs.get(e);
+    if (ep?.state === SKIPPED) continue;
+    if (trusted(e, ep, guard, windowOk, now, closeDelaySecs, minDisputeSecs)) return { ref: BigInt(ep.value), refDay: e };
+    break;
+  }
+  return { ref: BigInt(guard.ref), refDay };
+}
+/** The days whose epochs closeHold / guardSync read for day `day` (the day and up to 8 before it, after refDay). */
+export const guardDays = (guard, day) => { const out = [day]; for (let e = day - 1; e >= 1 && e > Number(guard.refDay ?? 0) && out.length <= MAX_BACK; e--) out.push(e); return out; };
 /**
- * VaultPools.closeHold, mirrored: why a vault may not price (or trade, or size an entry at) the pool's settled day
- * `day` now — 0: it may; 3 rejected (by the admin or the pool's guardian: the vault waits for the next close; an ack
- * lifts it); 1 too soon (the pool's dispute window is below `minDisputeSecs`, or the proposal is younger than that);
- * 2 moved (more than `maxMoveBps` from `guard.ref`, not acked, less than `closeDelaySecs` after the proposal). `epoch`
- * = { proposedAt, value } of that day, `now` = the chain's time. Returns { why, value, until } (until: when it is
- * released by itself; 0 for a rejection, which waits for the next close or an ack, and for a pool whose dispute window
- * is below the floor, which time never releases: fix review K4).
+ * VaultPools.closeHold, mirrored (fix review round 2): why a vault may not price (or trade, or size an entry at) the
+ * pool's settled day `day` now — 0: it may; 3 rejected (by the admin or the pool's guardian: the vault waits for the
+ * next close; an ack lifts it); 1 too soon (the proposal is younger than `minDisputeSecs`); 4 window (the pool's
+ * dispute window is below `minDisputeSecs`: time never releases it, an ack does); 2 moved (more than `maxMoveBps`
+ * from the reference — the previous close once trusted, else the stored one — not acked, less than `closeDelaySecs`
+ * after the proposal). `epochs` = Map day → { state, proposedAt, value } (`guardDays`), `now` = the chain's time.
+ * Returns { why, value, until } (until: when it is released by itself; 0 when time does not release it).
  */
-export function closeHold({ guard, day, epoch, disputeWindowSecs, now, maxMoveBps, closeDelaySecs, minDisputeSecs }) {
-  const v = BigInt(epoch.value);
+export function closeHold({ guard, day, epoch = null, epochs = new Map(), disputeWindowSecs, now, maxMoveBps, closeDelaySecs, minDisputeSecs }) {
+  const ep = epochs.get(day) ?? epoch;
+  const v = BigInt(ep.value);
   if (guard.rejected === day) return { why: 3, value: v, until: 0 };
-  if (disputeWindowSecs < minDisputeSecs) return { why: 1, value: v, until: 0 };
-  let until = epoch.proposedAt + minDisputeSecs;
-  if (now < until) return { why: 1, value: v, until };
-  const ref = BigInt(guard.ref);
-  if (guard.acked !== day && ref !== 0n && (v > ref ? v - ref : ref - v) * BPS > ref * BigInt(maxMoveBps)) {
-    until = epoch.proposedAt + closeDelaySecs;
+  const soon = ep.proposedAt + minDisputeSecs;
+  if (now < soon) return { why: 1, value: v, until: soon };
+  if (guard.acked === day) return { why: 0, value: v, until: 0 };
+  if (disputeWindowSecs < minDisputeSecs) return { why: 4, value: v, until: 0 };
+  const { ref } = refFor({ guard, day, epochs, windowOk: true, now, closeDelaySecs, minDisputeSecs });
+  if (ref !== 0n && (v > ref ? v - ref : ref - v) * BPS > ref * BigInt(maxMoveBps)) {
+    const until = ep.proposedAt + closeDelaySecs;
     if (now < until) return { why: 2, value: v, until };
   }
   return { why: 0, value: v, until: 0 };
+}
+/** What VaultPools.guard (syncGuard) would store as the reference at day `day`: { ref, refDay } — the day itself once
+ *  trusted and newer than the stored one, else the previous trusted close (refFor). A syncGuard is worth sending when
+ *  refDay is past the stored one (FR-C1/C2: a reference that never moves holds every later close). */
+export function guardSync({ guard, day, epochs, disputeWindowSecs, now, closeDelaySecs, minDisputeSecs }) {
+  const windowOk = disputeWindowSecs >= minDisputeSecs, refDay = Number(guard.refDay ?? 0);
+  const ep = epochs.get(day);
+  if (day > refDay && trusted(day, ep, guard, windowOk, now, closeDelaySecs, minDisputeSecs)) return { ref: BigInt(ep.value), refDay: day };
+  return refFor({ guard, day, epochs, windowOk, now, closeDelaySecs, minDisputeSecs });
 }
 /** The close a key is priced at no earlier than: its own, or the later key a request that joined it would have had. */
 export const dueOf = (key, day) => Math.max(key, Number(day?.notBefore ?? 0));

@@ -204,17 +204,21 @@ blocked by a late pool or a stuck transaction turns red and goes to Telegram.
 - The old pools: `/api/days?pool=0x8344…` still answers; the job's log says `retired and empty …` once one holds nothing.
 - A held close (the vaults' close guard: a move over 25 %, a rejection, a proposal younger than 1 h, a pool whose
   dispute window is below 1 h; evm/VAULT-SPEC.md §3b): the keeper's Telegram names the vault, the pool, the value and
-  when it releases itself (a move: 24 h after the proposal; a young proposal is not alerted, it releases within the
-  hour); a real move:
+  when it releases itself (a move: 24 h after the proposal — and the move's next close is not held again: the keeper
+  keeps each vault's reference on the pool's newest close at least a day old, `syncGuard`; a young proposal is not
+  alerted, it releases within the hour); a real move, at once:
   `EVM_CHAIN=base-sepolia node scripts/base-vault-init.mjs close ack <SYM> --vault stable|stock --admin-key $E/perp-admin.key --yes`,
   a wrong one: `close reject …` (the pool's guardian key may reject too). `/api/health` lists it under `heldCloses`.
-  A pool's dispute window below 1 h never releases by itself: its Telegram says so, and the fix is the pool's
-  `setDisputeWindow(3600)` (the pools' admin). When it is over the keeper says so ("… is no longer held").
-- A pool stuck for good: `removePool(pool)` on the stable vault (admin). Deposits are refused while it still holds
-  anything of the vault (`RecoveryPending`; withdrawals work); the keeper recovers it by itself (asks every share out,
-  claims the exits, the desk buys the stock back at a live price within the vault's bound) and says once when deposits
-  reopen. Then point the pool's treasury elsewhere (`setTreasury` on the pool: as its treasury the stable vault gets
-  fee shares there, which reopen the recovery) and drop it with `abandonPool(pool)`. The desk never buys the stock at a
+  A pool's dispute window below 1 h never releases by itself (`heldCloses` reason `window`): its Telegram says so; the
+  fix is the pool's `setDisputeWindow(3600)` (the pools' admin), and each close until then needs `close ack`. When it
+  is over the keeper says so ("… is no longer held").
+- A pool stuck for good: `removePool(pool)` on the stable vault (admin). From then on it counts zero in the vault's NAV;
+  if it still holds the vault's assets, the deposits waiting at that moment are paid back when their session is
+  priced and new deposits are refused until it is recovered (`RecoveryPending`; withdrawals work). The keeper recovers
+  it by itself (asks its position at the removal out, claims the exits, the desk buys the stock back at a live price
+  within the vault's bound) and says once when deposits reopen. Fee shares the pool pays the vault later (it is the
+  pool's treasury) are not part of the recovery and reopen nothing; point the pool's treasury elsewhere (`setTreasury`
+  on the pool) and drop it with `abandonPool(pool)` when done. The desk never buys the stock at a
   stale close: a removed pool chains.json no longer names (no live price), or a price outside the bound, is a daily
   Telegram and waits for the admin — list the pool again (as `retired`) or `abandonPool(pool)`, which writes off what
   is left and reopens deposits.
@@ -227,9 +231,10 @@ blocked by a late pool or a stuck transaction turns red and goes to Telegram.
 - Alerts (Tokyo `tg-notify.sh`, keys per kind): a run failing for 30 min, a failure inside a gap, a missed close, the
   keeper's or the desk's ETH below 0.005, an empty gap, a trade that did not fit the turnover cap (once per vault, pool
   and day), an exit claimed behind a vault's back, a transaction unmined for 3 min (replaced at its nonce by a cancel
-  within the fee cap; at the cap "needs a human", above), the stable vault's sessions waiting on a late pool (3 of its
-  4 keys open, or the oldest 12 h past its close: nobody is refused — once all 4 are open a new request joins the
-  latest key and is priced at that later close — but members wait for their prices), the wrapper's own (the keeper
+  within the fee cap; at the cap "needs a human", above), the stable vault's sessions waiting on a late or held pool (the
+  oldest 12 h past its close: nobody is refused — a request for an earlier session joins the latest open one and is
+  priced at its later close; a close prices at most 32 sessions, the next run the rest — but members wait for their
+  prices), the wrapper's own (the keeper
   killed by its timeout, an exit other than 0/1, or an exit 1 the keeper did not record: once per cause, the keeper's
   own failures are its own "failing for 30 min"), a held close (with the `close ack|reject` command; a pool's dispute
   window below 1 h with its fix), a removed pool being recovered (deposits refused), recovered (once), or its stock

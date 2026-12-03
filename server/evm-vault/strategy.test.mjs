@@ -72,16 +72,37 @@ test("settings: the Solana keeper's names and defaults, ETH instead of SOL, the 
   assert.ok(parseConfig({ EVM_CHAIN: "base-sepolia" }).errors.some((e) => /CLUSTER=\(unset\)/.test(e)), "an unset CLUSTER would label Base alerts as devnet");
 });
 
-test("the close guard, mirrored (VaultPools.closeHold): rejected, too soon, moved until acked or the delay, else priced", () => {
-  const base = { day: 7, epoch: { proposedAt: 1000, value: 13_000_000_000n }, disputeWindowSecs: 21_600, maxMoveBps: 2500, closeDelaySecs: 86_400, minDisputeSecs: 3600 };
-  const g = (o = {}) => ({ ref: 10_000_000_000n, acked: 0, rejected: 0, enterDay: 0, exitDay: 0, ...o });
+test("the close guard, mirrored (VaultPools.closeHold): rejected, too soon, window, moved until acked or the delay, else priced", () => {
+  const base = { day: 7, epoch: { state: 3, proposedAt: 1000, value: 13_000_000_000n }, disputeWindowSecs: 21_600, maxMoveBps: 2500, closeDelaySecs: 86_400, minDisputeSecs: 3600 };
+  const g = (o = {}) => ({ ref: 10_000_000_000n, refDay: 5, acked: 0, rejected: 0, enterDay: 0, ...o });
   assert.deepEqual(K.closeHold({ ...base, guard: g({ rejected: 7 }), now: 99_999 }), { why: 3, value: 13_000_000_000n, until: 0 });
-  assert.equal(K.closeHold({ ...base, guard: g(), now: 1000 + 3599 }).why, 1, "a proposal younger than the floor");
-  assert.deepEqual(K.closeHold({ ...base, guard: g(), disputeWindowSecs: 60, now: 50_000 }), { why: 1, value: 13_000_000_000n, until: 0 }, "a pool whose dispute window is under the floor: never released by time, no release time in the past (fix review K4)");
+  assert.deepEqual(K.closeHold({ ...base, guard: g(), now: 1000 + 3599 }), { why: 1, value: 13_000_000_000n, until: 4600 }, "a proposal younger than the floor");
+  assert.deepEqual(K.closeHold({ ...base, guard: g(), disputeWindowSecs: 60, now: 50_000 }), { why: 4, value: 13_000_000_000n, until: 0 }, "a pool whose dispute window is under the floor: its own reason, never released by time (fix review K4)");
+  assert.equal(K.closeHold({ ...base, guard: g({ acked: 7 }), disputeWindowSecs: 60, now: 50_000 }).why, 0, "an ack releases it");
   assert.deepEqual(K.closeHold({ ...base, guard: g(), now: 5000 }), { why: 2, value: 13_000_000_000n, until: 87_400 }, "+30 % from the reference: held for a day");
   assert.equal(K.closeHold({ ...base, guard: g(), now: 87_400 }).why, 0, "priced after the delay");
   assert.equal(K.closeHold({ ...base, guard: g({ acked: 7 }), now: 5000 }).why, 0, "or once acked");
   assert.equal(K.closeHold({ ...base, guard: g({ ref: 12_000_000_000n }), now: 5000 }).why, 0, "within 25 %");
   assert.equal(K.closeHold({ ...base, guard: g({ ref: 0n }), now: 5000 }).why, 0, "no reference yet");
-  assert.equal(K.dueOf(5, { notBefore: 9 }), 9); assert.equal(K.dueOf(5, { notBefore: 0 }), 5);
+  // a sustained move (FR-C1): the previous close, once trusted (a day old), is the reference — the next close at the
+  // new level is not held again; while it is not trusted yet the stored reference stands
+  const epochs = new Map([[6, { state: 3, proposedAt: -90_000, value: 12_900_000_000n }], [7, base.epoch]]);
+  assert.equal(K.closeHold({ ...base, epochs, guard: g(), now: 5000 }).why, 0, "day 6 at the new level, trusted: day 7 is no move");
+  const young = new Map([[6, { state: 3, proposedAt: -1000, value: 12_900_000_000n }], [7, base.epoch]]);
+  assert.equal(K.closeHold({ ...base, epochs: young, guard: g(), now: 5000 }).why, 2, "day 6 not trusted yet: the stored reference");
+  const skipped = new Map([[6, { state: 4, proposedAt: 0, value: 0n }], [5, { state: 3, proposedAt: -90_000, value: 12_950_000_000n }], [7, base.epoch]]);
+  assert.equal(K.closeHold({ ...base, epochs: skipped, guard: g({ refDay: 4 }), now: 5000 }).why, 0, "over a skipped day");
+  assert.equal(K.dueOf(5, {}), 5, "a key is due at its own close (requests join the latest key)");
+});
+
+test("guardSync: what syncGuard would store — the newest trusted close, past the stored one (FR-C1/C2)", () => {
+  const g = { ref: 10_000_000_000n, refDay: 5, acked: 0, rejected: 0, enterDay: 0 };
+  const args = { guard: g, day: 7, disputeWindowSecs: 21_600, closeDelaySecs: 86_400, minDisputeSecs: 3600 };
+  const epochs = new Map([[6, { state: 3, proposedAt: 0, value: 12_900_000_000n }], [7, { state: 3, proposedAt: 50_000, value: 13_000_000_000n }]]);
+  assert.deepEqual(K.guardSync({ ...args, epochs, now: 90_000 }), { ref: 12_900_000_000n, refDay: 6 }, "day 6 is a day old: it becomes the reference");
+  assert.deepEqual(K.guardSync({ ...args, epochs, now: 140_000 }), { ref: 13_000_000_000n, refDay: 7 }, "then day 7 itself");
+  assert.deepEqual(K.guardSync({ ...args, epochs, now: 1000 }), { ref: 10_000_000_000n, refDay: 5 }, "nothing trusted yet: unchanged");
+  assert.deepEqual(K.guardSync({ ...args, epochs, now: 140_000, disputeWindowSecs: 60 }), { ref: 10_000_000_000n, refDay: 5 }, "a window under the floor trusts nothing by time");
+  assert.deepEqual(K.guardSync({ ...args, epochs, now: 140_000, guard: { ...g, rejected: 7 } }), { ref: 12_900_000_000n, refDay: 6 }, "never a rejected close");
+  assert.deepEqual(K.guardDays(g, 7), [7, 6]); assert.deepEqual(K.guardDays({ ...g, refDay: 7 }, 7), [7], "the day itself, always");
 });

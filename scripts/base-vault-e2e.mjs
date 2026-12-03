@@ -113,7 +113,8 @@ async function main() {
     await tx(A.admin, token[sym], art.abi, "setMintCap", [10_000n * ONE]);
   }
   // ---------------------------------------------------------------- the fake calendar (session i closes at T0 + 6 h × i)
-  const closes = { NVDA: [100, 101, 102, 101.5, 102.5, 103, 103.5, 104], TSLA: [200, 202, 201, 203, 204, 205, 204, 206], META: [300, 297, 300, 303, 300, 302, 301, 303] };
+  // day 8: META +32 %, and it stays there on day 9 (a lasting move: fix review FR-C1)
+  const closes = { NVDA: [100, 101, 102, 101.5, 102.5, 103, 103.5, 104, 104.5], TSLA: [200, 202, 201, 203, 204, 205, 204, 206, 207], META: [300, 297, 300, 303, 300, 302, 301, 400, 402] };
   const dateOf = (i) => new Date(Date.parse("2030-01-01T12:00:00Z") + i * 864e5).toISOString().slice(0, 10);
   fs.writeFileSync(fakeFile, JSON.stringify({ start: T0, daySecs: DAY, base: "2030-01-01", closes: Object.fromEntries(Object.entries(closes).map(([s, xs]) => [s, Object.fromEntries(xs.map((x, k) => [dateOf(k + 1), x]))])) }));
   const C = (i) => T0 + i * DAY;
@@ -360,28 +361,64 @@ async function main() {
   check("once TSLA settles day 6 the stable vault prices carol's session", (await read(STABLE, stableAbi, "day", [BigInt(C(6))])).priced && /priced session/.test(k6.text), k6.text.slice(-500));
 
   // ---------------------------------------------------------------- day 7: the admin removes NVDA from the stable vault
+  // alice's $50 waits for the C(7) session when NVDA is removed: it is paid back at that close (refundThrough), never
+  // priced against the write-off
+  await member(A.alice, STABLE, stableAbi, 50n * USD);
   await tx(A.poolAdmin, STABLE, stableAbi, "removePool", [pools.NVDA.pool]);
+  const refundThrough = await read(STABLE, stableAbi, "refundThrough");
   const nvdaShares = await read(pools.NVDA.pool, perpAbi, "sharesOf", [STABLE, 1]);
   check("removePool: deposits into the stable vault are refused while NVDA still holds its hedge shares (RecoveryPending)", nvdaShares > 0n && (await read(STABLE, stableAbi, "recoveryPending")) === true &&
     (await refused(A.carol, STABLE, stableAbi, "deposit", [1_000_000n, 0n])) === "RecoveryPending", `${nvdaShares} shares`);
   let k7 = keeper(); restock();
   check("the keeper recovers the removed pool: asks every share out (the desk sending the keeper's HedgeExit) and says deposits are refused meanwhile",
-    (await read(STABLE, stableAbi, "exits", [pools.NVDA.pool])).length === 1 && /asked to exit all its \d+ shares of the removed pool/.test(k7.text) && keeperAlerts().some((a) => /deposits into the stable vault are refused/.test(a.title)), k7.text.split("\n").filter((l) => /removed|NVDA/.test(l)).slice(-4).join(" | ").slice(0, 600));
+    (await read(STABLE, stableAbi, "exits", [pools.NVDA.pool])).length === 1 && /asked to exit its \d+ shares of the removed pool/.test(k7.text) && keeperAlerts().some((a) => /deposits into the stable vault are refused/.test(a.title)), k7.text.split("\n").filter((l) => /removed|NVDA/.test(l)).slice(-4).join(" | ").slice(0, 600));
   const d7 = await settleDay(7);
   k7 = keeper(); restock();
   await tx(A.carol, USDC, mockAbi, "mint", [A.carol.address, USD]); await tx(A.carol, USDC, mockAbi, "approve", [STABLE, USD]);
   check("after the close: its exit claimed, its stock sold back to USDC by the desk; nothing left, deposits reopen", (await read(STABLE, stableAbi, "recoveryPending")) === false && (await read(STABLE, stableAbi, "stockHeld", [pools.NVDA.pool])) === 0n &&
-    /recovered: nothing of the vault is left in NVDA/.test(d7.k.text + k7.text) && (await refused(A.carol, STABLE, stableAbi, "deposit", [1_000_000n, 0n])) === "accepted", (d7.k.text + k7.text).split("\n").filter((l) => /NVDA|removed/.test(l)).slice(-6).join(" | ").slice(0, 700));
+    /recovered: nothing of the vault's own assets is left in NVDA/.test(d7.k.text + k7.text) && (await refused(A.carol, STABLE, stableAbi, "deposit", [1_000_000n, 0n])) === "accepted", (d7.k.text + k7.text).split("\n").filter((l) => /NVDA|removed/.test(l)).slice(-6).join(" | ").slice(0, 700));
+  const aliceBefore = await read(USDC, mockAbi, "balanceOf", [A.alice.address]);
+  const aliceClaim = await refused(A.alice, STABLE, stableAbi, "claim", [A.alice.address]);
+  const refundDay = await read(STABLE, stableAbi, "day", [refundThrough]);
+  check("the deposit waiting at the removal is paid back at its session's close (refunded, no shares), and alice claims her $50",
+    refundThrough >= BigInt(C(7)) && refundDay.priced && refundDay.refunded === 50n * USD && aliceClaim === "accepted" && (await read(USDC, mockAbi, "balanceOf", [A.alice.address])) - aliceBefore === 50n * USD,
+    `refundThrough ${refundThrough}, refunded ${refundDay.refunded}, claim ${aliceClaim}`);
   k7 = keeper();
   const rec = keeperAlerts().filter((a) => /removed pool NVDA is recovered/.test(a.title));
   check("the recovery is told once (not every run), with what is left to do: the pool's treasury elsewhere, then abandonPool (fix review K6)", rec.length === 1 && /setTreasury/.test(rec[0].body) && /abandonPool/.test(rec[0].body), JSON.stringify(rec.map((a) => a.body)).slice(0, 600));
   const h7 = await (async () => { for (let i = 0; i < 40; i++) { const x = (await api("/api/health")).body; if (x?.ok) return x; await sleep(250); } return (await api("/api/health")).body; })();
   check("health is ok again: nothing held, no session waiting, no recovery pending", h7.ok === true && !h7.vaultKeeper[0].heldCloses.length && !h7.vaultKeeper[0].recoveryPending, JSON.stringify(h7.vaultKeeper?.[0]).slice(0, 500));
 
+  // ---------------------------------------------------------------- days 8 and 9: META +32 % and it stays there; fees in the removed pool
+  // (fix review FR-C1/C2/C3) — the close delay as one trading day, as on Base (24 h for a close a day; a day is 6 h here)
+  for (const [v, abi] of [[STABLE, stableAbi], [sv("META"), stockAbi]]) await tx(A.poolAdmin, v, abi, "configure", [10n, BigInt(DAY)]);
+  await member(A.carol, STABLE, stableAbi, 100n * USD);
+  await member(A.bob, sv("META"), stockAbi, 100n * USD);
+  await enter(A.longA, "NVDA", "long2x", 10);   // an entry fee in the removed pool: fee shares for its treasury, the stable vault
+  alertsMark = keeperAlerts().length;
+  const d8 = await settleDay(8);
+  const held8 = keeperAlerts().slice(alertsMark).filter((a) => /close of day 8 is held \(moved\)/.test(a.title));
+  check("day 8: META +32 % is held (moved) in the stock vault and the stable vault: neither prices at it; TSLA's day 8 goes on",
+    held8.some((a) => /the stock vault/.test(a.title)) && !(await read(sv("META"), stockAbi, "day", [8n])).priced && !(await read(STABLE, stableAbi, "day", [BigInt(C(8))])).priced && /sessions wait: META/.test(d8.k.text),
+    `${keeperAlerts().slice(alertsMark).map((a) => a.title).join(" | ").slice(0, 500)} || ${d8.k.text.split("\n").filter((l) => /META|stable/.test(l)).slice(-4).join(" | ").slice(0, 500)}`);
+  const nvdaFees = await read(pools.NVDA.pool, perpAbi, "sharesOf", [STABLE, 1]);
+  await tx(A.alice, USDC, mockAbi, "mint", [A.alice.address, USD]); await tx(A.alice, USDC, mockAbi, "approve", [STABLE, USD]);
+  check("fees in the removed pool: the stable vault (its treasury) gets fee shares there, and they reopen nothing — no recovery pending, deposits taken, the keeper asks no exit",
+    nvdaFees > 0n && (await read(STABLE, stableAbi, "recoveryPending")) === false && (await refused(A.alice, STABLE, stableAbi, "deposit", [USD, 0n])) === "accepted" &&
+    (await read(STABLE, stableAbi, "exits", [pools.NVDA.pool])).length === 0 && !/removed pool[^\n]*asked to exit|asked to exit[^\n]*removed pool/.test(d8.k.text), `${nvdaFees} fee shares`);
+  alertsMark = keeperAlerts().length;
+  const d9 = await settleDay(9);
+  const g9 = await read(sv("META"), stockAbi, "guard", [pools.META.pool]);
+  check("day 9, at the new level: day 8's close is a day old (trusted), so it is the reference — META is priced again in both vaults, day 9 is not held, the keeper says so",
+    (await read(sv("META"), stockAbi, "day", [8n])).priced && (await read(STABLE, stableAbi, "day", [BigInt(C(8))])).priced && !keeperAlerts().slice(alertsMark).some((a) => /close of day 9 is held/.test(a.title)) &&
+    keeperAlerts().some((a) => /the stock vault's close of META is no longer held/.test(a.title) && /a later close|acked, or released by itself/.test(a.body)) && Number(g9.refDay) >= 8,
+    `guard ${g9.ref}/${g9.refDay} || ${d9.k.text.split("\n").filter((l) => /META|stable|guard/.test(l)).slice(-6).join(" | ").slice(0, 700)}`);
+  check("the keeper keeps each vault's close guard on the pool's newest trusted close (syncGuard)", /close guard: the reference follows the pool to day \d+'s close/.test(d8.k.text + d9.k.text), (d8.k.text + d9.k.text).split("\n").filter((l) => /guard/.test(l)).slice(-4).join(" | ").slice(0, 500));
+
   // ---------------------------------------------------------------- the keeper's own record
   const klog = fs.readFileSync(path.join(DIR, "keeper.log"), "utf8");
   // the alerts this scenario called for: a held close, the removed pool's recovery and its end, a trade over the cap
-  const bad = keeperAlerts().filter((a) => !/does not fit the day's limit|close of day 6 is held|close of META is no longer held|deposits into the stable vault are refused|removed pool NVDA is recovered/.test(a.title));
+  const bad = keeperAlerts().filter((a) => !/does not fit the day's limit|close of day 6 is held|close of day 8 is held \(moved\)|close of META is no longer held|deposits into the stable vault are refused|removed pool NVDA is recovered/.test(a.title));
   check("the keeper raised no other alert (no failure, no missed gap, no stale publish, nothing stuck)", bad.length === 0, bad.map((a) => a.title).join(" | ").slice(0, 600));
   check("no keeper run failed", !/FAILED/.test(klog), klog.split("\n").filter((l) => /FAILED/.test(l)).slice(0, 3).join(" | "));
 }

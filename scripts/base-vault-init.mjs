@@ -29,7 +29,8 @@
 //           users: their exit fees become new treasury shares (deploy/base-vault.md)
 //   close ack|reject SYM --vault stable|stock --admin-key F [--yes]
 //           a close the vaults' guard holds (evm/VAULT-SPEC.md §3b; the keeper's alert names it): `ack` = the admin prices
-//           it anyway (a real move over 25 %), `reject` = never at this close (the admin, or the pool's guardian's key)
+//           it anyway (a real move over 25 %, or a pool whose dispute window is below the floor), `reject` = never at this
+//           close (the admin, or the pool's guardian's key)
 //   unstick --key F --nonce N --max-fee-gwei G [--yes]
 //           a transaction of that key stuck unmined at nonce N, which the keeper no longer outbids (its alert "a stuck
 //           transaction needs a human"): replaced by a 0-ETH transfer to the key itself at N, G gwei a gas (tip
@@ -256,9 +257,11 @@ if (cmd === "setup") {
   const me = keyOf("admin-key"), pool = VAULT_POOLS.find((p) => p.symbol === sym) ?? POOLS.find((p) => p.symbol === sym && !p.retired);
   if (!pool) { say(`no live pool ${sym} in chains.json ${CHAIN_KEY}`); process.exit(2); }
   const vault = which === "stable" ? STABLE_VAULT : pool.stockVault, abi = which === "stable" ? stableVaultAbi : stockVaultAbi;
-  const [ls, g] = await Promise.all([publicClient.readContract({ address: pool.address, abi: perpAbi, functionName: "lastSettled" }), read(vault, abi, "guard", [pool.address])]);
+  // the close the vault acks or rejects: the pool's last settled day, skips after it or not (the contract's)
+  const [last, skips, g] = await Promise.all([publicClient.readContract({ address: pool.address, abi: perpAbi, functionName: "lastSettled" }), publicClient.readContract({ address: pool.address, abi: perpAbi, functionName: "skipRun" }), read(vault, abi, "guard", [pool.address])]);
+  const ls = last - skips;
   const e = await publicClient.readContract({ address: pool.address, abi: perpAbi, functionName: "epochs", args: [ls] });
-  say(`${which} vault ${vault}, pool ${sym} ${pool.address}: day ${ls} settled at ${Number(e[3]) / 1e8} (proposed ${new Date(Number(e[2]) * 1000).toISOString()}); the vault's reference ${Number(g.ref) / 1e8}, acked day ${g.acked}, rejected day ${g.rejected}`);
+  say(`${which} vault ${vault}, pool ${sym} ${pool.address}: day ${ls} settled at ${Number(e[3]) / 1e8} (proposed ${new Date(Number(e[2]) * 1000).toISOString()}); the vault's reference ${Number(g.ref) / 1e8} (day ${g.refDay}), acked day ${g.acked}, rejected day ${g.rejected}`);
   await step(`${action === "ack" ? "ackClose: price" : "rejectClose: never price"} day ${ls}'s close in the ${which} vault`, async () => (action === "ack" ? g.acked === ls && g.rejected !== ls : g.rejected === ls),
     () => send(me, vault, abi, action === "ack" ? "ackClose" : "rejectClose", which === "stable" ? [pool.address] : []));
 } else if (cmd === "seed") {

@@ -83,13 +83,14 @@ export async function filledOn(day, epoch) {
 // ---------------------------------------------------------------- the vaults
 const COMMON = ["admin", "keeper", "desk", "paused", "tradeBoundBps", "exposureSlackBps", "turnoverBps", "totalShares", "queuedShares", "pendingUsdc", "pendingStock", "owedUsdc",
   "usdcLedger", "lastNav", "lastPricedKey", "flowLeft", "turnoverKey", "turnoverUsed", "usdcHeld", "ownUsdc", "navNow", "turnoverRoom", "openKeys", "usdcDecimals",
-  "maxMoveBps", "closeDelaySecs", "minDisputeSecs"];
-const N = new Set(["tradeBoundBps", "exposureSlackBps", "turnoverBps", "usdcDecimals", "maxMoveBps", "closeDelaySecs", "minDisputeSecs"]);
-// notBefore: a key a later request joined is priced no earlier than that request's own key (evm/VAULT-SPEC.md §3)
-const normDay = (d) => ({ depUsdc: d.depUsdc, depStock: d.depStock, redShares: d.redShares, priced: d.priced, value: d.value, depUsd: d.depUsd, sharesOut: d.sharesOut, usdcOut: d.usdcOut, nav: d.nav, navHi: d.navHi, totalShares: d.totalShares, pricedAt: d.pricedAt, notBefore: Number(d.notBefore ?? 0) });
-/** The close guard's state of a vault in one pool (§3b): its reference value, the pool day acked / rejected, the perp
- *  days of the keeper's last entry / exit there (once a day each). */
-const normGuard = (g) => ({ ref: g.ref, acked: Number(g.acked), rejected: Number(g.rejected), enterDay: Number(g.enterDay), exitDay: Number(g.exitDay) });
+  "maxMoveBps", "closeDelaySecs", "minDisputeSecs", "refundThrough"];
+const N = new Set(["tradeBoundBps", "exposureSlackBps", "turnoverBps", "usdcDecimals", "maxMoveBps", "closeDelaySecs", "minDisputeSecs", "refundThrough"]);
+// a request for an earlier key joins the latest open key and is priced at its close (evm/VAULT-SPEC.md §3); `refunded`:
+// the deposits of a key up to refundThrough (open when a pool holding the vault's assets was removed) are paid back
+const normDay = (d) => ({ depUsdc: d.depUsdc, depStock: d.depStock, redShares: d.redShares, priced: d.priced, value: d.value, depUsd: d.depUsd, sharesOut: d.sharesOut, usdcOut: d.usdcOut, nav: d.nav, navHi: d.navHi, totalShares: d.totalShares, pricedAt: d.pricedAt, refunded: d.refunded ?? 0n });
+/** The close guard's state of a vault in one pool (§3b): its reference value and the pool day it is from, the pool day
+ *  acked / rejected, the perp day of the keeper's last entry there (once a day; exits are not limited). */
+const normGuard = (g) => ({ ref: g.ref, refDay: Number(g.refDay ?? 0), acked: Number(g.acked), rejected: Number(g.rejected), enterDay: Number(g.enterDay) });
 const normExit = (x) => ({ day: Number(x.day), red: x.red, redGen: Number(x.redGen), exempt: x.exempt });
 const normPos = (p) => ({ tokLo: p.tokLo, tokHi: p.tokHi, unfilled: p.unfilled });
 async function common(address, abi, label) {
@@ -117,13 +118,15 @@ export async function readStableVault(address = STABLE_VAULT) {
   const pools = await Promise.all(infos.map(async (pi) => {
     const [position, exits, stockHeld, dec, guard] = await all("stable pool", [() => read(address, stableVaultAbi, "position", [pi.perp]), () => read(address, stableVaultAbi, "exits", [pi.perp]),
       () => read(address, stableVaultAbi, "stockHeld", [pi.perp]), () => read(pi.stock, tokenAbi, "decimals"), () => read(address, stableVaultAbi, "guard", [pi.perp])]);
+    // a removed pool's recovery target: its hedge shares at the removal still to exit (fee shares paid later are not
+    // part of it), and whether entries unfilled then count in once they fill
     return { perp: pi.perp, stock: pi.stock, tier: Number(pi.tier), removed: pi.removed, abandoned: pi.abandoned, valueScale: pi.valueScale, stockDecimals: Number(dec), stockLedger: pi.stockLedger,
-      stockHeld, position: normPos(position), exits: exits.map(normExit), guard: normGuard(guard) };
+      recoverShares: pi.recoverShares ?? 0n, fillPending: !!pi.fillPending, stockHeld, position: normPos(position), exits: exits.map(normExit), guard: normGuard(guard) };
   }));
   const ZERO = "0x0000000000000000000000000000000000000000";
   return { ...v, kind: STABLE, pools, commonClose: { ok: cc[0], S: Number(cc[1]) }, memberLead: Number(memberLead),
-    // what holds its sessions up (why: 1–3 that pool's close is held by the guard, 4 its last day is not a settlement,
-    // 5 it is behind the others), and whether a removed pool still holds anything (deposits refused meanwhile)
+    // what holds its sessions up (why: 1–4 that pool's close is held by the guard, 5 its last day is not a settlement,
+    // 6 it is behind the others), and whether a removed pool is still being recovered (deposits refused meanwhile)
     waiting: { sessions: Number(waiting[0]), pool: waiting[1] === ZERO ? null : waiting[1], why: Number(waiting[2]) }, recoveryPending };
 }
 /** The member record of `who` in a vault, as stored (pending fields as of the last booking). */
