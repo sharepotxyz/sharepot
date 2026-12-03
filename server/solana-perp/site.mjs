@@ -106,10 +106,19 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function syncSource(address, cursorFile, parse, seen, store, maxTx = Infinity) {
   const P = new PublicKey(address);
   const until = fs.existsSync(cursorFile) ? fs.readFileSync(cursorFile, "utf8").trim() || undefined : undefined;
-  // newest first, page by page back to the last one indexed
+  // newest first, page by page back to the last one indexed. A cursor the RPC no longer knows (history pruned, or an
+  // RPC with a shorter one) would stall the index for good: then it pages back to the newest transaction already in it
   const sigs = []; let before;
-  for (let page = 0; page < 50; page++) {
-    const got = await conn.getSignaturesForAddress(P, { until, before, limit: 1000 }, "confirmed");
+  let known = null;   // the transactions already indexed, once the cursor is lost
+  for (let page = 0, lost = false; page < 50; page++) {
+    let got;
+    try { got = await conn.getSignaturesForAddress(P, { until: lost ? undefined : until, before, limit: 1000 }, "confirmed"); }
+    catch (e) {
+      if (!until || lost || !/not found/i.test(String(e?.message ?? e))) throw e;
+      log(`index cursor of ${address.slice(0, 8)}… is gone from the RPC's history: paging back to the newest transaction already indexed`);
+      lost = true; page--; known = new Set([...seen].map((k) => k.slice(0, k.lastIndexOf(":")))); continue;
+    }
+    if (lost) { const i = got.findIndex((x) => known.has(x.signature)); if (i >= 0) { sigs.push(...got.slice(0, i)); break; } }
     sigs.push(...got);
     if (got.length < 1000) break;
     before = got[got.length - 1].signature;
