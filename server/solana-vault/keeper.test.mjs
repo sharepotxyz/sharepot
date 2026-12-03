@@ -304,3 +304,28 @@ test("R-13: a send its step abandoned stays on record; the next run looks it up 
   R.io.send = async (ixs) => { sent.push(ixs); return `sig${sent.length}`; };
   R.runState.inflight = null;
 });
+
+test("round 2: the stable vault's hedge exit is signed by the desk too (the keeper alone cannot unhedge it); the stock vault's is not", async () => {
+  const idl = JSON.parse(fs.readFileSync(new URL("../../idl/sharepot_vault.json", import.meta.url), "utf8"));
+  const disc = Buffer.from(idl.instructions.find((i) => i.name === "perp_exit").discriminator);
+  const deskKp = Keypair.generate(), deskObj = { kp: deskKp, publicKey: deskKp.publicKey, usdc: Keypair.generate().publicKey, stock: Keypair.generate().publicKey };
+  const stable = vaultOf(0), stock = vaultOf(1), now = 1_900_000_000;
+  const st = { lastValue: 100n * T8, lastSettled: 6, hedgeTier: 2, tiers: [0, 1, 2, 3, 4].map((i) => ({ c: 1, isLong: i < 2, gen: 0, held: tok(100), shares: tok(100) * 10n })) };
+  const P = { st, cur: { day: 7, cutoff: now + 600 }, order: [0, 1], desk: null,
+    dec: [{ action: "exit", target: 0n, amount: tok(10), reason: "" }, { action: "exit", target: 0n, amount: tok(4), reason: "" }],
+    hs: [{ base: tok(10), reqIn: 0n, reqOutShares: 0n, heldShares: tok(10) * 10n }, { base: tok(4), reqIn: 0n, reqOutShares: 0n, heldShares: tok(4) * 10n }],
+    fin: [{ floor: 0n, blocked: null }, { floor: 0n, blocked: null }] };
+  const S = { now, failed: [], vaults: [withBooks({ kind: 0, v: stable, auth: VC.authAddr(stable.address), pos: { entries: [], exits: [] }, stock: 0n, usdc: 0n }), withBooks({ kind: 1, v: stock, auth: VC.authAddr(stock.address), pos: { entries: [], exits: [] }, stock: 0n, usdc: 0n })] };
+  const signed = [];
+  R.io.send = async (ixs, signers) => { sent.push(ixs); signed.push(signers.map((k) => k.publicKey.toBase58())); return `sig${sent.length}`; };
+  sent.length = 0;
+  const r = await R.act(pool, S, P, keeper, deskObj);
+  assert.equal(sent.length, 2, r.did.join(" | "));
+  const exitOf = (ixs) => ixs.find((x) => x.data.subarray(0, 8).equals(disc));
+  const se = exitOf(sent[0]), ke = exitOf(sent[1]);
+  assert.ok(se.keys.some((k) => k.pubkey.equals(deskKp.publicKey) && k.isSigner), "the stable vault's exit names the desk as a signer");
+  assert.ok(signed[0].includes(deskKp.publicKey.toBase58()));
+  assert.ok(!ke.keys.some((k) => k.pubkey.equals(deskKp.publicKey)), "the stock vault's exit has no desk");
+  assert.deepEqual(signed[1], [keeper.publicKey.toBase58()]);
+  R.io.send = async (ixs) => { sent.push(ixs); return `sig${sent.length}`; };
+});

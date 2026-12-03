@@ -50,8 +50,9 @@ export function normVault(a, address) {
     paused: a.paused, capUsd: big(a.capUsd), totalShares: big(a.totalShares), queuedShares: big(a.queuedShares), pendingUsdc: big(a.pendingUsdc), pendingStock: big(a.pendingStock),
     owedUsdc: big(a.owedUsdc), openDays: a.openDays.slice(0, a.nOpen).map(num), lastNav: big(a.lastNav), lastPricedDay: num(a.lastPricedDay), lastValue: big(a.lastValue),
     stockLedger: big(a.stockLedger), pexits: a.pexits.slice(0, a.nPexits).map((x) => ({ day: num(x.day), red: big(x.red), redGen: x.redGen, exempt: x.exempt })),
-    // appended 2026-12-03 (audit fixes): the USDC books and the desk-trade turnover cap (SPEC.md, Deviations 9 / 14)
-    usdcLedger: big(a.usdcLedger ?? 0), turnoverBps: Number(a.turnoverBps ?? 0), turnoverDay: num(a.turnoverDay ?? 0), turnoverUsed: big(a.turnoverUsed ?? 0), lastFlowUsd: big(a.lastFlowUsd ?? 0),
+    // appended 2026-12-03 (audit fixes): the USDC books and the desk-trade turnover cap (SPEC.md, Deviations 9 / 14):
+    // turnover_used = what the daily part gave since turnover_day; flow_left = the allowance carried from priced deposits
+    usdcLedger: big(a.usdcLedger ?? 0), turnoverBps: Number(a.turnoverBps ?? 0), turnoverDay: num(a.turnoverDay ?? 0), turnoverUsed: big(a.turnoverUsed ?? 0), flowLeft: big(a.flowLeft ?? 0),
   };
 }
 /** The vault's books (SPEC.md): what its accounts hold that it can explain — min(ledger, balance); gifts sent straight
@@ -107,7 +108,8 @@ export async function vaultIxs(pool, v) {
       .remainingAccounts(openDays.map((d) => meta(vdayAddr(V, d), true))).instruction(),
     perpEnter: (keeper, day, amount, bookDays = []) => vprogram.methods.perpEnter(new BN(amount.toString())).accountsPartial({ vault: V, keeper, authority: auth, perpPool: P, day: dayPda(P, day), position, perpVault, stockMint: base.stockMint,
       stockAccount: base.stockAccount, usdcAccount: base.usdcAccount, stockTokenProgram: stockTp, systemProgram: SystemProgram.programId, perpProgram: perpProgramId }).remainingAccounts(days(bookDays)).instruction(),
-    perpExit: (keeper, day, shares, bookDays = []) => vprogram.methods.perpExit(new BN(shares.toString())).accountsPartial({ vault: V, keeper, authority: auth, perpPool: P, day: dayPda(P, day), position, perpProgram: perpProgramId })
+    /** `desk` signs too for the stable vault (it cannot be taken out of its hedge by the keeper alone); null for the stock vault. */
+    perpExit: (keeper, day, shares, bookDays = [], desk = null) => vprogram.methods.perpExit(new BN(shares.toString())).accountsPartial({ vault: V, keeper, desk, authority: auth, perpPool: P, day: dayPda(P, day), position, perpProgram: perpProgramId })
       .remainingAccounts(days(bookDays)).instruction(),
     /** The admin's only (emergencies); the keeper never cancels (audit F-D). */
     perpCancel: (admin, day, amount) => vprogram.methods.perpCancel(new BN(amount.toString())).accountsPartial({ vault: V, admin, authority: auth, perpPool: P, day: dayPda(P, day), position, perpVault, stockMint: base.stockMint,
@@ -124,7 +126,10 @@ export async function vaultIxs(pool, v) {
     resolveExit: (dayNo, settledDay) => vprogram.methods.resolveExit(new BN(dayNo)).accountsPartial({ vault: V, authority: auth, position, settledDay: dayPda(P, settledDay), stockAccount: base.stockAccount }).instruction(),
     /** Moves the whole balance of another token account of the Authority (`from`, of `mint`) into the vault's own. */
     sweep: (mint, from) => { const usdc = pk(mint).equals(base.usdcMint); return vprogram.methods.sweep().accountsPartial({ vault: V, authority: auth, mint: pk(mint), from: pk(from), to: usdc ? base.usdcAccount : base.stockAccount, tokenProgram: usdc ? usdcTp : stockTp }).instruction(); },
-    trade: (keeper, desk, buyStock, amountIn, amountOut, deskUsdc, deskStock) => vprogram.methods.trade(buyStock, new BN(amountIn.toString()), new BN(amountOut.toString())).accountsPartial({ vault: V, keeper, desk, perpPool: P, authority: auth,
+    trade: (keeper, desk, buyStock, amountIn, amountOut, deskUsdc, deskStock) => vprogram.methods.trade(buyStock, new BN(amountIn.toString()), new BN(amountOut.toString())).accountsPartial({ vault: V, keeper, desk, perpPool: P, authority: auth, position,
+      usdcMint: base.usdcMint, stockMint: base.stockMint, usdcAccount: base.usdcAccount, stockAccount: base.stockAccount, deskUsdc, deskStock, usdcTokenProgram: usdcTp, stockTokenProgram: stockTp }).instruction(),
+    /** Stable vault: the desk alone buys `amountIn` of its loose stock for `amountOut` USDC (so a keeper cannot keep it unhedged). */
+    deskSell: (desk, amountIn, amountOut, deskUsdc, deskStock) => vprogram.methods.deskSell(new BN(amountIn.toString()), new BN(amountOut.toString())).accountsPartial({ vault: V, desk, perpPool: P, authority: auth, position,
       usdcMint: base.usdcMint, stockMint: base.stockMint, usdcAccount: base.usdcAccount, stockAccount: base.stockAccount, deskUsdc, deskStock, usdcTokenProgram: usdcTp, stockTokenProgram: stockTp }).instruction(),
     // members (scripts, bots, tests): `book` = priced VaultDays of the member's pending requests
     deposit: (user, day, usdcAmount, stockAmount, book = []) => vprogram.methods.deposit(new BN(usdcAmount.toString()), new BN(stockAmount.toString())).accountsPartial({ vault: V, perpPool: P, day: dayPda(P, day), vday: vdayAddr(V, day), member: memberAddr(V, user),

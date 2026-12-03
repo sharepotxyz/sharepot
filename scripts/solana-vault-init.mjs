@@ -7,7 +7,7 @@
 //   SOLANA_PERP_NET=devnet CLUSTER_RPC=<url> node scripts/solana-vault-init.mjs setup --admin <pool admin key> \
 //        --keeper <pubkey>|--keeper-key <file> --desk <pubkey>|--desk-key <file> --faucet-key <faucet key> \
 //        [--symbol SPY] [--usdc-mint <address>] [--user-lead 1200] [--value-scale 100000000] [--desk-usdc 1000000] \
-//        [--desk-stock 1000] [--keeper-sol 1] [--yes]
+//        [--desk-stock 1000] [--keeper-sol 1] [--stable-turnover 10000] [--stock-turnover <bps>] [--yes]
 //   SOLANA_PERP_NET=devnet CLUSTER_RPC=<url> node scripts/solana-vault-init.mjs retire-seed --treasury-key <old treasury key> [--symbol SPY] [--yes]
 //   SOLANA_PERP_NET=devnet CLUSTER_RPC=<url> node scripts/solana-vault-init.mjs seed --seed-key <file> --faucet-key <faucet key> [--usdc 1000] [--symbol SPY] [--yes]
 //        the platform's own deposit in each vault, never withdrawn, so a vault never empties (audit fix review R-9: when
@@ -34,6 +34,8 @@
 //   8. credit x 2         opens both vaults' perp positions (the admin pays the rent; the keeper would otherwise).
 //   9. desk               its USDC and stock accounts, --desk-usdc minted and --desk-stock sent from the faucet key.
 //  10. keeper SOL         tops the keeper up to --keeper-sol (it pays every fee and the rent of its positions' days).
+//  11. turnover           the stable vault's desk-trade cap to --stable-turnover (10000 bps: a full hedge entry or exit
+//                         fits one gap); the stock vault keeps the program's 2500 unless --stock-turnover is given.
 // Then put the printed `vaultProgramId` / `usdcMint` into server/solana-perps.json (the keeper and the site switch on).
 import fs from "node:fs";
 import path from "node:path";
@@ -266,6 +268,20 @@ step(10, `keeper ${keeper.toBase58()} SOL ≥ ${keeperSol}`);
   const have = await conn.getBalance(keeper), want = Math.round(keeperSol * LAMPORTS_PER_SOL);
   if (have >= want) done(`${have / LAMPORTS_PER_SOL} SOL`);
   else await would(`send ${(want - have) / LAMPORTS_PER_SOL} SOL from the admin`, () => send([SystemProgram.transfer({ fromPubkey: admin.publicKey, toPubkey: keeper, lamports: want - have })], [admin]));
+}
+
+// 11. the desk-trade cap per vault (turnover_bps): the stable vault 10,000 (its whole value a day, so a full hedge entry
+//     or exit fits one gap, as the product promises); the stock vault keeps the program's 2,500 (its band trades move
+//     half a difference at a time; deposits carry their own allowance)
+const turnover = { [VC.STABLE]: Number(opt("stable-turnover", 10_000)), [VC.STOCK]: opt("stock-turnover") != null ? Number(opt("stock-turnover")) : null };
+for (const k of kinds) {
+  const want = turnover[k.kind];
+  if (want == null) continue;
+  if (!(Number.isInteger(want) && want >= 0 && want <= 20_000)) stop(`--${k.name}-turnover must be 0..20000`);
+  step(11, `${k.name} vault configure Turnover(${want})`);
+  const v = VC.vaultAddr(P, k.kind), have = await vp.account.vault.fetchNullable(v);
+  if (have && have.turnoverBps === want) { done(`turnover_bps ${want}`); continue; }
+  await would(`configure Turnover(${want})`, async () => send([await vp.methods.configure({ turnover: { 0: want } }).accountsPartial({ vault: v, signer: admin.publicKey }).instruction()], [admin]));
 }
 
 say(`\nserver/solana-perps.json ${C.NET}: "vaultProgramId": "${VC.VAULT_PROGRAM_ID.toBase58()}", "usdcMint": "${usdcMint.toBase58()}"`);

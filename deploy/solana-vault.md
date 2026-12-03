@@ -90,7 +90,7 @@ Steps it takes, each checked and skipped when already done (header of the script
 deployed → mock USDC (classic SPL, 6 decimals, mint authority = faucet key) → init_vault stable (hedge tier 2) and stock
 (Long 2x tier 1), value scale 1e8 → perp `Vaults([stable Authority, stock Authority])` → perp `UserLead(1200)` →
 perp `Treasury(stable Authority)` → `credit` both vault positions → desk funded (1,000,000 USDC minted, 1,000 SPYx from
-the faucet) → keeper topped up to 1 SOL.
+the faucet) → keeper topped up to 1 SOL → the stable vault's `configure Turnover(10000)` (the stock vault keeps the program's 2500).
 
 Optional, separate, off by default — the old treasury's 200 SPYx hedge seed (`Ak3j…`, now an ordinary position):
 `node scripts/solana-vault-init.mjs retire-seed --treasury-key $D/perp-treasury.json [--yes]` requests its exit (run it
@@ -180,8 +180,9 @@ The root crontab is watched by the sentinel (`/root/ops/crontab/`): one added li
 - alerts the keeper sends (Tokyo's `tg-notify.sh`, keys per network): a run failing for 30 min (a run stopped at its
   100 s deadline counts), a failure inside the gap (at once), a missed close, the keeper below 0.1 SOL, an empty gap,
   a failed copy to the site, bad settings (it refuses to start), the faucet unable to stock the desk, a trade that did
-  not fit the day's turnover cap (once per vault and perp day; the vault's `configure Turnover(bps)`, admin, raises
-  it, 0–20000, default 10000), and an insolvent vault. Insolvent: only the admin's `top_up` (vault program, from the
+  not fit the turnover cap (once per vault and perp day; the vault's `configure Turnover(bps)`, admin, 0–20000:
+  setup sets the stable vault to 10000 so a full hedge entry or exit fits one gap, the stock vault keeps the
+  program's 2500), and an insolvent vault. Insolvent: only the admin's `top_up` (vault program, from the
   admin's own USDC account, on Tokyo) refills it; USDC sent to the vault's account any other way is ignored by its
   books. The admin alone may `perp_cancel` a vault's entry (emergencies only; each cancel keeps the perp's entry fee).
 

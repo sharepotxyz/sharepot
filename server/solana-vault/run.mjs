@@ -17,7 +17,8 @@
 //      their balances in one call, empty ones skipped, the largest swept first, at most VAULT_SWEEP_MAX a run;
 //   2. close — prices the vault's open days (`close_day`) as soon as the latest settled close allows. Anyone may send
 //      it; nothing the keeper does depends on having sent it itself (audit 清單外 B);
-//   3. trades, outside the gap, from the vault's state alone (strategy.mjs): the stable vault sells any loose stock; the
+//   3. trades, outside the gap, from the vault's state alone (strategy.mjs): the stable vault's desk buys any loose stock
+//      it has (desk_sell, the desk alone; its hedge exits are signed by the desk too); the
 //      stock vault keeps its own USDC and its own stock within VAULT_BAND_BPS of its NAV (half/half: priced deposits,
 //      leavers paid). The desk quotes the live price (last close × live / last official close; sources.mjs liveOf);
 //      without a fresh one there is no trade, and the plan or the log says why;
@@ -270,11 +271,11 @@ async function quote(want, V, st, S, price) {
 /** A quoted trade fitted under the day's turnover cap (`vv` = the vault's cap fields, as they will stand when it is
  *  sent; `short` = USDC it is short of for its members, exempt). A trade that does not fit whole alerts once per
  *  vault and perp day (no retry loop: what fits is traded, the rest waits for the next perp day). */
-function fitCap(pool, V, t, vv, st, short, { alert = true } = {}) {
-  const left = K.turnoverLeft(vv, st.lastSettled);
-  const f = K.fitTurnover(t.q, left, K.maxB(short, 0n), t.pv.value, V.v, 1n);
+function fitCap(pool, V, t, vv, st, short, { alert = true, navNow } = {}) {
+  const left = K.turnoverRoom(vv, navNow, st.lastSettled), tol = K.unitTolerance(st.lastValue, V.v, V.v.tradeBoundBps);
+  const f = K.fitTurnover(t.q, left, K.maxB(short, 0n), t.pv.value, V.v, 1n, tol);
   if (!f.capped) return t;
-  const why = `the day's desk-trade limit (turnover cap, ${Number(vv.turnoverBps) / 100}% of its NAV + the flows priced at the last close) leaves ${fmtUsd(left)}`;
+  const why = `the desk-trade limit (turnover cap: ${Number(vv.turnoverBps) / 100}% of its value now a day + ${fmtUsd(vv.flowLeft ?? 0n)} carried from priced deposits) leaves ${fmtUsd(left)}`;
   // what to do about it depends on why it is short: members waiting for USDC need a top_up, not a higher limit
   const fix = short > 0n && f.q && f.q.usdc < short ? `Members are owed ${fmtUsd(short)} more than its USDC and its loose stock does not cover it: the admin's top_up of the difference pays them now.`
     : "The program enforces the limit (audit ②); raise it with the vault's configure Turnover (admin) only if this is expected.";
@@ -311,8 +312,10 @@ export async function closeVault(pool, S, V, keeper, b, { desk = null, price = n
       const after = { usdcOwn: V.b.usdcHeld - owedAfter - (v.pendingUsdc - sum("depUsdc")), loose: K.maxB(V.b.stockHeld - (v.pendingStock - sum("depStock")), 0n), inPool: posTokensOf(st, V) };
       const want = wantTrade(V, after, st.lastValue);
       if (want) t = await quote(want, V, st, S, price);
-      // the cap as it stands once this close is priced (its flows count; engine.rs close_day sets last_nav / last_flow_usd)
-      if (t?.q) t = fitCap(pool, V, t, { ...v, lastNav: nav + depUsd - owedAdd, lastFlowUsd: depUsd + owedAdd, lastPricedDay: st.lastSettled }, st, -after.usdcOwn);
+      // the cap as it stands once this close is priced: its value after the close, and the allowance its deposits
+      // carry (engine.rs close_day: flow_left = min(flow_left + Σ dep_usd, NAV after the close))
+      const navAfter = K.maxB(nav + depUsd - owedAdd, 0n);
+      if (t?.q) t = fitCap(pool, V, t, { ...v, flowLeft: K.minB(v.flowLeft + depUsd, navAfter) }, st, -after.usdcOwn, { navNow: navAfter });
     } catch (e) { log(pool, `${KIND_NAMES[V.kind]}: no trade with the close (${noUrl(e)})`); }
     if (t?.q) {
       try { return `${what} and ${tradeLine(t.q, t.pv)} in the same transaction (${await sendTrade(pool, V, desk, keeper, t.q, b, [], [close])})`; }
@@ -323,14 +326,28 @@ export async function closeVault(pool, S, V, keeper, b, { desk = null, price = n
 }
 
 // ---------------------------------------------------------------- step 3: trades (outside the gap)
+/** A desk trade (the stock vault: trade, keeper + desk; the stable vault's sale: desk_sell, the desk alone, the keeper
+ *  only paying the fee — it never buys outside hedge_buy). */
 async function sendTrade(pool, V, desk, keeper, q, b, extra = [], before = []) {
   const st = await readPool(pool);
   if (!K.withinBound(q, V.v, st.lastValue)) throw new Error(`desk quote out of the program's bound: ${JSON.stringify(q, (k, x) => (typeof x === "bigint" ? x.toString() : x))}`);
+  if (V.kind === STABLE && q.buy) throw new Error("the stable vault buys only with hedge_buy");
   const r = await restock(desk, keeper.publicKey, deskPays(q), { usdc: CFG.deskMinUsdc, stock: CFG.deskMinStock });
   if (r.ixs.length) log(pool, `desk restocked (${await ksend(b, r.ixs, [keeper, ...r.signers])})`);
   const vix = await vaultIxs(pool, V.v);
-  const t = await vix.trade(keeper.publicKey, desk.publicKey, q.buy, q.buy ? q.usdc : q.stock, q.buy ? q.stock : q.usdc, desk.usdc, desk.stock);
+  const t = V.kind === STABLE ? await vix.deskSell(desk.publicKey, q.stock, q.usdc, desk.usdc, desk.stock)
+    : await vix.trade(keeper.publicKey, desk.publicKey, q.buy, q.buy ? q.usdc : q.stock, q.buy ? q.stock : q.usdc, desk.usdc, desk.stock);
   return ksend(b, [...before, t, ...extra], [keeper, desk.kp]);
+}
+
+/** The vault's value now as the program's turnover cap counts it (engine.rs nav_now): its books + its perp position
+ *  (booked tokens incl. the treasury's waiting fee shares, entries not filled yet) at the last close − owed − pending;
+ *  exits in flight left out. */
+function navNowOf(st, V) {
+  const filled = st.lastSettled - (st.skipRun ?? 0), v = V.v, lv = st.lastValue;
+  const unfilled = (V.pos?.entries ?? []).filter((e) => e.day > filled).reduce((a, e) => a + e.dep, 0n);
+  const assets = V.b.usdcHeld + K.usdOf(V.b.stockHeld + posTokensOf(st, V) + unfilled, lv, v);
+  return K.maxB(assets - v.owedUsdc - v.pendingUsdc - K.usdOf(v.pendingStock, lv, v, true), 0n);
 }
 
 /** Its own stock in the perp (held, queued in, filled but unclaimed) and its holdings view. */
@@ -352,7 +369,7 @@ export async function tradeVault(pool, S, V, keeper, desk, fill, price, b) {
     : want.buy ? `buy stock with ${fmtUsd(want.usdc)} (half/half: its USDC is ahead of its stock by more than ${band})`
     : `sell ${fmtTok(want.stock)} loose stock (${usdcOwn < 0n ? `members are owed ${fmtUsd(-usdcOwn)} more than its USDC` : `half/half: its stock is ahead of its USDC by more than ${band}`})`;
   let t = await quote(want, V, st, S, price);
-  if (t.q) t = fitCap(pool, V, t, v, st, -usdcOwn);
+  if (t.q) t = fitCap(pool, V, t, v, st, -usdcOwn, { navNow: navNowOf(st, V) });
   if (!t.q) {
     if (t.why === "dust") return null;
     // members waiting for their USDC make it a failure (alerts if it lasts); a band trade just waits
@@ -495,10 +512,10 @@ export async function planFor(pool, S, streak, fill, cur, { desk = null } = {}) 
         if (why) d = keepAdds(`${why}, so it does not buy in this gap`);
         else {
           // the day's desk-trade cap: it buys what fits and says what did not (the gap record alerts it as missed)
-          const left = K.turnoverLeft(V.v, st.lastSettled), q = K.buyQuote(buy, desk.value, V.v, 1n);
+          const left = K.turnoverRoom(V.v, navNowOf(st, V), st.lastSettled), q = K.buyQuote(buy, desk.value, V.v, 1n);
           if (q && q.usdc > left) {
             const fits = K.buyForUsdc(left, desk.value, V.v, 1n)?.stock ?? 0n, t = d.target - (buy - fits);
-            const why2 = `the day's desk-trade limit leaves ${fmtUsd(left)} (it needs ${fmtUsd(q.usdc)})`;
+            const why2 = `the desk-trade limit (${V.v.turnoverBps / 100}% of its value a day + what deposits carry) leaves ${fmtUsd(left)} (it needs ${fmtUsd(q.usdc)})`;
             d = t - base(k) >= CFG.minTokens ? { ...d, target: t, amount: t - base(k), reason: `${d.reason} — but ${why2}: buys ${fmtTok(fits)} only`, held: why2 }
               : { action: "wait", target: base(k), amount: 0n, reason: `${d.reason} — but ${why2}: it does not enter at this close`, held: why2 };
           }
@@ -587,7 +604,7 @@ export async function act(pool, S, P, keeper, desk) {
             if (q && q.usdc > own) q = K.buyForUsdc(own, pv.value, V.v, 1n);
             const note = q ? K.boundNote(q, V.v, st.lastValue, pv.movePct) : "it cannot afford any";
             if (note) { did.push(`stable: does not buy in this gap: ${note}`); return; }
-            const f = fitCap(pool, V, { q, pv }, V.v, st, 0n, { alert: false });   // the gap record's missed alert says it
+            const f = fitCap(pool, V, { q, pv }, V.v, st, 0n, { alert: false, navNow: navNowOf(st, V) });   // the gap record's missed alert says it
             if (!f.q) { did.push(`stable: does not buy in this gap: ${f.why}`); return; }
             q = f.q;
             const own0 = enterAmt > buy ? enterAmt - buy : 0n;
@@ -600,7 +617,9 @@ export async function act(pool, S, P, keeper, desk) {
             did.push(`${name}: asked to enter ${fmtTok(enterAmt)} at day ${cur.day}'s close (${await ksend(b, [await vix.perpEnter(keeper.publicKey, cur.day, enterAmt, [])], [keeper])})`);
           }
         }
-        if (ord.exitShares) did.push(`${name}: asked to exit ${ord.exitShares} shares (≈ ${fmtTok(K.sharesToTokens(ord.exitShares, tier))}) at day ${cur.day}'s close (${await ksend(b, [await vix.perpExit(keeper.publicKey, cur.day, ord.exitShares, [])], [keeper])})`);
+        // the stable vault leaves its hedge only with the desk's signature too (the program: a keeper alone cannot unhedge it)
+        const exitDesk = k === STABLE ? desk : null;
+        if (ord.exitShares) did.push(`${name}: asked to exit ${ord.exitShares} shares (≈ ${fmtTok(K.sharesToTokens(ord.exitShares, tier))}) at day ${cur.day}'s close (${await ksend(b, [await vix.perpExit(keeper.publicKey, cur.day, ord.exitShares, [], exitDesk?.publicKey ?? null)], exitDesk ? [keeper, exitDesk.kp] : [keeper])})`);
       }, k);
     } catch (e) {
       failed.add(k);

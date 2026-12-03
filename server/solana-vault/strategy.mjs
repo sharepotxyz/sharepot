@@ -38,8 +38,9 @@
 //  * The program (SPEC.md, Deviations 9–17) counts only the vault's books — min(ledger, balance), gifts are not in
 //    them — and lets only its own part trade or enter (net of what it owes and of members' unpriced deposits): a
 //    deposit is traded or entered after the close that prices it. The stable vault buys only with hedge_buy (straight
-//    into its hedge). Desk trades of one perp day are capped (turnoverLeft); the keeper sizes every trade under the
-//    cap (fitTurnover) and alerts when what it needed did not fit. Pricing has a virtual holder (VS shares, VA USDC).
+//    into its hedge) and its loose stock is sold by the desk alone (desk_sell). Desk trades are capped (turnoverRoom:
+//    a daily part of its value now + an allowance carried from priced deposits); the keeper sizes every trade under
+//    the cap (fitTurnover) and alerts when what it needed did not fit. Pricing has a virtual holder (VS, VA).
 
 export const STABLE = 0, STOCK = 1;
 export const BPS = 10_000n;
@@ -335,30 +336,34 @@ export function deskValue({ lastValue, live, wallNow, maxAgeSecs = 120 }) {
 export const payoutOf = (redShares, nav, totalShares) => (redShares > 0n && totalShares > 0n && nav >= 0n ? (redShares * (nav + VA)) / (totalShares + VS) : 0n);
 
 /**
- * USDC the vault's desk trades may still move in the current perp day (engine.rs turnover_left): last NAV ×
- * turnover_bps / 10 000, plus the member flows priced at the last close when that close is the pool's last settled
- * day, minus what was traded since that day settled. `v` = normVault (lastNav, turnoverBps, lastPricedDay,
- * lastFlowUsd, turnoverDay, turnoverUsed), `lastSettled` = pool.last_settled.
+ * What counted desk trades may still move (USDC raw; engine.rs turnover_room): the daily part — the vault's value now
+ * × turnover_bps / 10 000, less what it gave since the pool's last settled (or skipped) day — plus `flow_left`, the
+ * allowance carried from priced deposits. `v` = normVault (turnoverBps, turnoverDay, turnoverUsed, flowLeft),
+ * `navNow` = the vault's value now (navNowOf: books + perp position at the last close − owed − pending; exits in
+ * flight left out), `lastSettled` = pool.last_settled.
  */
-export function turnoverLeft(v, lastSettled) {
+export function turnoverRoom(v, navNow, lastSettled) {
   const used = v.turnoverDay === lastSettled ? big(v.turnoverUsed) : 0n;
-  const flows = v.lastPricedDay === lastSettled ? big(v.lastFlowUsd) : 0n;
-  const left = (big(v.lastNav) * BigInt(v.turnoverBps)) / BPS + flows - used;
-  return left > 0n ? left : 0n;
+  const day = (maxB(big(navNow), 0n) * BigInt(v.turnoverBps)) / BPS;
+  return maxB(day - used, 0n) + big(v.flowLeft ?? 0n);
 }
+/** engine.rs unit_tolerance: one raw stock unit's worth at the top of the price bound, rounded up — the rounding a sale
+ *  covering exactly what is owed may carry without counting. */
+export const unitTolerance = (value, m, boundBps) => ceilDiv(usdOf(1n, value, m, true) * (BPS + BigInt(boundBps)), BPS);
 /** The USDC a quote counts against the cap: a purchase all of it; a sale what it brings beyond the USDC the vault is
- *  short of for its members (`short` = owed + pending − held, ≥ 0: that part is exempt). */
-export const countedOf = (q, short = 0n) => (q.buy ? q.usdc : maxB(0n, q.usdc - maxB(short, 0n)));
+ *  short of for its members (`short` = owed + pending − held) and one unit's tolerance — when it is short at all. */
+export const countedOf = (q, short = 0n, tol = 0n) => (q.buy ? q.usdc : maxB(0n, q.usdc - (short > 0n ? short + tol : 0n)));
 /** `q` made to fit what the cap leaves (`left`), at the desk's `value`: { q } unchanged, { q: smaller, capped } or
  *  { q: null, capped } when nothing (above dust) fits. A sale while members are owed (`short` > 0) always covers ALL
- *  they are owed, rounded UP to a whole raw stock unit (the program exempts that one unit of rounding): never a few raw
- *  units short, which would leave the last claimer at NotYetLiquid (audit fix review R-4). */
-export function fitTurnover(q, left, short, value, m, minTokens = DEFAULTS.minTokens) {
-  if (countedOf(q, short) <= left) return { q, capped: false };
-  if (q.buy) { const smaller = buyForUsdc(left, value, m, minTokens); return { q: smaller && smaller.usdc <= left ? smaller : null, capped: true }; }
+ *  they are owed, rounded UP to a whole raw stock unit (the program exempts that unit, `tol`): never a few raw units
+ *  short, which would leave the last claimer at NotYetLiquid (audit fix review R-4). */
+export function fitTurnover(q, left, short, value, m, minTokens = DEFAULTS.minTokens, tol = 0n) {
   const s = maxB(short, 0n);
+  if (countedOf(q, s, tol) <= left) return { q, capped: false };
+  if (q.buy) { const smaller = buyForUsdc(left, value, m, minTokens); return { q: smaller && smaller.usdc <= left ? smaller : null, capped: true }; }
   // what the cap leaves (a sale is paid ceil(usd): one raw unit less keeps it inside) or, if more, all that is owed
-  const forLeft = tokensOfUsd(maxB(left + s - 1n, 0n), value, m, false), forShort = s > 0n ? tokensOfUsd(s, value, m, true) : 0n;
+  const ex = s > 0n ? s + tol : 0n;
+  const forLeft = tokensOfUsd(maxB(left + ex - 1n, 0n), value, m, false), forShort = s > 0n ? tokensOfUsd(s, value, m, true) : 0n;
   const smaller = sellQuote(minB(q.stock, maxB(forLeft, forShort)), value, m, s > 0n ? 1n : minTokens);
   return { q: smaller, capped: true };
 }
