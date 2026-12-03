@@ -39,3 +39,21 @@ test("a failing send never throws and is dropped from the in-flight set", async 
   assert.equal(await notify("C", "third"), false);
   await notifyFlush();
 });
+
+test("a throttle longer than 7 days holds: other alerts no longer prune its key after a week (fix review K6)", async () => {
+  let calls = 0;
+  globalThis.fetch = async () => { calls++; return { ok: true }; };
+  const F = process.env.NOTIFY_STATE, month = 60 * 24 * 30;
+  assert.equal(await notify("recovered", "nothing left", "k6-recovered", month), true);
+  assert.equal(await notify("short", "x", "k6-short", 30), true);
+  const shift = (days) => { const st = JSON.parse(fs.readFileSync(F, "utf8")); for (const k of Object.keys(st)) if (typeof st[k] === "number") st[k] -= days * 864e5; fs.writeFileSync(F, JSON.stringify(st)); };
+  shift(8);
+  assert.equal(await notify("other", "x", "k6-other", 30), true, "any other alert (it pruned the 30-day key before)");
+  assert.equal(await notify("recovered", "nothing left", "k6-recovered", month), false, "8 days later: still inside its 30 days");
+  const st = JSON.parse(fs.readFileSync(F, "utf8"));
+  assert.ok(!Object.keys(st).some((k) => k.endsWith("k6-short")), "a 30-min key is forgotten after 7 days, as before");
+  assert.equal(typeof st[Object.keys(st).find((k) => k.endsWith("k6-recovered"))], "number", "timestamps stay numbers (older readers of the file)");
+  shift(23);
+  assert.equal(await notify("recovered", "nothing left", "k6-recovered", month), true, "after its 30 days it is sent again");
+  await notifyFlush();
+});

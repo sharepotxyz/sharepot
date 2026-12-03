@@ -69,7 +69,7 @@ test.before(async () => {
   fs.writeFileSync(path.join(dataPool(), "vault-events.jsonl"), rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
   site = spawn(process.execPath, [new URL("./site.mjs", import.meta.url).pathname], { env: { ...process.env, SOLANA_PERPS_FILE: path.join(tmp, "perps.json"), SOLANA_PERP_NET: "localnet", CLUSTER_RPC: rpc, PORT: String(port),
     DATA_DIR: path.join(tmp, "data"), STATIC_DIR: path.join(tmp, "static"), FAUCET_KEYPAIR: path.join(tmp, "faucet.json"), FAUCET_DAILY: "12", SYNC_SECS: "3600",
-    VAULT_EVENTS_MAX: "40", VAULT_ROWS_PER_ADDRESS: "30", VAULT_MEMBER_ROWS_MAX: "1000",
+    VAULT_EVENTS_MAX: "40", VAULT_ROWS_PER_ADDRESS: "30", VAULT_MEMBER_ROWS_MAX: "1000", VAULT_ROWS_FLOOR: "10",   // the floor itself: server/vault-index.test.mjs
     TELEGRAM_CONFIG: "/nonexistent/telegram.json", NOTIFY_EXEC: "", NOTIFY_STATE: path.join(tmp, "notify.json") }, stdio: ["ignore", "pipe", "pipe"] });
   let out = ""; site.stderr.on("data", (b) => { out += b; });
   await new Promise((ok, fail) => {

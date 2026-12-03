@@ -32,7 +32,9 @@
 // program's events: members' requests and claims, closes, trades, its perp actions), bounded (audit 2026-12-02 清單外
 // C, reliability I12, fix review FR-6): a MemberSynced that booked nothing is not kept; the vaults' own events keep
 // their newest VAULT_EVENTS_MAX per vault in a bucket of their own; members' rows keep their newest
-// VAULT_ROWS_PER_ADDRESS per address, and past VAULT_MEMBER_ROWS_MAX for the pool the longest histories shrink first
+// VAULT_ROWS_PER_ADDRESS per address, and past VAULT_MEMBER_ROWS_MAX for the pool the longest histories shrink first,
+// never below VAULT_ROWS_FLOOR rows an address (the least active addresses go whole below it, a one-row flood first:
+// server/vault-index.mjs)
 // (the file is rewritten in one rename when anything is dropped); one round reads at most VAULT_SYNC_MAX_TX of a
 // vault's new transactions (the rest next round). The keeper's files
 // (vault-plan.json, vault-history.json, vault-status.json) are copied into DATA_DIR by the keeper from its own host
@@ -53,6 +55,7 @@ import { sourcesFor } from "./sources.mjs";
 import { clientNet } from "./client-net.mjs";
 import { cancelGross } from "./cancel-fee.mjs";
 import { sendSigned } from "../tx.mjs";
+import { memberRowsToDrop } from "../vault-index.mjs";
 import { notify } from "../notify.mjs";
 
 const PORT = Number(process.env.PORT ?? 5045);
@@ -172,7 +175,7 @@ const appendRows = (file, rows, seen, list) => { fs.appendFileSync(file, rows.ma
 const emptySync = (r) => r.ev === "MemberSynced" && String(r.a?.shares ?? "0") === "0" && String(r.a?.owed ?? "0") === "0";
 const vaultEventsOf = (logs) => (vprogram ? eventRows(decodeEvents(VAULT_PROGRAM_ID.toBase58(), vprogram.coder.events, logs)).filter((r) => !emptySync(r)) : []);
 const VAULT_EVENTS_MAX = Number(process.env.VAULT_EVENTS_MAX ?? 5000), ROWS_PER_ADDRESS = Number(process.env.VAULT_ROWS_PER_ADDRESS ?? 200), VAULT_SYNC_MAX_TX = Number(process.env.VAULT_SYNC_MAX_TX ?? 500);
-const MEMBER_ROWS_MAX = Number(process.env.VAULT_MEMBER_ROWS_MAX ?? 50_000);
+const MEMBER_ROWS_MAX = Number(process.env.VAULT_MEMBER_ROWS_MAX ?? 50_000), ROWS_FLOOR = Number(process.env.VAULT_ROWS_FLOOR ?? 20);
 const MEMBER_EVENTS = new Set(["Deposited", "WithdrawRequested", "Claimed", "MemberSynced"]);
 /** Keeps a pool's vault index bounded without letting anyone push out other people's history (audit fix review FR-6):
  *  - the vault's own events (closes, trades, its perp actions, sweeps …) are a bucket of their own per vault: the
@@ -183,23 +186,18 @@ const MEMBER_EVENTS = new Set(["Deposited", "WithdrawRequested", "Claimed", "Mem
  *  - no MemberSynced that booked nothing.
  *  When anything is dropped the file is rewritten (tmp + rename). */
 function boundVaultIndex(S) {
-  const rows = S.vEvents, keep = rows.map(() => true), perKind = new Map(), perUser = new Map();
-  const userOf = (r) => (MEMBER_EVENTS.has(r.ev) && typeof r.a?.user === "string" ? r.a.user : null);
+  const rows = S.vEvents, keep = rows.map(() => true), perKind = new Map();
+  const userOf = (r) => (MEMBER_EVENTS.has(r.ev) && typeof r.a?.user === "string" && !emptySync(r) ? r.a.user : null);
   for (let i = rows.length - 1; i >= 0; i--) {   // newest last
-    const r = rows[i], u = userOf(r);
+    const r = rows[i];
     if (emptySync(r)) { keep[i] = false; continue; }
-    if (u) { const n = (perUser.get(u) ?? 0) + 1; perUser.set(u, n); if (n > ROWS_PER_ADDRESS) keep[i] = false; continue; }
+    if (userOf(r)) continue;
     const n = (perKind.get(r.kind) ?? 0) + 1; perKind.set(r.kind, n); if (n > VAULT_EVENTS_MAX) keep[i] = false;
   }
-  // water-filling: the largest allowance m with Σ min(rows of a member, m) ≤ MEMBER_ROWS_MAX
-  const counts = [...perUser.values()].map((n) => Math.min(n, ROWS_PER_ADDRESS)).sort((x, y) => x - y);
-  let m = ROWS_PER_ADDRESS;
-  if (counts.reduce((a, n) => a + n, 0) > MEMBER_ROWS_MAX) {
-    let room = MEMBER_ROWS_MAX;
-    for (let i = 0; i < counts.length; i++) { const left = counts.length - i; if (counts[i] * left > room) { m = Math.floor(room / left); break; } room -= counts[i]; }
-    const seen = new Map();
-    for (let i = rows.length - 1; i >= 0; i--) { const u = userOf(rows[i]); if (!u || !keep[i]) continue; const n = (seen.get(u) ?? 0) + 1; seen.set(u, n); if (n > m) keep[i] = false; }
-  }
+  // members' rows: the newest ROWS_PER_ADDRESS each; past MEMBER_ROWS_MAX the longest histories shrink first, never
+  // below VAULT_ROWS_FLOOR rows an address — below it the least active addresses go whole (audit 2026-12-03 whitebox-app #4:
+  // more distinct addresses than MEMBER_ROWS_MAX used to cut every member to 0 rows)
+  for (const i of memberRowsToDrop(rows, userOf, { perAddress: ROWS_PER_ADDRESS, total: MEMBER_ROWS_MAX, floor: ROWS_FLOOR })) keep[i] = false;
   if (keep.every(Boolean)) return false;
   S.vEvents = rows.filter((_, i) => keep[i]);
   S.vSeen.clear(); for (const r of S.vEvents) S.vSeen.add(rowKey(r));   // the same Set: a sync in progress holds it

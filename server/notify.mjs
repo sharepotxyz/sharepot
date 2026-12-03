@@ -28,12 +28,26 @@ export function notify(title, body, key = title, throttleMin = 30) {
   return p;
 }
 export const notifyFlush = () => Promise.allSettled([...inflight]);
+// A key is forgotten 7 days after its last send — or after its own throttle when that is longer (a 30-day "recovered"
+// alert used to come back after 7: fix review K6). The throttles longer than 7 days sit under TTL as { key: minutes };
+// every other value stays a plain timestamp, as older processes sharing the file read it.
+const TTL = "~throttleMin", WEEK = 7 * 864e5;
+function prune(st, key, throttleMin, now) {
+  const ttl = st[TTL] && typeof st[TTL] === "object" && !Array.isArray(st[TTL]) ? st[TTL] : {};
+  if (throttleMin * 60_000 > WEEK) ttl[key] = throttleMin; else delete ttl[key];
+  for (const k of Object.keys(st)) {
+    if (k === TTL) continue;
+    if (!(now - st[k] <= Math.max(WEEK, (Number(ttl[k]) || 0) * 60_000))) { delete st[k]; delete ttl[k]; }
+  }
+  for (const k of Object.keys(ttl)) if (!(k in st)) delete ttl[k];
+  if (Object.keys(ttl).length) st[TTL] = ttl; else delete st[TTL];
+}
 async function send(title, body, key, throttleMin) {
   try {
     if (!SPOOL && !EXEC && !fs.existsSync(CFG)) return false;
     const now = Date.now(), st = loadState(); if (key) key = `${NET}:${key}`;
     if (key && st[key] && now - st[key] < throttleMin * 60_000) return false;
-    if (key) { st[key] = now; for (const k of Object.keys(st)) if (now - st[k] > 7 * 864e5) delete st[k]; fs.writeFileSync(STATE, JSON.stringify(st)); }
+    if (key) { st[key] = now; prune(st, key, throttleMin, now); fs.writeFileSync(STATE, JSON.stringify(st)); }
     if (SPOOL) { fs.appendFileSync(SPOOL, JSON.stringify({ at: Math.floor(now / 1000), title: `SharePot [${NET}] · ${title}`.slice(0, 300), body: String(body).slice(0, 3000), key: String(key ?? title).slice(0, 200) }) + "\n", { mode: 0o600 }); return true; }
     if (EXEC) return spawnSync(EXEC, [`SharePot [${NET}] · ${title}`, String(body).slice(0, 3000), String(key ?? title)], { stdio: "ignore", timeout: 20_000 }).status === 0;
     const { bot_token, chat_id } = JSON.parse(fs.readFileSync(CFG, "utf8"));

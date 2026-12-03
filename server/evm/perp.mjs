@@ -35,7 +35,16 @@
 //   env: EVM_CHAIN (a chains.json entry with `perps`: [{symbol, pool, token, deployBlock, feed, mainnetToken}]),
 //        PERP_SYMBOL (only these pools, comma-separated labels: NVDA = the live NVDA pool, NVDA-old-203e = a retired one), EVM_PROPOSER_KEY_FILE (the operator key), DATA_DIR,
 //        PERP_AHEAD_DAYS (14), PERP_PROPOSE_DELAY_SECS (1800), PERP_CHAINLINK_MAX_BPS (100), CHAINLINK_RPC (https://mainnet.base.org),
-//        ALPACA_ENV_FILE (the Alpaca paper data key's file; without it the close waits for Nasdaq, the rule before Alpaca)
+//        ALPACA_ENV_FILE (the Alpaca paper data key's file; without it the close waits for Nasdaq, the rule before Alpaca),
+//        EVM_PERP_FAKE_FILE (a local test chain only, chain id 31337: a fake calendar and fake closes, see fakeCalendar)
+// A retired pool (chains.json `retired`) is scheduled and settled like a live one while it holds anything — a share in
+// any tier, or an entry waiting for a close (holdsAnything) — so whoever is in it can always exit; once it is empty no
+// new days are scheduled, the ones already scheduled are still proposed and settled (about two weeks: an entry sent
+// straight to the contract is never stranded), and then the job leaves it; it schedules again if someone deposits.
+// What is left below the dust threshold, and the old treasury's fee shares, are alerted (once, with the holders'
+// addresses; fix review K6/K9): while days are scheduled they exit as anyone does; after the last one,
+// PERP_SCHEDULE_RETIRED=<label>[,<label>…] on one run schedules ONE more day in that retired pool for them
+// (deploy/base-vault.md §6c), and the next runs settle it as usual.
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
@@ -81,14 +90,46 @@ const log = (pool, ...a) => console.log(new Date().toISOString(), `[perp ${CHAIN
 
 const isAddr = (a) => /^0x[0-9a-fA-F]{40}$/.test(a ?? "");
 /** The chain's pools, in chains.json order (the site shows the live ones in that order). Each: { symbol, tokenSymbol,
- *  address, token, deployBlock, feed, mainnetToken, retired, label }. `label` names the pool in logs, alerts and
- *  PERP_SYMBOL: the symbol for a live pool, "<SYMBOL>-old-<first 4 hex of its address>" for a retired one (two pools of
- *  one stock must never share an alert key). A pool whose address is not a well-formed address is not a pool. */
+ *  address, token, deployBlock, feed, mainnetToken, retired, label, stockVault }. `label` names the pool in logs, alerts
+ *  and PERP_SYMBOL: the symbol for a live pool, "<SYMBOL>-old-<first 4 hex of its address>" for a retired one (two pools
+ *  of one stock must never share an alert key). A pool whose address is not a well-formed address is not a pool: a
+ *  placeholder for a pool not deployed yet (`"pool": ""`) is left out everywhere. `stockVault`: the pool's StockVault
+ *  (version 2 pools), or null. */
 export const POOLS = (chainCfg.perps ?? []).filter((p) => isAddr(p.pool) && /^[A-Z]{1,6}$/.test(p.symbol ?? "")).map((p) => ({
   symbol: p.symbol, tokenSymbol: p.tokenSymbol ?? `${p.symbol}c`, address: p.pool, token: p.token, deployBlock: Number(p.deployBlock ?? 0),
   feed: isAddr(p.feed) ? p.feed : null, mainnetToken: isAddr(p.mainnetToken) ? p.mainnetToken : null,
   retired: p.retired === true, label: p.retired === true ? `${p.symbol}-old-${p.pool.slice(2, 6).toLowerCase()}` : p.symbol,
+  stockVault: p.retired !== true && isAddr(p.stockVault) ? p.stockVault : null,
 }));
+/** Pools listed but not deployed yet (placeholders): their symbols, for messages. */
+export const PLACEHOLDERS = (chainCfg.perps ?? []).filter((p) => !isAddr(p.pool) && p.retired !== true).map((p) => p.symbol);
+
+// ---------------------------------------------------------------- the calendar (real, or a local test's fake one)
+/**
+ * EVM_PERP_FAKE_FILE (a local test chain only: chain id 31337) = { "start": unix, "daySecs": 3600, "base": "2030-01-01",
+ * "closes": { "2030-01-02": 100, … } or per symbol { "NVDA": { "2030-01-02": 100, … }, … } }: session i (1, 2, …) is the
+ * date base + i days and closes at start + i × daySecs; a day's value is its close × 1e8 (no dividends, no multiplier).
+ * Re-read on every call, so a test adds tomorrow's close while the job runs. Shared with the vault keeper's desk
+ * (server/evm-vault/live.mjs), which quotes the same closes.
+ */
+export function fakeCalendar(file) {
+  const read = () => JSON.parse(fs.readFileSync(file, "utf8"));
+  const idx = (f, date) => Math.round((Date.parse(date + "T12:00:00Z") - Date.parse(f.base + "T12:00:00Z")) / 864e5);
+  return {
+    kind: "fake", file, read,
+    dateOf: (ts) => { const f = read(); return addDays(f.base, Math.max(0, Math.floor((ts - f.start) / f.daySecs))); },
+    sessions: async (from, to) => {
+      const f = read(), out = [];
+      for (let i = Math.max(1, idx(f, from)); i <= idx(f, to); i++) out.push({ date: addDays(f.base, i), open: f.start + i * f.daySecs - Math.floor(f.daySecs / 2), close: f.start + i * f.daySecs });
+      return out;
+    },
+    closeOf: (symbol, date) => { const c = read().closes ?? {}; const v = typeof c[symbol] === "object" && c[symbol] ? c[symbol][date] : c[date]; return v > 0 ? v : null; },
+  };
+}
+const FAKE_FILE = process.env.EVM_PERP_FAKE_FILE || null;
+if (FAKE_FILE && chainCfg.chainId !== 31337) throw new Error(`EVM_PERP_FAKE_FILE is set on ${CHAIN_KEY} (chain id ${chainCfg.chainId}): fake closes are for a local test chain (31337) only`);
+/** The sessions and the date of a cutoff: the NYSE calendar (prices.mjs), or the fake one of a local test. */
+export const CAL = FAKE_FILE ? fakeCalendar(FAKE_FILE) : { kind: "real", dateOf: nyDate, sessions };
 /** The pools this run works on: all of them, or only PERP_SYMBOL's labels (comma-separated). */
 export function selectedPools() {
   const only = (process.env.PERP_SYMBOL ?? "").split(",").map((s) => s.trim()).filter(Boolean);
@@ -128,7 +169,7 @@ const pct = (bps) => `${bps > 0 ? "+" : ""}${(bps / 100).toFixed(2)} %`;
 async function lastSettledDate(pool, st) {
   for (let d = st.lastSettled; d >= 1; d--) {
     const e = await readEpoch(pool, d);
-    if (e.state === State.Settled) return nyDate(e.cutoff);
+    if (e.state === State.Settled) return CAL.dateOf(e.cutoff);
   }
   return null;
 }
@@ -169,7 +210,7 @@ async function chainlinkAt(pool, ts) {
 /** The total-return move of `symbol` from the close of `fromDate` to the close of `toDate` over the daily bars that
  *  exist, with the same guards as closeMove on the target close (final bar, the official close rule). */
 async function gapMove(symbol, fromDate, toDate, now) {
-  const [cal] = await sessions(toDate, toDate);
+  const [cal] = await CAL.sessions(toDate, toDate);
   if (!cal) return { ok: false, alert: true, reason: `${toDate} is not a session` };
   const { bars, raw, url, lastTradeTs } = await yahooDaily(symbol, addDays(fromDate, -7), toDate);
   const i0 = bars.findIndex((b) => b.date === fromDate), i1 = bars.findIndex((b) => b.date === toDate);
@@ -210,6 +251,12 @@ const heldBy = (x, prefix = "") => ({ ok: false, reason: prefix + x.reason, aler
  */
 export async function valueFor(pool, date, lastValue, lastDate, now, { knownCloses = null, dividendOverrides = {} } = {}) {
   const SYMBOL = pool.symbol;
+  if (CAL.kind === "fake") {
+    const close = CAL.closeOf(SYMBOL, date);
+    if (!close) return { ok: false, wait: "yahoo", reason: `no fake close for ${SYMBOL} ${date} yet` };
+    const value = BigInt(Math.round(close * 10_000)) * (SCALE / 10_000n);
+    return { ok: true, value, doc: { symbol: SYMBOL, date, from: lastDate, lastValue: lastValue.toString(), value: value.toString(), sessions: [{ date, close, dividend: 0, official: { rule: "fake", agreed: true, close } }], dividends: [], chainlink: null, evidence: [{ source: `fake:${path.basename(CAL.file)}`, response: JSON.stringify({ date, close }) }] } };
+  }
   const evidence = [], details = [];
   let value, steps = null, single = null;
   if (lastValue === 0n || lastDate === null) {
@@ -218,7 +265,7 @@ export async function valueFor(pool, date, lastValue, lastDate, now, { knownClos
     details.push(m.detail); evidence.push(m.evidence, ...(m.moreEvidence ?? []));
     value = BigInt(Math.round(m.detail.close * 10_000)) * (SCALE / 10_000n);
   } else {
-    const between = await sessions(addDays(lastDate, 1), date);
+    const between = await CAL.sessions(addDays(lastDate, 1), date);
     if (!between.length || between[between.length - 1].date !== date) return { ok: false, alert: true, reason: `${date} is not a session after ${lastDate}` };
     if (between.length === 1) {
       const m = await closeMove(SYMBOL, date, now, null, { official: true });
@@ -370,7 +417,7 @@ export function dividendOverrideFromEnv(env = process.env) {
 /** A day the operator could legitimately have scheduled: an NYSE session after the last settled one, its cutoff that
  *  session's close. Anything else can never be right, whatever the sources say (audit 11-22 F002). */
 async function realSession(date, cutoff, lastDate) {
-  const [cal] = await sessions(date, date);
+  const [cal] = await CAL.sessions(date, date);
   if (!cal) return `${date} is not an NYSE session`;
   if (cal.close !== cutoff) return `its cutoff ${new Date(cutoff * 1000).toISOString()} is not the ${date} close (${new Date(cal.close * 1000).toISOString()})`;
   if (lastDate && date <= lastDate) return `${date} is not after the last settled session ${lastDate}`;
@@ -392,14 +439,14 @@ const title = (pool) => `Perp ${CHAIN_KEY} ${pool.label}`;
 
 // ---------------------------------------------------------------- steps
 
-/** Keeps the next AHEAD_DAYS of sessions scheduled. */
-async function scheduleAhead(pool, wallet, st, now) {
+/** Keeps the next AHEAD_DAYS of sessions scheduled (at most `max` new ones). */
+async function scheduleAhead(pool, wallet, st, now, { max = Infinity } = {}) {
   const lastCutoff = st.lastScheduled ? (await readEpoch(pool, st.lastScheduled)).cutoff : 0;
-  const cal = await sessions(nyDate(now), addDays(nyDate(now), AHEAD_DAYS));
-  const todo = cal.map((s) => s.close).filter((c) => c > lastCutoff && c > now + 60);
+  const cal = await CAL.sessions(CAL.dateOf(now), addDays(CAL.dateOf(now), AHEAD_DAYS));
+  const todo = cal.map((s) => s.close).filter((c) => c > lastCutoff && c > now + 60).slice(0, max);
   if (!todo.length) return 0;
   const hash = await send(pool, wallet, "schedule", [todo.map(BigInt)]);
-  log(pool, `scheduled ${todo.length} day(s) through ${nyDate(todo[todo.length - 1])} (${hash})`);
+  log(pool, `scheduled ${todo.length} day(s) through ${CAL.dateOf(todo[todo.length - 1])} (${hash})`);
   return todo.length;
 }
 
@@ -431,7 +478,7 @@ async function advance(pool, wallet, st, now, dataDir) {
   const day = st.lastSettled + 1;
   if (day > st.lastScheduled) return "nothing scheduled";
   const e = await readEpoch(pool, day);
-  const date = nyDate(e.cutoff);
+  const date = CAL.dateOf(e.cutoff);
   if (e.state === State.Scheduled) {
     if (now < e.cutoff + PROPOSE_DELAY) return `day ${day} (${date}) closes at ${new Date(e.cutoff * 1000).toISOString()}`;
     const lastDate = await lastSettledDate(pool, st), fake = await realSession(date, e.cutoff, lastDate);
@@ -489,7 +536,7 @@ async function verify(pool, dataDir) {
   if (day > st.lastScheduled) return "nothing scheduled";
   const e = await readEpoch(pool, day);
   if (e.state !== State.Proposed) return `day ${day} not proposed (state ${e.state})`;
-  const date = nyDate(e.cutoff), lastDate = await lastSettledDate(pool, st);
+  const date = CAL.dateOf(e.cutoff), lastDate = await lastSettledDate(pool, st);
   const deadline = new Date((e.proposedAt + st.disputeWindowSecs) * 1000).toISOString();
   const key = `perp-verify-${pool.label}-${day}`;
   const keyFile = process.env.PERP_GUARDIAN_KEY_FILE;
@@ -550,7 +597,7 @@ async function adminPropose(pool, day, dataDir) {
   if (day !== st.lastSettled + 1) throw new Error(`day ${day} is not next in line (the next is ${st.lastSettled + 1})`);
   const e = await readEpoch(pool, day);
   if (e.state !== State.Scheduled) throw new Error(`day ${day} is not waiting for a proposal (state ${e.state})`);
-  const date = nyDate(e.cutoff);
+  const date = CAL.dateOf(e.cutoff);
   if (now < e.cutoff + PROPOSE_DELAY) throw new Error(`day ${day} (${date}): too soon after the bell, try after ${new Date((e.cutoff + PROPOSE_DELAY) * 1000).toISOString()}`);
   const ov = dividendOverrideFromEnv();
   const overrides = { ...dividendOverrides(pool, dataDir), ...(ov ? { [date]: { ...ov, at: new Date().toISOString() } } : {}) };
@@ -569,11 +616,90 @@ async function adminPropose(pool, day, dataDir) {
   return `day ${day} (${date}) proposed by the admin at ${Number(r.value) / 1e8}${mv !== null ? `, ${pct(mv)}` : ""}${ov ? ` with the dividend override $${ov.amount}` : ""} (${tx}); evidence ${file}`;
 }
 
+// What a retired pool may still hold and be left alone (audit 2026-12-03 reliability 清單外-2, whitebox-app #3): dust
+// below PERP_RETIRED_DUST_RAW raw units (0.01 of an 8-decimal token) and its treasury's own fee shares. Otherwise one raw
+// unit — or the fee shares nobody exits for the treasury — kept a retired pool scheduled, proposed and settled forever.
+const RETIRED_DUST_RAW = BigInt(process.env.PERP_RETIRED_DUST_RAW ?? 1_000_000);
+/**
+ * Pure: whether a retired pool still holds something a settlement is needed for. `tiers` = [{ held, shares }],
+ * `treasuryShares` = the treasury's sharesOf per tier (its queued exits are not in it, so an exit it asked for still
+ * counts until it fills), `depIns` = entries waiting in the days after the last settled one. Others' tokens and waiting
+ * entries below `dustRaw` do not count. Returns { holds, others, queued, treasuryOnly } (treasuryOnly: nothing else is
+ * left but the treasury's own shares).
+ */
+export function retiredHolds({ tiers, treasuryShares = [], depIns = [], dustRaw = RETIRED_DUST_RAW }) {
+  let others = 0n, mine = false;
+  tiers.forEach((t, i) => {
+    const ts = treasuryShares[i] ?? 0n;
+    if (ts > 0n) mine = true;
+    if (t.shares === 0n) return;
+    const sh = t.shares > ts ? t.shares - ts : 0n;
+    others += (t.held * sh) / t.shares;
+  });
+  const queued = depIns.reduce((a, x) => a + x, 0n);
+  const holds = others >= dustRaw || queued >= dustRaw;
+  return { holds, others, queued, treasuryOnly: !holds && mine };
+}
+/** retiredHolds of a pool, read from the chain (its tiers, its treasury's shares, the entries waiting). */
+export async function holdsAnything(pool, st) {
+  const p = contract(pool);
+  const [n, treasury] = await withRetry(() => Promise.all([p.read.tierCount(), p.read.treasury()]), 4, `${pool.label} tiers`);
+  const idx = [...Array(Number(n)).keys()];
+  const [tiers, tShares] = await withRetry(() => Promise.all([Promise.all(idx.map((i) => p.read.tierInfo([i]))), Promise.all(idx.map((i) => p.read.sharesOf([treasury, i])))]), 4, `${pool.label} tiers`);
+  const reads = [];
+  for (let d = st.lastSettled + 1; d <= st.lastScheduled; d++) for (const i of idx) for (const b of [0, 1]) reads.push([d, i, b]);
+  const bs = await withRetry(() => Promise.all(reads.map(([d, i, b]) => p.read.batch([BigInt(d), i, b]))), 4, `${pool.label} batches`);
+  return { ...retiredHolds({ tiers, treasuryShares: tShares, depIns: bs.map((b) => b.depIn) }), treasury };
+}
+
+/** The addresses still holding shares in a retired pool, other than its treasury (fix review K9): every address that
+ *  ever entered, from the pool's event index in DATA_DIR (the site's, perp-site.mjs, on the same host; another
+ *  directory in PERP_INDEX_DATA_DIR), with its shares
+ *  and their tokens per tier. null when there is no index here. At most `max` addresses are read. */
+export async function retiredHolders(pool, dataDir, treasury, { max = 500 } = {}) {
+  let text;
+  try { text = fs.readFileSync(path.join(poolDir(pool, dataDir), "events.jsonl"), "utf8"); } catch { return null; }
+  const users = new Set();
+  for (const l of text.split("\n")) { if (!l) continue; try { const r = JSON.parse(l); if (r.ev === "DepositRequested" && isAddr(r.a?.user)) users.add(r.a.user.toLowerCase()); } catch {} }
+  users.delete(String(treasury).toLowerCase());
+  const p = contract(pool), n = Number(await withRetry(() => p.read.tierCount(), 4, `${pool.label} tiers`));
+  const tiers = await withRetry(() => Promise.all([...Array(n).keys()].map((i) => p.read.tierInfo([i]))), 4, `${pool.label} tiers`);
+  const out = [];
+  for (const u of [...users].slice(0, max)) {
+    const sh = await withRetry(() => Promise.all(tiers.map((_, i) => p.read.sharesOf([u, i]))), 4, `${pool.label} shares`);
+    sh.forEach((x, i) => { if (x > 0n) out.push({ user: u, tier: i, shares: x, tokens: tiers[i].shares ? (tiers[i].held * x) / tiers[i].shares : 0n }); });
+  }
+  return out;
+}
+const SCHEDULE_RETIRED = new Set(String(process.env.PERP_SCHEDULE_RETIRED ?? "").split(",").map((x) => x.trim()).filter(Boolean));
+const tok = (raw) => (Number(raw) / 1e8).toFixed(4);
+
 /** One pool's tick. */
 async function runPool(pool, wallet, dataDir) {
   const now = await chainNow();
   let st = await readState(pool);
-  await scheduleAhead(pool, wallet, st, now);
+  // a retired pool that holds nothing gets no new days; the days already scheduled are still settled (an entry sent
+  // straight to the contract into one of them must not wait for a catch-up), and once none is left it is left alone
+  const h = pool.retired ? await holdsAnything(pool, st) : null, empty = !!h && !h.holds;
+  const daysLeft = st.lastScheduled - st.lastSettled;
+  if (empty) {
+    log(pool, `retired and empty (nothing but dust and the treasury's own fee shares; no entry waiting): no new days scheduled${daysLeft > 0 ? `; days ${st.lastSettled + 1}–${st.lastScheduled} are still settled` : ""}`);
+    const how = daysLeft > 0
+      ? `while days are scheduled (${daysLeft} left; the last cutoff ${new Date(Number((await readEpoch(pool, st.lastScheduled)).cutoff) * 1000).toISOString()}). After that nothing more is settled there unless one more day is scheduled for them: on the job's host, one run with PERP_SCHEDULE_RETIRED=${pool.label} (deploy/base-vault.md §6c)`
+      : `but no day is scheduled any more: the operator must schedule one for them — on the job's host, one run of the daily job with PERP_SCHEDULE_RETIRED=${pool.label} (deploy/base-vault.md §6c); it is then settled as usual`;
+    // the treasury's fee shares are the last thing in it: it should exit them while days are scheduled
+    if (h.treasuryOnly) notify(`${title(pool)}: only the old treasury's fee shares are left in this retired pool`, `Everyone else has left ${pool.address}. Its treasury (${h.treasury}) still holds its fee shares: exit them ${how}; then scripts/base-vault-init.mjs retire-treasury --treasury-key <its key> (deploy/base-vault.md §6b).`, `perp-retired-treasury-${pool.label}${daysLeft > 0 ? "" : "-noday"}`, daysLeft > 0 ? 1440 : 7 * 1440);
+    // holders below the dust threshold: named once, with how they get out (they no longer keep the pool scheduled)
+    if (h.others > 0n) {
+      const list = await retiredHolders(pool, process.env.PERP_INDEX_DATA_DIR || dataDir, h.treasury).catch(() => null);
+      const names = list == null ? "(no event index on this host to name them)" : list.length ? list.slice(0, 25).map((x) => `${x.user} tier ${x.tier}: ${tok(x.tokens)} tokens`).join("\n") + (list.length > 25 ? `\n… and ${list.length - 25} more` : "") : "(none found in the index)";
+      notify(`${title(pool)}: holders below the dust threshold are left in this retired pool`, `${tok(h.others)} tokens in all, under PERP_RETIRED_DUST_RAW (${tok(RETIRED_DUST_RAW)}), so they no longer keep the pool scheduled:\n${names}\nThey exit (the site's exit button on the retired pool, or requestRedeem) ${how}.`, `perp-retired-dust-${pool.label}`, 60 * 24 * 30);
+    }
+    if (daysLeft <= 0 && SCHEDULE_RETIRED.has(pool.label)) {
+      const n = await scheduleAhead(pool, wallet, st, now, { max: 1 });
+      log(pool, n ? "PERP_SCHEDULE_RETIRED: one more day scheduled for what is left" : "PERP_SCHEDULE_RETIRED: no session to schedule");
+    } else if (daysLeft <= 0) { log(pool, "retired and empty, nothing scheduled: left alone"); return; }
+  } else await scheduleAhead(pool, wallet, st, now);
   // a tick may settle one day and propose the next (backlog after downtime): a few steps at most
   for (let i = 0; i < 4; i++) {
     st = await readState(pool);

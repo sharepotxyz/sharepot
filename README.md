@@ -465,7 +465,7 @@ The EVM side, on a local chain (Foundry: `forge`, `anvil`, `cast`):
 ```bash
 cd evm && forge test                                                              # the 17 contract tests
 anvil &                                                                           # a local chain; account 0 = admin
-PROPOSER=<addr> TREASURY=<addr> MOCK_STOCKS="TSLA AMZN" forge script script/Deploy.s.sol --rpc-url http://127.0.0.1:8545 --private-key <key> --broadcast
+PROPOSER=<addr> TREASURY=<addr> MOCK_STOCKS="TSLA AMZN" forge script script/Deploy.s.sol --rpc-url http://127.0.0.1:8545 --broadcast --unlocked --sender <an anvil account>
 # put the printed addresses into a chains.json entry ("local": rpc, pot, deployBlock 0, stocks with thresholdsBps), then
 cd ../server && EVM_CHAIN=local EVM_CHAINS=./chains.local.json EVM_PROPOSER_KEY_FILE=<file> node evm/open-markets.mjs
 EVM_CHAIN=local EVM_CHAINS=./chains.local.json EVM_PROPOSER_KEY_FILE=<file> node evm/resolve.mjs

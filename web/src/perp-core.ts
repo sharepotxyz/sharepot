@@ -64,7 +64,18 @@ export const short = (a: string) => a.slice(0, 6) + "…" + a.slice(-4);
 /** Explorer links: only a well-formed hash or address ever goes into an href. */
 export const txLink = (h: string, label = pt("tx")) => (hex(h, 64) && EVM.explorer ? ` <a href="${esc(EVM.explorer)}/tx/${esc(h)}" target="_blank" rel="noopener">${esc(label)}</a>` : "");
 export const addrLink = (a: string, label = short(a), explorer = EVM.explorer) => (hex(a, 40) && explorer ? `<a class="mono" href="${esc(explorer)}/address/${esc(a)}" target="_blank" rel="noopener">${esc(label)}</a>` : esc(label));
-export const errText = (e: any) => String(e?.shortMessage ?? e?.details ?? e?.message ?? e).split("\n")[0].slice(0, 200);
+/** The name of the contract's own error behind `e` (viem decodes it from the ABI it was called with), or null. */
+export const errName = (e: any): string | null => {
+  for (let x = e, i = 0; x && i < 10; x = x.cause, i++) { const n = x?.data?.errorName; if (typeof n === "string" && /^\w{1,40}$/.test(n) && n !== "Error" && n !== "Panic") return n; }
+  return null;
+};
+/** An error in the page's language when there are words for the contract's error (perr.<Name>), else viem's short
+ *  message, one line. */
+export const errText = (e: any) => {
+  const n = errName(e);
+  if (n && dict[`perr.${n}`]) return pt(`perr.${n}`);
+  return String(e?.shortMessage ?? e?.details ?? e?.message ?? e).split("\n")[0].slice(0, 200);
+};
 /** GET /api/… on this site; throws on a non-2xx answer. */
 export async function api<T = any>(path: string): Promise<T> {
   const r = await fetch("/api" + path, { headers: { accept: "application/json" } });
@@ -77,10 +88,29 @@ export async function api<T = any>(path: string): Promise<T> {
 /** One live pool per stock (config.ts PERP.pools, from chains.json), in the order the site shows them. */
 export type Pool = PerpPool;
 export const POOLS: Pool[] = PERP.pools.filter((p) => !p.retired);
-/** Every pool the site shows: the live ones only. A pool marked retired in chains.json is not shown anywhere (My
- *  activity, ?pool=<address>, the docs' contract list); to show such pools to their holders again: `= PERP.pools`.
- *  (2026-11-20: the three pools retired on 11-18 were then removed from chains.json altogether, see git log.) */
-export const ALL_POOLS: Pool[] = POOLS;
+/** The retired pools (the v1 pools, from before the vaults): their holders exit and withdraw there, nobody enters. */
+export const RETIRED: Pool[] = PERP.pools.filter((p) => p.retired);
+/** Every pool the site shows: the live ones, then the retired ones (My activity, ?pool=<address>, the docs). */
+export const ALL_POOLS: Pool[] = [...POOLS, ...RETIRED];
+const poolOf = (x: any, retired: boolean): Pool | null => x && hex(x.pool, 40) && hex(x.token, 40) && /^[A-Z]{1,6}$/.test(x.symbol ?? "") && /^[A-Za-z]{1,8}$/.test(x.tokenSymbol ?? "")
+  ? { symbol: x.symbol, tokenSymbol: x.tokenSymbol, address: x.pool, token: x.token, retired: retired || x.retired === true } : null;
+/** The site's word on which pools are live (/api/health `pools`) and which are retired (`retiredPools`; an entry of
+ *  `pools` marked `retired` counts as retired too), applied in place: a pool the build knows keeps its object (pages
+ *  hold it), a new one is added. Ignored unless at least one live pool is listed. True when anything changed. */
+export function applyPoolLists(live: unknown, retired: unknown): boolean {
+  const L = (Array.isArray(live) ? live : []).map((x) => poolOf(x, false)).filter((p): p is Pool => !!p);
+  const Rt = [...L.filter((p) => p.retired), ...(Array.isArray(retired) ? retired : []).map((x) => poolOf(x, true)).filter((p): p is Pool => !!p)];
+  const Lv = L.filter((p) => !p.retired);
+  if (!Lv.length) return false;
+  const known = new Map(ALL_POOLS.map((p) => [p.address.toLowerCase(), p] as [string, Pool]));
+  const seen = new Set<string>();
+  const take = (p: Pool) => { const k = p.address.toLowerCase(); if (seen.has(k)) return null; seen.add(k); const o = known.get(k); if (!o) return p; o.retired = p.retired; return o; };
+  const nl = Lv.map(take).filter((p): p is Pool => !!p), nr = Rt.map(take).filter((p): p is Pool => !!p);
+  const same = (a: Pool[], b: Pool[]) => a.length === b.length && a.every((p, i) => p === b[i]);
+  if (same(POOLS, nl) && same(RETIRED, nr)) return false;
+  POOLS.splice(0, POOLS.length, ...nl); RETIRED.splice(0, RETIRED.length, ...nr); ALL_POOLS.splice(0, ALL_POOLS.length, ...nl, ...nr);
+  return true;
+}
 /** "NVDA", or "NVDA (old pool)" for a retired one. */
 export const poolLabel = (p: Pool) => (p.retired ? pt("pool.old", { sym: p.symbol }) : p.symbol);
 const NAMES: Record<string, string> = { NVDA: "NVIDIA", TSLA: "Tesla", META: "Meta" };
@@ -135,6 +165,10 @@ export const erc20 = [
   parseAbiItem("function allowance(address, address) view returns (uint256)"),
   parseAbiItem("function approve(address, uint256) returns (bool)"),
   parseAbiItem("function mint(address to, uint256 amount)"),
+  // the test tokens (evm/src/MockStock.sol, also the mock USDC): a mint is capped per call; their errors, decoded
+  parseAbiItem("function mintCap() view returns (uint256)"),
+  parseAbiItem("error MintTooLarge()"), parseAbiItem("error IsPaused()"), parseAbiItem("error Blocked(address account)"),
+  parseAbiItem("error InsufficientBalance()"), parseAbiItem("error InsufficientAllowance()"),
 ];
 export const read = (pool: Pool, functionName: string, args: unknown[] = []) => pc.readContract({ address: pool.address as Address, abi, functionName, args } as any) as Promise<any>;
 export const MAXU = 2n ** 256n - 1n;
@@ -165,6 +199,14 @@ export type St = {
   /** Set when this page is not talking to the pool it was built for (wrong chain, or the pool's token is not the one
    *  the page would ask to approve): nothing may be sent then. */
   problem: string | null;
+  /** Version 2 pools: requests for a close stop this many seconds before its bell (the gap is the vaults' alone); 0 on
+   *  a version 1 (retired) pool. The vaults the pool lists (allowed in that gap), its treasury. */
+  userLead: number; vaults: string[]; treasury: string;
+  /** Per close not settled yet (day → per tier): tokens waiting to enter (before fees) and the exits asked, in tokens at
+   *  today's share value. For the next close forecast (what can still be taken back and what cannot). */
+  queue: Map<number, { dep: bigint[]; out: bigint[] }>;
+  /** The browser's clock (seconds) when `now` was read: the chain's clock runs ahead or behind by now − readAt. */
+  readAt: number;
 };
 /** An exit: `ready` once its close settled (tokens = what a claim pays); before that, tokens is an estimate at today's
  *  share value. `ep` is the close it fills at (after skipped days), for saying why it is still waiting. */
@@ -195,10 +237,13 @@ export async function loadState(pool: Pool): Promise<St> {
   // Round 1, one batched request: everything that depends on nothing else — including the first 4 tiers (this pool
   // has 4; a read past tierCount fails, and a failed read also makes viem fetch its offchain-lookup chunk — another
   // request — so no more are asked than a pool usually has; a 5th, if a pool ever has one, follows on its own).
-  const [blk, lastScheduled, lastSettled, lastValue, openEpoch, dispute, feeBps, fundingBps, paused, treasury, hedge, n, chainId, poolToken, ...tierRaw] = await Promise.all([
+  // (a retired pool is a version 1 contract: it has no user lead and no vault list, and asking would fail the read)
+  const [blk, lastScheduled, lastSettled, lastValue, openEpoch, dispute, feeBps, fundingBps, paused, treasury, hedge, n, chainId, poolToken, lead, vaults, ...tierRaw] = await Promise.all([
     pc.getBlock({ blockTag: "latest" }), rd("lastScheduled"), rd("lastSettled"), rd("lastValue"), rd("openEpoch"), rd("disputeWindowSecs"),
     rd("feeBps"), rd("fundingBps"), rd("paused"), rd("treasury"), rd("hedgeTier"), rd("tierCount"), pc.getChainId(), rd("token"),
+    pool.retired ? 0n : rd("userLeadSecs").catch(() => 0n), pool.retired ? [] : rd("vaults").catch(() => []),
     ...[0, 1, 2, 3].map((i) => rd("tierInfo", [i]).catch(() => null))]);
+  const readAt = Date.now() / 1000;
   for (let i = tierRaw.length; i < Number(n); i++) tierRaw.push(await rd("tierInfo", [i]).catch(() => null));
   const problem = chainId !== EVM.chainId ? `this page expects chain ${EVM.chainId} but its RPC answers for chain ${chainId}`
     : String(poolToken).toLowerCase() !== pool.token.toLowerCase() ? "the pool's token is not the one this page was built for" : null;
@@ -214,13 +259,21 @@ export async function loadState(pool: Pool): Promise<St> {
   for (let d = from; d <= Math.min(sched, from + 6); d++) ahead.push(d);
   const waitDays: number[] = []; for (let d = ls + 1; d <= Math.min(sched, from, ls + 8); d++) waitDays.push(d);
   const [eps, settled, tSh, waitRaw] = await Promise.all([Promise.all(ahead.map((d) => epoch(pool, d))), ls ? epoch(pool, ls) : Promise.resolve(null), rd("sharesOf", [treasury, Number(hedge)]),
-    Promise.all(waitDays.flatMap((d) => [...Array(Number(n)).keys()].flatMap((i) => [0, 1].map(async (b) => ({ i, dep: ((await rd("batch", [BigInt(d), i, b])) as any).depIn as bigint })))))]);
-  const waiting = [...Array(Number(n))].map(() => 0n); for (const w of waitRaw) waiting[w.i] += w.dep;
+    Promise.all(waitDays.flatMap((d) => [...Array(Number(n)).keys()].flatMap((i) => [0, 1].map(async (b) => ({ d, i, b: (await rd("batch", [BigInt(d), i, b])) as any })))))]);
+  const waiting = [...Array(Number(n))].map(() => 0n), queue = new Map<number, { dep: bigint[]; out: bigint[] }>();
+  for (const w of waitRaw) {
+    const t = tiers[w.i], dep = (w.b.depIn ?? w.b[0]) as bigint, redIn = (w.b.redIn ?? w.b[2]) as bigint, gen = Number(w.b.gen ?? w.b[4]);
+    waiting[w.i] += dep;
+    if (!queue.has(w.d)) queue.set(w.d, { dep: tiers.map(() => 0n), out: tiers.map(() => 0n) });
+    const q = queue.get(w.d)!; q.dep[w.i] += dep;
+    if (redIn > 0n && t && gen === t.gen && t.shares > 0n) q.out[w.i] += (redIn * t.held) / t.shares;   // an exit of an older generation pays nothing
+  }
   const h = tiers[Number(hedge)];
   const treasuryTok = h && h.shares > 0n ? ((tSh as bigint) * h.held) / h.shares : 0n;   // = sharesToTokens, from the tier's own books
   let last = settled; for (let d = ls; last && last.state !== SETTLED && d > 1; ) last = await epoch(pool, --d);   // only after a skipped day
   return { pool, now, problem, lastScheduled: sched, lastSettled: ls, lastValue, dispute: Number(dispute), feeBps: Number(feeBps), fundingBps: Number(fundingBps), paused, tiers, hedge: Number(hedge), treasuryTok, waiting,
-    open: eps.find((e) => e.cutoff > now) ?? null, next: eps.find((e) => e.day === ls + 1) ?? null, settled: last && last.state === SETTLED ? last : null };
+    open: eps.find((e) => e.cutoff > now) ?? null, next: eps.find((e) => e.day === ls + 1) ?? null, settled: last && last.state === SETTLED ? last : null,
+    userLead: Number(lead), vaults: (vaults as string[]).filter((a) => hex(a, 40)), treasury: String(treasury), queue, readAt };
 }
 
 const exitDaysKey = (pool: Pool, user: string) => `sharepot.perp.exits.${pool.address.toLowerCase()}.${user.toLowerCase()}`;

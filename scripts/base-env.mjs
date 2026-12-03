@@ -13,7 +13,8 @@ const env = {
   VITE_CHAIN: "evm", VITE_EVM_CHAIN_ID: String(c.chainId), VITE_EVM_NAME: String(c.name).replace(/[^A-Za-z0-9 .\-]/g, ""),
   VITE_EVM_RPC: url(c.rpc, "rpc"), VITE_EVM_EXPLORER: url(c.explorer, "explorer"), VITE_EVM_TEST: c.test === true ? "1" : "0",
   // the pools, one per stock, in the order the site shows them; every field checked, so the JSON needs no escaping
-  VITE_PERPS: JSON.stringify((Array.isArray(c.perps) && c.perps.length ? c.perps : fail("no perps")).map((p, i) => ({
+  // a pool not deployed yet (`"pool": ""`, a placeholder: deploy/base-vault.md) is left out; anything else must be whole
+  VITE_PERPS: JSON.stringify((Array.isArray(c.perps) && c.perps.length ? c.perps : fail("no perps")).map((p, i) => [p, i]).filter(([p]) => p.pool !== "").map(([p, i]) => ({
     symbol: /^[A-Z]{1,6}$/.test(p.symbol ?? "") ? p.symbol : fail(`perps[${i}].symbol`),
     tokenSymbol: /^[A-Za-z]{1,8}$/.test(p.tokenSymbol ?? "") ? p.tokenSymbol : fail(`perps[${i}].tokenSymbol`),
     pool: addr(p.pool, `perps[${i}].pool`), token: addr(p.token, `perps[${i}].token`),
@@ -21,7 +22,7 @@ const env = {
   }))),
 };
 const built = JSON.parse(env.VITE_PERPS), live = built.filter((p) => !p.retired);
-if (!live.length) fail("every pool is retired");
+if (!live.length) fail(`every deployed pool is retired${c.perps.some((p) => p.pool === "" && p.retired !== true) ? " and the new pools are placeholders: fill in their addresses first (deploy/base-vault.md)" : ""}`);
 if (new Set(live.map((p) => p.symbol)).size !== live.length) fail("two live pools with one symbol");
 if (new Set(built.map((p) => p.pool.toLowerCase())).size !== built.length) fail("one pool listed twice");
 for (const [k, v] of Object.entries(env)) console.log(`export ${k}='${v}'`);

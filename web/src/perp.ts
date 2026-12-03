@@ -5,7 +5,7 @@
 import type { Address } from "viem";
 import type { Session } from "./wallet-evm";
 import {
-  geo, noSend, LOCALE, MAXU, MIN_AMOUNT, amountProblem, POOLS, PROPOSED, TESTNET, abi, bindPoolTabs, pickedPool, poolTabs, rawToStr, read, erc20, errText, esc, exposures, fillOf, fmtDate, fmtTime, fundingDaily, left,
+  geo, noSend, LOCALE, MAXU, MIN_AMOUNT, amountProblem, ALL_POOLS, POOLS, PROPOSED, TESTNET, abi, bindPoolTabs, pickedPool, poolTabs, rawToStr, read, erc20, errText, esc, exposures, fillOf, fmtDate, fmtTime, fundingDaily, left,
   loadMine, loadState, netLev, parseAmount, pct, price, pt, rememberExit, poolLabel, symbolList, tierCls, tokenList, tierKey, tok, txLink, usd, waitWhy, type Mine, type Pool, type St,
 } from "./perp-core";
 import { health, mountShell, onHealth, onSession, refreshWallet } from "./perp-shell";
@@ -91,7 +91,7 @@ function marketCard(s: St) {
   // three tiles (they wrap, never squeeze): the next close, the last settled close, the funding rate
   const tile = (label: string, value: string, sub: string, sub2 = "") => `<div class="ptile"><span>${esc(label)}</span><b>${esc(value)}</b>${sub ? `<small>${esc(sub)}</small>` : ""}${sub2 ? `<small>${esc(sub2)}</small>` : ""}</div>`;
   const tiles = `<div class="ptiles">
-    ${!s.open ? tile(pt("mk.nextClose"), pt("mk.noneScheduled"), "") : tile(pt("mk.nextClose"), s.open.cutoff > now ? left(s.open.cutoff, now) : fmtTime(s.open.cutoff), s.open.cutoff > now ? fmtTime(s.open.cutoff) : "", s.open.cutoff > now ? ext.deadlineNote(s.open.cutoff, now) : "")}
+    ${!s.open ? tile(pt("mk.nextClose"), pt("mk.noneScheduled"), "") : tile(pt("mk.nextClose"), s.open.cutoff > now ? left(s.open.cutoff, now) : fmtTime(s.open.cutoff), s.open.cutoff > now ? fmtTime(s.open.cutoff) : "", s.open.cutoff > now ? ext.deadlineNote(s.open.cutoff, now, s.pool) : "")}
     ${s.settled ? ((lc) => tile(lc?.label ?? pt("mk.lastClose"), usd(px), lc?.sub ?? fmtDate(s.settled!.cutoff), lc?.sub2 ?? ""))(ext.lastCloseTile(s)) : tile(pt("mk.lastClose"), "—", pt("mk.noCloseYet"))}
     ${tile(pt("mk.funding"), pt("mk.fundDay", { pct: pct(Math.abs(f), 3) }), pt("mk.fundYear", { who, pct: pct(Math.abs(f) * 252, 1) }))}
   </div>`;
@@ -162,7 +162,7 @@ function orderCard(s: St) {
       ${scenarioChart(S, k, kFull, net > 0n ? (Number(net) / 1e8) * price(s) : 0)}
       ${why && !actsLong ? `<div class="note pwarn">${esc(why)}</div>` : ""}${ext.previewAlt(s, t, net)}
       <div class="ptiles sm">${tile(pt("ord.funding"), funding)}${tile(pt("ord.zero"), zero)}${tile(pt("ord.fee"), pt("ord.feeVal", { pct: pct(s.feeBps / 1e4, 1), n: tok(fee, 8), tok: s.pool.tokenSymbol }))}</div>
-      ${s.open ? `<div class="note">${esc(pt("ord.priceShort", { time: fmtTime(s.open.cutoff) }))}${!locked && ext.deadlineNote(s.open.cutoff, Date.now() / 1000) ? `<br>${esc(ext.deadlineNote(s.open.cutoff, Date.now() / 1000))}` : ""}</div>${Math.abs(k) > 1.05 ? `<details class="pdecay"${decayOpen ? " open" : ""}><summary>${esc(pt("ord.decayShort"))} ⓘ</summary><div class="note">${esc(pt("ord.decay"))}</div></details>` : ""}` : ""}
+      ${s.open ? `<div class="note">${esc(pt("ord.priceShort", { time: fmtTime(s.open.cutoff) }))}${!locked && ext.deadlineNote(s.open.cutoff, Date.now() / 1000, s.pool) ? `<br>${esc(ext.deadlineNote(s.open.cutoff, Date.now() / 1000, s.pool))}` : ""}</div>${Math.abs(k) > 1.05 ? `<details class="pdecay"${decayOpen ? " open" : ""}><summary>${esc(pt("ord.decayShort"))} ⓘ</summary><div class="note">${esc(pt("ord.decay"))}</div></details>` : ""}` : ""}
     </div>
     ${locked && s.open ? `<div class="note pwarn">${esc(lockWords(s).note)}</div>` : ""}
     ${over ? `<div class="note warn">${esc(pt("ord.tooBig"))}</div>` : ""}
@@ -204,7 +204,10 @@ function render() {
   // the hero names every stock (the site is not one stock's); the tabs under it pick the pool shown below
   const hero = `<section class="phero"><h1>${pt("hero.h1", { sym: esc(symbolList("disjunction")) })}</h1><ol class="psteps">${[["hero.s1", tokenList()], ["hero.s2", pt("hero.s2d")], ["hero.s3", pt("hero.s3d")]].map(([k, d], i) => `<li><i>${i + 1}</i><b>${esc(pt(k))}</b><small>${esc(d)}</small></li>`).join("")}</ol>${TESTNET ? `<a class="btn pfaucetcta" href="/faucet">${esc(pt("hero.faucet"))}</a>` : ""}${geo.blocked ? `<div class="note warn">${pt("rules.7", { sym: esc(symbolList()) })}</div>` : ""}</section>`;
   if (!pool) { root.innerHTML = hero + `<div class="note">Not deployed on this network yet.</div>`; return; }
-  const tabs = poolTabs(pool, (p) => `<span class="pstockpx">${closes[p.symbol] ? usd(closes[p.symbol]!) : closes[p.symbol] === null ? esc(pt("tab.noClose")) : "…"}</span>`);
+  // the retired pools (exits only) under the live ones, each a link to its own page; none on a chain without any
+  const old = ALL_POOLS.filter((p) => p.retired);
+  const tabs = poolTabs(pool, (p) => `<span class="pstockpx">${closes[p.symbol] ? usd(closes[p.symbol]!) : closes[p.symbol] === null ? esc(pt("tab.noClose")) : "…"}</span>`)
+    + (old.length ? `<div class="pretired"><span class="note">${esc(pt("ret.row"))}</span>${old.map((p) => `<a class="pchip${p === pool ? " on" : ""}" href="/?pool=${esc(p.address)}"${p === pool ? ' aria-current="page"' : ""}>${esc(poolLabel(p))}</a>`).join("")}</div>` : "");
   const retryBtn = `<button class="ghost" id="pretry">${esc(pt("err.retry"))}</button>`;
   if (!st) {
     root.innerHTML = hero + tabs + (loadErr ? `<div class="card pwarn perr" title="${esc(loadErr)}"><p>${esc(pt("err.readPools"))}</p>${retryBtn}</div>` : `<div class="note">${esc(pt("loading"))}</div>`);
@@ -303,7 +306,8 @@ function bind() {
 mountShell("pool");
 document.title = `SharePot Perp · ${pool?.symbol ?? ""}`;
 onSession((s) => { session = s; refresh(); });
-onHealth(() => render());
+// the site's pool lists may name a pool this build did not know (?pool=<address> of a retired one): show it once known
+onHealth(() => { const p = new URLSearchParams(location.search).get("pool") ? pickedPool() : null; if (p && p !== pool) switchPool(p); else render(); });
 ext.onExtra(() => render());
 render();
 refresh();
