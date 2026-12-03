@@ -128,15 +128,14 @@ async function main() {
   const pauseFile = path.join(DIR, "keeper.pause"), pausedFile = path.join(DIR, "keeper.paused"), keeperData = path.join(DIR, "keeper-data"), bin = path.join(DIR, "bin");
   fs.mkdirSync(bin, { recursive: true });
   fs.writeFileSync(path.join(bin, "scp"), `#!/bin/sh\nwhile [ $# -gt 0 ]; do case "$1" in -q) shift;; -o|-i) shift 2;; *) break;; esac; done\nfor a in "$@"; do last="$a"; done\ndir="$FAKE_REMOTE/\${last#*:}"; [ -d "$dir" ] || { echo "scp: $dir: no such directory" >&2; exit 1; }\nn=$#; i=1; for a in "$@"; do [ $i -lt $n ] && cp "$a" "$dir"; i=$((i+1)); done\n`, { mode: 0o755 });
-  // its alerts are kept (title, body, key; NUL-separated) to check that nothing went wrong that it would have reported
-  const alertStub = path.join(bin, "alert"), alertsFile = path.join(DIR, "keeper-alerts.bin");
-  fs.writeFileSync(alertStub, `#!/bin/sh\nprintf '%s\\0' "$1" "$2" "$3" >> '${alertsFile}'\n`, { mode: 0o755 });
-  const keeperAlerts = () => { try { const p = fs.readFileSync(alertsFile, "utf8").split("\0"); const o = []; for (let i = 0; i + 2 < p.length; i += 3) o.push(p[i]); return o; } catch { return []; } };
+  // its alerts go to a spool, as on Tokyo (the root wrapper forwards them): kept to check nothing went wrong it reported
+  const alertsFile = path.join(DIR, "keeper-alerts.jsonl");
+  const keeperAlerts = () => { try { return fs.readFileSync(alertsFile, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l).title); } catch { return []; } };
   fs.writeFileSync(path.join(bin, "ssh"), `#!/bin/sh\nwhile [ $# -gt 0 ]; do case "$1" in -o|-i) shift 2;; *) break;; esac; done\nshift; cd "$FAKE_REMOTE" && sh -c "$*"\n`, { mode: 0o755 });
   run("keeper", `while true; do if [ -f '${pauseFile}' ]; then touch '${pausedFile}'; else rm -f '${pausedFile}'; node server/solana-vault/keeper.mjs; fi; sleep 1; done`,
     { VAULT_KEEPER_KEY_FILE: keyFile.keeper, VAULT_DESK_KEY_FILE: keyFile.desk, FAUCET_KEYPAIR: keyFile.faucet, VAULT_GAP_MARGIN_SECS: String(MARGIN), VAULT_RUN_DEADLINE_SECS: "60",
       DATA_DIR: keeperData, SOLANA_PERP_FAKE_FILE: fakeFile, VAULT_PUSH_HOST: "sharepot@site.invalid", VAULT_PUSH_KEY: path.join(DIR, "keys", "no-such-key"), VAULT_PUSH_DIR: "data",
-      PATH: `${bin}:${process.env.PATH}`, FAKE_REMOTE: DIR, NOTIFY_EXEC: alertStub, NOTIFY_STATE: path.join(DIR, "keeper-notify.json") });
+      PATH: `${bin}:${process.env.PATH}`, FAKE_REMOTE: DIR, NOTIFY_EXEC: "", NOTIFY_SPOOL: alertsFile, NOTIFY_STATE: path.join(DIR, "keeper-notify.json") });
   run("site", "exec node server/solana-perp/site.mjs", { PORT: String(PORT), STATIC_DIR: path.join(REPO, "web/dist-solana-perp-vault-e2e"), FAUCET_KEYPAIR: keyFile.faucet, FAUCET_TOKENS: "20", FAUCET_USDC: "10000", SYNC_SECS: "5", SOLANA_PERP_FAKE_FILE: fakeFile });
   await waitFor("site", async () => { try { return (await fetch(`${SITE}/api/health`)).ok; } catch { return false; } }, 60);
   const health = await waitFor("health with the user lead", async () => { const h = await (await fetch(`${SITE}/api/health`)).json(); return h.userLeadSecs === LEAD ? h : null; }, 90);
@@ -392,8 +391,8 @@ async function main() {
   check("keeper: no failed run (and every publish to the site went through)", failed.length === 0, failed.slice(0, 3).join(" | ").slice(0, 400));
   const streaks = JSON.parse(fs.readFileSync(path.join(keeperDir, "vault-streaks.json"), "utf8"));
   const siteDir = path.join(DIR, "data", "perp", "solana-localnet", P.address), vfiles = (d) => fs.readdirSync(d).filter((f) => /^vault-[a-z]+\.json$/.test(f)).sort().join(",");
-  check("the keeper keeps its streaks and gap record on its own host and publishes the plan, the history and its status to the site's",
-    streaks.pool === P.address && streaks.short >= 3 && vfiles(keeperDir) === "vault-gap.json,vault-history.json,vault-plan.json,vault-status.json,vault-streaks.json" && vfiles(siteDir) === "vault-history.json,vault-plan.json,vault-status.json"
+  check("the keeper keeps its streaks, gap record and in-flight sends on its own host and publishes the plan, the history and its status to the site's",
+    streaks.pool === P.address && streaks.short >= 3 && vfiles(keeperDir) === "vault-gap.json,vault-history.json,vault-inflight.json,vault-plan.json,vault-status.json,vault-streaks.json" && vfiles(siteDir) === "vault-history.json,vault-plan.json,vault-status.json"
     && fs.readFileSync(path.join(siteDir, "vault-history.json"), "utf8") === fs.readFileSync(path.join(keeperDir, "vault-history.json"), "utf8"), `${vfiles(keeperDir)} | ${vfiles(siteDir)}`);
   const hk = await getJson("/api/health");
   check("/api/health: the keeper is fresh, its last gap is recorded, ok", hk.ok === true && hk.vaultKeeper.length === 1 && hk.vaultKeeper[0].stale === false && hk.vaultKeeper[0].ageSecs < 60 && ["done", "none"].includes(hk.vaultKeeper[0].lastGap?.result) && hk.vaultKeeper[0].keeperSol > 1,
@@ -404,6 +403,17 @@ async function main() {
   const entrySig = ve.rows.find((r) => r.ev === "PerpEntered")?.tx, entryTx = entrySig && await conn.getTransaction(entrySig, { commitment: "confirmed", maxSupportedTransactionVersion: 0 });
   const progs = entryTx ? entryTx.transaction.message.compiledInstructions.map((i) => entryTx.transaction.message.staticAccountKeys[i.programIdIndex].toBase58()) : [];
   check("the keeper's transactions carry a compute-unit price (priority fee)", progs[0] === "ComputeBudget111111111111111111111111111111", progs.join(","));
+
+  // ---------------------------------------------------------------- the platform's seed deposit (fix review R-9)
+  const seedFile = save(path.join(DIR, "keys", "seed.json"), Keypair.generate());
+  const seedRun = (yes) => spawnSync("node", ["scripts/solana-vault-init.mjs", "seed", "--seed-key", seedFile, "--faucet-key", keyFile.faucet, "--usdc", "1000", ...(yes ? ["--yes"] : [])], { cwd: REPO, env, encoding: "utf8" });
+  await waitFor("a member window", async () => { const s = await st(), now = await chainNow(), c = await C.currentDay(P, s, now); return c && now < c.cutoff - LEAD - 8; }, DAY * 2);
+  const sd = seedRun(false), sy = seedRun(true), sa = seedRun(false);
+  fs.writeFileSync(path.join(DIR, "seed.log"), [sd, sy, sa].map((r) => r.stdout + r.stderr).join("\n-----\n"));
+  const seedPk = load(seedFile).publicKey, sm = await Promise.all([0, 1].map(async (k) => VC.readMember((await vaultOf(k)).address, seedPk)));
+  check("seed: a dry run sends nothing; --yes deposits $1,000 into each vault; a second run finds both done",
+    sd.status === 0 && (sd.stdout.match(/would deposit \$1000/g) ?? []).length === 2 && sy.status === 0 && (sy.stdout.match(/sent: /g) ?? []).length === 2 && sa.status === 0 && (sa.stdout.match(/: done/g) ?? []).length === 2
+    && sm.every((m) => m && m.depUsdc === 1000n * USD), (sd.stdout + sy.stdout + sa.stdout + sy.stderr).replace(/\s+/g, " ").slice(-400));
 
   console.log(JSON.stringify({ passed: results.filter((r) => r.ok).length, failed: failures, results }, null, 1));
   fs.writeFileSync(path.join(DIR, "results.json"), JSON.stringify(results, null, 1));
