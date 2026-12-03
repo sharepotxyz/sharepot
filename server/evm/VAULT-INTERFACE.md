@@ -99,18 +99,21 @@ USDC/stock `approve` + `deposit`, `withdraw`, `claim`, `syncMember`, mock USDC m
   stale (600 s) or failing (30 min).
   Since the audit of 2026-12-03 (R11, S6) each entry also has `keeperEthUnknown`, `deskEthUnknown` (the balance could not
   be read: not counted as fine), `missed` (its last gap was missed in the last 24 h), `insolvent` (`["stable" | "stock
-  SYM"]`), `sessionsBlocked` (the stable vault's sessions wait on a late pool: 3 of its 4 slots open, or the oldest 12 h
-  past its cutoff), `stuckTx` (transactions of the keeper or the desk unmined past their expiry) and `bad` (any of those,
+  SYM"]`), `sessionsBlocked` (the stable vault's sessions wait on a late or held pool, the oldest 12 h past its close;
+  a request is never refused for that: one for an earlier session joins the latest open one), `stuckTx` (transactions of the keeper or the desk unmined past their expiry) and `bad` (any of those,
   stale or failing); the top-level `ok` is false while any entry is `bad`. `error` is a KIND, never a message: one of
   `settings keys code config timeout insolvent transaction rpc gap-action error`, or null.
   After the contracts' audit fixes (evm/VAULT-SPEC.md §3, §3b): `heldCloses` = `[{ vault: "stable" | "stock", symbol,
   day, reason: "too soon" | "moved" | "rejected" | "window", until }]` (closes the vaults' guard will not price yet;
   `until` = when one releases itself, null for a rejection: it waits for the pool's next close or the admin's ack, and
   null for "window": the pool's dispute window is below the vaults' floor, so time never releases it — the pool's
-  admin raises the window, or the vaults' admin acks the close; any held close makes the entry `bad`), `waiting` = `{ open, pool, symbol, why, oldestKey, lateSecs }` (the stable vault's open
-  sessions and the pool holding them up: why 1–3 its close is held, 4 its last day is not a settlement, 5 it is behind
-  the others; pool null when none), `recoveryPending` (a pool removed from the stable vault still holds something of it:
-  the vault refuses deposits, `RecoveryPending`, until the keeper has recovered it). Plan: a vault whose close is held
+  admin raises the window, or the vaults' admin acks the close; any held close makes the entry `bad`), `waiting` =
+  `{ open, pool, symbol, why, oldestKey, lateSecs }` (the stable vault's open sessions and the pool holding them up:
+  why 1–4 its close is held — the contracts' CloseHeld reasons: too soon, moved, rejected, window — 5 its last day is
+  not a settlement, 6 it is behind the others; pool null when none; contracts of the fix review round 2),
+  `recoveryPending` (a pool removed from the stable vault still holds the vault's own assets — its position at the
+  removal, an exit, loose stock; fee shares paid later do not count: the vault refuses deposits, `RecoveryPending`,
+  until the keeper has recovered it; the deposits waiting at the removal are paid back, `day(key).refunded`). Plan: a vault whose close is held
   does not add at it (`action` "wait", the reason says so).
 - **chains.json** (base-sepolia): a live pool not deployed yet is a placeholder (`"pool": ""`, left out everywhere);
   `usdc`, `stableVault`, `vaultsDeployBlock` and each live pool's `stockVault` (all empty = no vaults). The platform's
