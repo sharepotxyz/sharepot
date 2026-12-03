@@ -12,6 +12,7 @@
 #   scripts/solana-vault-e2e.sh            builds both programs first (nice -n 10)
 #   SKIP_BUILD=1 scripts/solana-vault-e2e.sh
 #   SKIP_BUILD=1 E2E_PERP_SO=<file> E2E_VAULT_SO=<file> scripts/solana-vault-e2e.sh   with given program builds
+#   E2E_WAIT_SCALE=3 scripts/solana-vault-e2e.sh   on a loaded host (the validator's clock runs slow): every wait ×3
 set -euo pipefail
 export PATH=/root/stocklana/tools/node22/bin:/root/.cargo/bin:/root/.local/share/solana/install/active_release/bin:$PATH
 cd "$(dirname "$0")/.."

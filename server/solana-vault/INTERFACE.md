@@ -64,8 +64,9 @@ web pages). This file is the contract between them. Change it only together, and
     cancels an entry (admin only); a gap order that would cancel is left as it is and logged. Every desk trade is
     sized under the program's turnover cap (round 2): `turnover_bps` of the vault's value now (books + its perp
     position at the last close − owed − pending) a perp day, less what that daily part gave, plus `flow_left` (an
-    allowance carried from priced deposits, at most the NAV after the close); a sale is counted beyond what the vault
-    is short of for its members plus one stock unit's rounding. Set per vault at setup: the stable vault 10,000 bps (a
+    allowance carried from priced deposits less priced withdrawals, never below 0 and at most the NAV after the
+    close: fix review R3-1); a sale is counted beyond what the vault is short of for its members plus one stock unit's
+    rounding. Set per vault at setup: the stable vault 10,000 bps (a
     full hedge entry or exit fits one gap), the stock vault the program's 2,500. What does not fit waits for the next
     perp day, with one alert per vault and day, and in the gap the stable vault's decision says so (`reason`, counted
     as a missed close). Only open days a settled perp day has filled block the gap (`EarlierDayOpen`); skipped or late

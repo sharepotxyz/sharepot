@@ -338,7 +338,7 @@ export const payoutOf = (redShares, nav, totalShares) => (redShares > 0n && tota
 /**
  * What counted desk trades may still move (USDC raw; engine.rs turnover_room): the daily part — the vault's value now
  * × turnover_bps / 10 000, less what it gave since the pool's last settled (or skipped) day — plus `flow_left`, the
- * allowance carried from priced deposits. `v` = normVault (turnoverBps, turnoverDay, turnoverUsed, flowLeft),
+ * allowance carried from priced deposits net of priced withdrawals (flowAfterClose). `v` = normVault (turnoverBps, turnoverDay, turnoverUsed, flowLeft),
  * `navNow` = the vault's value now (navNowOf: books + perp position at the last close − owed − pending; exits in
  * flight left out), `lastSettled` = pool.last_settled.
  */
@@ -350,6 +350,16 @@ export function turnoverRoom(v, navNow, lastSettled) {
 /** The allowance a close leaves (engine.rs close_day, fix review R3-1): what deposits brought less what withdrawals
  *  took, never below 0 and never above the NAV after the close — a deposit that leaves again leaves no allowance. */
 export const flowAfterClose = (flowLeft, depUsd, usdcOut, navAfter) => minB(maxB(big(flowLeft) + big(depUsd) - big(usdcOut), 0n), maxB(big(navAfter), 0n));
+/** What a close brings in and pays out (USDC raw) for the vault days it prices (normVaultDay: depUsdc, depStock,
+ *  redShares), each day rounded on its own as engine.rs close_day does (Σ of floors, not the floor of the Σ). */
+export function closeSums(vdays, nav, totalShares, value, m) {
+  let depUsd = 0n, owedAdd = 0n;
+  for (const d of vdays) {
+    depUsd += big(d.depUsdc) + usdOf(d.depStock, value, m);
+    owedAdd += payoutOf(big(d.redShares), big(nav), big(totalShares));
+  }
+  return { depUsd, owedAdd };
+}
 /** engine.rs unit_tolerance: one raw stock unit's worth at the top of the price bound, rounded up — the rounding a sale
  *  covering exactly what is owed may carry without counting. */
 export const unitTolerance = (value, m, boundBps) => ceilDiv(usdOf(1n, value, m, true) * (BPS + BigInt(boundBps)), BPS);

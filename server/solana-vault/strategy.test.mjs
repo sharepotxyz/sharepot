@@ -328,6 +328,15 @@ test("the program's turnover cap (engine.rs turnover_room, round 2): value now Ã
   assert.equal(K.flowAfterClose(usd(10_500), 0n, usd(10_000), usd(10_000)), usd(500), "a deposit that leaves again takes its allowance with it");
   assert.equal(K.flowAfterClose(usd(100), 0n, usd(10_000), usd(5_000)), 0n);
   assert.equal(K.flowAfterClose(usd(9_000), usd(9_000), 0n, usd(12_000)), usd(12_000), "never above the NAV after");
+  // close_day rounds each vault day on its own: two half-unit stock deposits are worth 0 + 0, not 1
+  const m = { usdcDecimals: 6, stockDecimals: 8, valueScale: 100_000_000n }, value = 100_000_000n; // $1 a token
+  const halfRaw = { depUsdc: 0n, depStock: 50n, redShares: 0n };
+  assert.deepEqual(K.closeSums([halfRaw, halfRaw], usd(1_000), 0n, value, m), { depUsd: 0n, owedAdd: 0n });
+  const red = { depUsdc: usd(1), depStock: 0n, redShares: 1n };
+  const two = K.closeSums([red, red], 2_999_999n, 1_000_000n, value, m); // 1 share = 1.5 raw
+  assert.equal(two.owedAdd, 2n, "each day's payout rounded down on its own (1 + 1, not 3)");
+  assert.equal(K.payoutOf(2n, 2_999_999n, 1_000_000n), 3n);
+  assert.equal(two.depUsd, usd(2));
   // the virtual holder in a payout: red Ã— (nav + 1) / (ts + 1e6)
   assert.equal(K.payoutOf(5n * 10n ** 12n, usd(10_000), 10n ** 13n), (5n * 10n ** 12n * (usd(10_000) + 1n)) / (10n ** 13n + 1_000_000n));
   assert.equal(K.payoutOf(0n, usd(1), 10n), 0n);

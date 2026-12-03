@@ -36,7 +36,9 @@ const isqrt = (n) => { if (n < 2n) return n; let x = 1n << BigInt((n.toString(2)
 const children = [];
 function cleanup() { for (const c of children) { try { process.kill(-c.pid, "SIGTERM"); } catch {} } }
 process.on("exit", cleanup); process.on("SIGINT", () => { cleanup(); process.exit(130); }); process.on("SIGTERM", () => { cleanup(); process.exit(143); });
-const waitFor = async (what, fn, secs) => { for (let i = 0; i < secs * 2; i++) { const v = await fn(); if (v) return v; await sleep(500); } throw new Error(`timed out waiting for ${what}`); };
+// E2E_WAIT_SCALE (default 1) stretches every wait: on a loaded host the local validator's clock runs slow
+const WAIT_SCALE = Math.max(1, Number(process.env.E2E_WAIT_SCALE) || 1);
+const waitFor = async (what, fn, secs) => { for (let i = 0; i < secs * 2 * WAIT_SCALE; i++) { const v = await fn(); if (v) return v; await sleep(500); } throw new Error(`timed out waiting for ${what}`); };
 const errText = (e) => `${e?.message ?? e} ${(e?.logs ?? []).join(" ")} ${(e?.transactionLogs ?? []).join(" ")}`;
 
 async function main() {
@@ -133,9 +135,11 @@ async function main() {
   const keeperAlerts = () => { try { return fs.readFileSync(alertsFile, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l).title); } catch { return []; } };
   fs.writeFileSync(path.join(bin, "ssh"), `#!/bin/sh\nwhile [ $# -gt 0 ]; do case "$1" in -o|-i) shift 2;; *) break;; esac; done\nshift; cd "$FAKE_REMOTE" && sh -c "$*"\n`, { mode: 0o755 });
   run("keeper", `while true; do if [ -f '${pauseFile}' ]; then touch '${pausedFile}'; else rm -f '${pausedFile}'; node server/solana-vault/keeper.mjs; fi; sleep 1; done`,
-    { VAULT_KEEPER_KEY_FILE: keyFile.keeper, VAULT_DESK_KEY_FILE: keyFile.desk, FAUCET_KEYPAIR: keyFile.faucet, VAULT_GAP_MARGIN_SECS: String(MARGIN), VAULT_RUN_DEADLINE_SECS: "60",
+    { VAULT_KEEPER_KEY_FILE: keyFile.keeper, VAULT_DESK_KEY_FILE: keyFile.desk, FAUCET_KEYPAIR: "", VAULT_GAP_MARGIN_SECS: String(MARGIN), VAULT_RUN_DEADLINE_SECS: "60",
       DATA_DIR: keeperData, SOLANA_PERP_FAKE_FILE: fakeFile, VAULT_PUSH_HOST: "sharepot@site.invalid", VAULT_PUSH_KEY: path.join(DIR, "keys", "no-such-key"), VAULT_PUSH_DIR: "data",
       PATH: `${bin}:${process.env.PATH}`, FAKE_REMOTE: DIR, NOTIFY_EXEC: "", NOTIFY_SPOOL: alertsFile, NOTIFY_STATE: path.join(DIR, "keeper-notify.json") });
+  // as on Tokyo the keeper holds no faucet key: the desk's top-ups run beside it with that key (fix review R3-5)
+  run("restock", "while true; do node server/solana-vault/desk-restock.mjs; sleep 20; done", { FAUCET_KEYPAIR: keyFile.faucet, VAULT_DESK_KEY_FILE: keyFile.desk, RESTOCK_STATE: path.join(DIR, "desk-restock.json") });
   run("site", "exec node server/solana-perp/site.mjs", { PORT: String(PORT), STATIC_DIR: path.join(REPO, "web/dist-solana-perp-vault-e2e"), FAUCET_KEYPAIR: keyFile.faucet, FAUCET_TOKENS: "20", FAUCET_USDC: "10000", SYNC_SECS: "5", SOLANA_PERP_FAKE_FILE: fakeFile });
   await waitFor("site", async () => { try { return (await fetch(`${SITE}/api/health`)).ok; } catch { return false; } }, 60);
   const health = await waitFor("health with the user lead", async () => { const h = await (await fetch(`${SITE}/api/health`)).json(); return h.userLeadSecs === LEAD ? h : null; }, 90);
@@ -403,6 +407,16 @@ async function main() {
   const entrySig = ve.rows.find((r) => r.ev === "PerpEntered")?.tx, entryTx = entrySig && await conn.getTransaction(entrySig, { commitment: "confirmed", maxSupportedTransactionVersion: 0 });
   const progs = entryTx ? entryTx.transaction.message.compiledInstructions.map((i) => entryTx.transaction.message.staticAccountKeys[i.programIdIndex].toBase58()) : [];
   check("the keeper's transactions carry a compute-unit price (priority fee)", progs[0] === "ComputeBudget111111111111111111111111111111", progs.join(","));
+
+  // ---------------------------------------------------------------- the desk's top-ups by the root side (R3-5)
+  const deskStock = async () => bal(sAta(K.desk.publicKey));
+  const s0d = await deskStock(), minStock = Number(s0d / ONE) + 50;
+  const restockRun = () => spawnSync("node", ["server/solana-vault/desk-restock.mjs"], { cwd: REPO, encoding: "utf8", env: { ...env, FAUCET_KEYPAIR: keyFile.faucet, VAULT_DESK_KEY_FILE: keyFile.desk, RESTOCK_STATE: path.join(DIR, "desk-restock-check.json"), DESK_MIN_STOCK: String(minStock) } });
+  const rs1 = restockRun(), s1d = await deskStock(), rs2 = restockRun();
+  check("desk-restock: below DESK_MIN_STOCK the desk is topped up to twice it from the faucet key; at it, nothing to do",
+    rs1.status === 0 && /desk topped up: stock \+/.test(rs1.stdout) && s1d === 2n * BigInt(minStock) * ONE && rs2.status === 0 && /desk stocked/.test(rs2.stdout), `${rs1.stdout.trim()} | ${rs2.stdout.trim()} | ${tok(s0d)} → ${tok(s1d)}`);
+  const rlog = fs.readFileSync(path.join(DIR, "restock.log"), "utf8");
+  check("the keeper ran without the faucet key; the desk's top-ups ran beside it without a failure", !/FAILED/.test(rlog) && /desk stocked/.test(rlog), rlog.split("\n").filter((l) => /FAILED/.test(l)).slice(0, 2).join(" | "));
 
   // ---------------------------------------------------------------- the platform's seed deposit (fix review R-9)
   const seedFile = save(path.join(DIR, "keys", "seed.json"), Keypair.generate());

@@ -52,6 +52,7 @@ export function normVault(a, address) {
     stockLedger: big(a.stockLedger), pexits: a.pexits.slice(0, a.nPexits).map((x) => ({ day: num(x.day), red: big(x.red), redGen: x.redGen, exempt: x.exempt })),
     // appended 2026-12-03 (audit fixes): the USDC books and the desk-trade turnover cap (SPEC.md, Deviations 9 / 14):
     // turnover_used = what the daily part gave since turnover_day; flow_left = the allowance carried from priced deposits
+    // less priced withdrawals (close_day, fix review R3-1)
     usdcLedger: big(a.usdcLedger ?? 0), turnoverBps: Number(a.turnoverBps ?? 0), turnoverDay: num(a.turnoverDay ?? 0), turnoverUsed: big(a.turnoverUsed ?? 0), flowLeft: big(a.flowLeft ?? 0),
   };
 }

@@ -275,7 +275,7 @@ function fitCap(pool, V, t, vv, st, short, { alert = true, navNow } = {}) {
   const left = K.turnoverRoom(vv, navNow, st.lastSettled), tol = K.unitTolerance(st.lastValue, V.v, V.v.tradeBoundBps);
   const f = K.fitTurnover(t.q, left, K.maxB(short, 0n), t.pv.value, V.v, 1n, tol);
   if (!f.capped) return t;
-  const why = `the desk-trade limit (turnover cap: ${Number(vv.turnoverBps) / 100}% of its value now a day + ${fmtUsd(vv.flowLeft ?? 0n)} carried from priced deposits) leaves ${fmtUsd(left)}`;
+  const why = `the desk-trade limit (turnover cap: ${Number(vv.turnoverBps) / 100}% of its value now a day + ${fmtUsd(vv.flowLeft ?? 0n)} carried from priced deposits net of withdrawals) leaves ${fmtUsd(left)}`;
   // what to do about it depends on why it is short: members waiting for USDC need a top_up, not a higher limit
   const fix = short > 0n && f.q && f.q.usdc < short ? `Members are owed ${fmtUsd(short)} more than its USDC and its loose stock does not cover it: the admin's top_up of the difference pays them now.`
     : "The program enforces the limit (audit ②); raise it with the vault's configure Turnover (admin) only if this is expected.";
@@ -308,7 +308,7 @@ export async function closeVault(pool, S, V, keeper, b, { desk = null, price = n
   if (desk && price) {
     let t = null;
     try {
-      const owedAdd = K.payoutOf(sum("redShares"), nav, v.totalShares), owedAfter = v.owedUsdc + owedAdd, depUsd = sum("depUsdc") + K.usdOf(sum("depStock"), st.lastValue, v);
+      const { depUsd, owedAdd } = K.closeSums(vds, nav, v.totalShares, st.lastValue, v), owedAfter = v.owedUsdc + owedAdd;
       const after = { usdcOwn: V.b.usdcHeld - owedAfter - (v.pendingUsdc - sum("depUsdc")), loose: K.maxB(V.b.stockHeld - (v.pendingStock - sum("depStock")), 0n), inPool: posTokensOf(st, V) };
       const want = wantTrade(V, after, st.lastValue);
       if (want) t = await quote(want, V, st, S, price);
