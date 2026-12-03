@@ -49,6 +49,7 @@ import { CHAIN_KEY, chainCfg, publicClient, walletFor } from "./chain.mjs";
 import { perpAbi, readEpoch, readState, POOLS, PLACEHOLDERS, poolDir, CAL } from "./perp.mjs";
 import { STABLE_VAULT, USDC, VAULTS_ON, VAULTS_DEPLOY_BLOCK, vaultList, stableVaultAbi, stockVaultAbi } from "../evm-vault/vchain.mjs";
 import { notify } from "../notify.mjs";
+import { memberRowsToDrop } from "../vault-index.mjs";
 
 const PORT = Number(process.env.PORT ?? 5043);
 const STATIC = path.resolve(process.env.STATIC_DIR ?? new URL("../../web/dist-base", import.meta.url).pathname);
@@ -131,6 +132,13 @@ async function withLogs(fn) {
   }
   throw lastErr ?? new Error("no log source configured");
 }
+/** The last block a log node is asked for: never past its own head (a node behind answers an empty list, and the
+ *  cursor would move past events it has not seen: audit 2026-12-03 R17); a node behind `from` is skipped. */
+async function windowEnd(src, from, head) {
+  const own = Number(await src.client.getBlockNumber());
+  if (own < from) throw new Error(`log node behind (${own} < ${from})`);
+  return Math.min(head, own, from + src.window - 1);
+}
 const plain = (v) => (typeof v === "bigint" ? v.toString() : typeof v === "string" && /^0x[0-9a-fA-F]{40}$/.test(v) ? v.toLowerCase() : v);
 const rowKey = (r) => `${r.tx}:${r.li}`;
 const readJsonl = (f) => (fs.existsSync(f) ? fs.readFileSync(f, "utf8").split("\n").filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean) : []);
@@ -161,7 +169,7 @@ async function syncPool(S) {
   const cursor = Number.isFinite(saved) && saved > 0 ? saved : pool.deployBlock || head;   // a garbled cursor re-reads from the deploy block, never stops
   for (let from = Math.max(pool.deployBlock, cursor - CONFIRM); from <= head; ) {
     let to = from;
-    const logs = await withLogs((src) => { to = Math.min(head, from + src.window - 1); return src.client.getContractEvents({ address: pool.address, abi: perpAbi, fromBlock: BigInt(from), toBlock: BigInt(to) }); });
+    const logs = await withLogs(async (src) => { to = await windowEnd(src, from, head); return src.client.getContractEvents({ address: pool.address, abi: perpAbi, fromBlock: BigInt(from), toBlock: BigInt(to) }); });
     const fresh = logs.filter((l) => !S.seenKeys.has(`${l.transactionHash}:${l.logIndex}`));
     if (fresh.length) {
       const blocks = [...new Set(fresh.map((l) => l.blockNumber))];
@@ -178,7 +186,7 @@ async function syncPool(S) {
 // ---------- the vaults' event index (one per vault, bounded) ----------
 const emptySync = (r) => r.ev === "MemberSynced" && String(r.a?.shares ?? "0") === "0" && String(r.a?.owed ?? "0") === "0";
 const VAULT_EVENTS_MAX = Number(process.env.VAULT_EVENTS_MAX ?? 5000), ROWS_PER_ADDRESS = Number(process.env.VAULT_ROWS_PER_ADDRESS ?? 200);
-const MEMBER_ROWS_MAX = Number(process.env.VAULT_MEMBER_ROWS_MAX ?? 50_000);
+const MEMBER_ROWS_MAX = Number(process.env.VAULT_MEMBER_ROWS_MAX ?? 50_000), ROWS_FLOOR = Number(process.env.VAULT_ROWS_FLOOR ?? 20);
 const MEMBER_EVENTS = new Set(["Deposited", "WithdrawRequested", "Claimed", "MemberSynced"]);
 const VSTORES = vaultList().map((v) => {
   const dir = path.join(DATA, "perp", CHAIN_KEY, v.vault.toLowerCase()); fs.mkdirSync(dir, { recursive: true });
@@ -186,28 +194,24 @@ const VSTORES = vaultList().map((v) => {
   return { ...v, abi: v.kind === "stable" ? stableVaultAbi : stockVaultAbi, dir, file, cursorFile: path.join(dir, "vault-events.cursor"), rows, seen: new Set(rows.map(rowKey)), lastSyncAt: 0, syncError: "" };
 });
 const STABLE_DIR = VAULTS_ON ? path.join(DATA, "perp", CHAIN_KEY, STABLE_VAULT.toLowerCase()) : null;
+// the vaults' index starts at their deployment: without it a lost cursor would restart at the head and lose their history
+if (VAULTS_ON && !VAULTS_DEPLOY_BLOCK) throw new Error(`chains.json ${CHAIN_KEY}: vaults are on but vaultsDeployBlock is missing (scripts/base-vault-init.mjs config writes it)`);
 /** Keeps one vault's index bounded without letting anyone push out other people's history (as the Solana site's
  *  boundVaultIndex): the vault's own events a bucket of their own (newest VAULT_EVENTS_MAX); members' rows the newest
  *  ROWS_PER_ADDRESS per address, and past MEMBER_ROWS_MAX the allowance per address shrinks until they fit (the longest
- *  histories lose their oldest rows first); no MemberSynced that booked nothing. Rewritten in one rename when anything
- *  is dropped. */
+ *  histories lose their oldest rows first), never below VAULT_ROWS_FLOOR (the newest addresses go whole below it:
+ *  server/vault-index.mjs); no MemberSynced that booked nothing. Rewritten in one rename when anything is dropped. */
 function boundVaultIndex(V) {
-  const rows = V.rows, keep = rows.map(() => true), perUser = new Map();
-  const userOf = (r) => (MEMBER_EVENTS.has(r.ev) && typeof r.a?.user === "string" ? r.a.user : null);
+  const rows = V.rows, keep = rows.map(() => true);
+  const userOf = (r) => (MEMBER_EVENTS.has(r.ev) && typeof r.a?.user === "string" && !emptySync(r) ? r.a.user : null);
   let own = 0;
   for (let i = rows.length - 1; i >= 0; i--) {
-    const r = rows[i], u = userOf(r);
+    const r = rows[i];
     if (emptySync(r)) { keep[i] = false; continue; }
-    if (u) { const n = (perUser.get(u) ?? 0) + 1; perUser.set(u, n); if (n > ROWS_PER_ADDRESS) keep[i] = false; continue; }
+    if (userOf(r)) continue;
     if (++own > VAULT_EVENTS_MAX) keep[i] = false;
   }
-  const counts = [...perUser.values()].map((n) => Math.min(n, ROWS_PER_ADDRESS)).sort((x, y) => x - y);
-  if (counts.reduce((a, n) => a + n, 0) > MEMBER_ROWS_MAX) {
-    let m = ROWS_PER_ADDRESS, room = MEMBER_ROWS_MAX;
-    for (let i = 0; i < counts.length; i++) { const left = counts.length - i; if (counts[i] * left > room) { m = Math.floor(room / left); break; } room -= counts[i]; }
-    const seen = new Map();
-    for (let i = rows.length - 1; i >= 0; i--) { const u = userOf(rows[i]); if (!u || !keep[i]) continue; const n = (seen.get(u) ?? 0) + 1; seen.set(u, n); if (n > m) keep[i] = false; }
-  }
+  for (const i of memberRowsToDrop(rows, userOf, { perAddress: ROWS_PER_ADDRESS, total: MEMBER_ROWS_MAX, floor: ROWS_FLOOR })) keep[i] = false;
   if (keep.every(Boolean)) return false;
   V.rows = rows.filter((_, i) => keep[i]);
   V.seen.clear(); for (const r of V.rows) V.seen.add(rowKey(r));
@@ -224,7 +228,7 @@ async function syncVault(V) {
   const cursor = Number.isFinite(saved) && saved > 0 ? saved : start;
   for (let from = Math.max(start, cursor - CONFIRM); from <= head; ) {
     let to = from;
-    const logs = await withLogs((src) => { to = Math.min(head, from + src.window - 1); return src.client.getContractEvents({ address: V.vault, abi: V.abi, fromBlock: BigInt(from), toBlock: BigInt(to) }); });
+    const logs = await withLogs(async (src) => { to = await windowEnd(src, from, head); return src.client.getContractEvents({ address: V.vault, abi: V.abi, fromBlock: BigInt(from), toBlock: BigInt(to) }); });
     const fresh = logs.filter((l) => !V.seen.has(`${l.transactionHash}:${l.logIndex}`));
     if (fresh.length) {
       const blocks = [...new Set(fresh.map((l) => l.blockNumber))];
@@ -319,16 +323,28 @@ const KEEPER_STALE_SECS = Number(process.env.VAULT_KEEPER_STALE_SECS ?? 600);
 /** /api/health's view of the keeper, one entry per live pool (the Solana site's shape): its last run (stale past
  *  VAULT_KEEPER_STALE_SECS, or with no status at all), failing (for 30 min), its and the desk's ETH, and that pool's gaps:
  *  the current one and the last that ended (done / missed / none). */
+const KINDS = new Set(["settings", "keys", "code", "timeout", "config", "insolvent", "transaction", "rpc", "gap-action", "error"]);
 function keeperHealth() {
   let s = null; try { s = JSON.parse(fs.readFileSync(path.join(STABLE_DIR, "vault-status.json"), "utf8")); } catch {}
   const now = Math.floor(Date.now() / 1000), at = Number(s?.at) || null;
   const gap = (g) => (g && typeof g === "object" ? { day: g.day ?? null, cutoff: g.cutoff ?? null, result: g.result ?? null, vaults: g.vaults ?? null } : null);
   const eth = (x) => (typeof x?.eth === "number" ? x.eth : null);
+  // error KINDS only (a few fixed words: whitebox-app S6): never a message, which could name the keeper host's paths
+  const kind = typeof s?.error === "string" ? (KINDS.has(s.error) ? s.error : "error") : null;
+  const insolvent = Array.isArray(s?.insolvent) ? s.insolvent.filter((x) => typeof x === "string" && /^(stable|stock [A-Z]{1,6})$/.test(x)) : [];
+  const sessionsBlocked = s?.sessions?.blocked === true, stuckTx = Array.isArray(s?.stuckTx) ? s.stuckTx.length : 0;
   return LIVE.filter((S) => S.pool.stockVault).map((S) => {
-    const p = s?.pools?.[S.pool.address.toLowerCase()];
-    return { symbol: S.pool.symbol, pool: S.pool.address, at, ageSecs: at ? now - at : null, stale: !at || now - at > KEEPER_STALE_SECS, ok: s?.ok === true,
-      failingSince: Number(s?.failingSince) || null, failing: !!s?.failingSince && now - Number(s.failingSince) >= 1800, error: typeof s?.error === "string" ? s.error.slice(0, 200) : null,
-      keeperEth: eth(s?.keeper), keeperEthLow: !!s?.keeper?.low, deskEth: eth(s?.desk), deskEthLow: !!s?.desk?.low, gap: gap(p?.gap), lastGap: gap(p?.lastGap) };
+    const p = s?.pools?.[S.pool.address.toLowerCase()], last = gap(p?.lastGap);
+    const missed = last?.result === "missed" && Number(last.cutoff) > now - 86_400;
+    const h = { symbol: S.pool.symbol, pool: S.pool.address, at, ageSecs: at ? now - at : null, stale: !at || now - at > KEEPER_STALE_SECS, ok: s?.ok === true,
+      failingSince: Number(s?.failingSince) || null, failing: !!s?.failingSince && now - Number(s.failingSince) >= 1800, error: kind,
+      keeperEth: eth(s?.keeper), keeperEthLow: !!s?.keeper?.low, keeperEthUnknown: !s?.keeper || s.keeper.unknown === true || eth(s?.keeper) == null,
+      deskEth: eth(s?.desk), deskEthLow: !!s?.desk?.low, deskEthUnknown: !s?.desk || s.desk.unknown === true || eth(s?.desk) == null,
+      missed, insolvent, sessionsBlocked, stuckTx, gap: gap(p?.gap), lastGap: last };
+    // what makes the site's `ok` false (audit 2026-12-03 R11): stale, failing, a gap missed in the last day, the keeper's or
+    // the desk's ETH low or unknown, an insolvent vault, the stable vault's sessions blocked by a late pool, a stuck transaction
+    h.bad = h.stale || h.failing || missed || h.keeperEthLow || h.deskEthLow || h.keeperEthUnknown || h.deskEthUnknown || insolvent.length > 0 || sessionsBlocked || stuckTx > 0;
+    return h;
   });
 }
 /** The keeper's per-close record: the stable vault's sessions (?v=stable) or one stock vault's closes (?s=SYM), newest first. */
@@ -476,7 +492,7 @@ const server = http.createServer(async (req, res) => {
     // `country` is what Cloudflare says about the caller (null = no CF-IPCountry header arrived: the US block would be off)
     if (p === "/api/health") {
       const keeper = VAULTS ? keeperHealth() : [];
-      return json(res, 200, { ok: !keeper.some((k) => k.stale || k.failing), chain: CHAIN_KEY, chainId: chainCfg.chainId, perp: LIVE[0].pool.address, pools: POOL_LIST, retiredPools: RETIRED_LIST, faucet: !!faucet, demoWallets: DEMO, treasury: TREASURY, country: country(req) || null, blocked: isBlocked(req), indexedAt: indexedAt(), indexBehind: [...SITES, ...VSTORES].some((S) => !!S.syncError),
+      return json(res, 200, { ok: !keeper.some((k) => k.bad), chain: CHAIN_KEY, chainId: chainCfg.chainId, perp: LIVE[0].pool.address, pools: POOL_LIST, retiredPools: RETIRED_LIST, faucet: !!faucet, demoWallets: DEMO, treasury: TREASURY, country: country(req) || null, blocked: isBlocked(req), indexedAt: indexedAt(), indexBehind: [...SITES, ...VSTORES].some((S) => !!S.syncError),
         vaults: VAULTS, usdc: USDC, userLeadSecs: USER_LEAD, vaultKeeper: keeper });
     }
     if (p === "/api/vault-plan") {
