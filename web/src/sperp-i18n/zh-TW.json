@@ -277,5 +277,7 @@
   "me.ev.vOut": "申請從金庫提領",
   "me.ev.vClaim": "從金庫領回",
   "me.d.vOut": "{n} 份",
-  "me.d.vClaim": "已付 {usd} USDC"
+  "me.d.vClaim": "已付 {usd} USDC",
+  "va.paidUsdc.stable": "提領一律付 USDC。",
+  "va.paidUsdc.stock": "不論你存的是 USDC 還是 {tok}，提領一律付 USDC：你那份 {tok} 由金庫賣掉換成 USDC。"
 }

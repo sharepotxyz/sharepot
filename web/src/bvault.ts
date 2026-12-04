@@ -220,8 +220,11 @@ function holdNote(v: VaultView) {
       : pt("va.hold.soon", { sym, px, h: hrs, time: fmtTime(h.until) }));
   }
   const w = v.waiting;
-  if (w && w.sessions > 0 && w.why >= 5 && /^0x[0-9a-fA-F]{40}$/.test(w.pool) && !/^0x0{40}$/.test(w.pool))
-    lines.push(pt(w.why === 5 ? "va.wait.lateN" : "va.wait.behindN", { n: w.sessions, sym: symOf(w.pool) }));
+  // only once the oldest waiting session is 12 h past its bell (the keeper's alert threshold): before that a session
+  // waiting for its close to settle is the ordinary case, not a warning (a fresh vault's first deposits)
+  const oldest = v.openKeys.length ? Number(v.openKeys[0]) : null, late = oldest != null && Date.now() / 1000 - oldest >= 12 * 3600;
+  if (w && late && w.sessions > 0 && w.why >= 5 && /^0x[0-9a-fA-F]{40}$/.test(w.pool) && !/^0x0{40}$/.test(w.pool))
+    lines.push(pt(w.why === 5 ? (w.sessions === 1 ? "va.wait.lateOne" : "va.wait.lateN") : w.sessions === 1 ? "va.wait.behindOne" : "va.wait.behindN", { n: w.sessions, sym: symOf(w.pool) }));
   return lines.length ? `<div class="note pwarn pvhold">${lines.map(esc).join("<br>")}</div>` : "";
 }
 const keeperWarn = () => {
@@ -429,6 +432,7 @@ function actionCard(v: VaultView) {
     const px = sharePx(v);
     body += d.val > 0n && !problem ? `<div class="pvprev"><span>${esc(px ? pt("va.depPrev", { usd: money(v, d.val), n: (usdNum(v.usdcDecimals, d.val) / px).toLocaleString("en-US", { maximumFractionDigits: 2 }) }) : pt("va.depPrevNoUnit", { usd: money(v, d.val) }))}</span>${d.needs ? `<span class="note">${esc(pt("va.approveNote"))}</span>` : ""}</div>` : "";
     if (TESTNET && m && m.usdcBal === 0n && (stable || m.stockBal === 0n)) body += `<div class="note">${pt("va.toFaucet")}</div>`;
+    if (!stable) body += `<div class="note">${esc(pt("va.paidUsdc.stock", { tok: T }))}</div>`;
   } else {
     const w = withdrawOf(v, m, f);
     body = `<div class="pvwmode"><span class="note">${esc(pt("va.by"))}</span>${(["pct", "usd"] as const).map((b) => `<button class="${wBy === b ? "primary" : ""}" data-by="${b}"${off}>${esc(pt(`va.by.${b}`))}</button>`).join("")}</div>`
@@ -438,6 +442,7 @@ function actionCard(v: VaultView) {
     can = !problem && w.shares > 0n && !busy && !noSend();
     label = pt("va.withdrawBtn");
     body += w.shares > 0n && !problem ? `<div class="pvprev"><span>${esc(pt("va.wPrev", { sh: sh(v, w.shares), usd: money(v, worth(v, w.shares)) }))}</span></div>` : "";
+    body += `<div class="note">${esc(stable ? pt("va.paidUsdc.stable") : pt("va.paidUsdc.stock", { tok: T }))}</div>`;
   }
   return `<section class="card pord pvact"><h2>${esc(pt("va.act.stable"))}</h2>${seg}${gap}${body}${problem ? `<div class="note warn">${esc(problem)}</div>` : ""}${when}
     <button class="primary big" id="pvgo" ${can ? "" : "disabled"}>${esc(label)}</button>${msgs.act ? `<div class="note pmsg">${msgs.act}</div>` : ""}</section>`;

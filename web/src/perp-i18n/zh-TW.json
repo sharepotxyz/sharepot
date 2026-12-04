@@ -656,5 +656,9 @@
   "va.you.refundedWhy": "你在 {time} 收盤的存入改成全額退回、沒有計價：它等待期間，有一個放著金庫部分資金的池子被移出金庫，存入的錢不該替這筆損失買單，也不該便宜買到它。請在下面領回。",
   "va.you.willRefund": "這筆存入會被退回",
   "va.you.willRefundWhy": "你在 {time} 收盤的存入等待期間，有一個放著金庫部分資金的池子被移出金庫：那次收盤時會全額退回、不計價，之後在這裡領回。",
-  "me.v.refunded": "已退回：{usd} USDC（你的存入等待期間，有池子被移出金庫）"
+  "me.v.refunded": "已退回：{usd} USDC（你的存入等待期間，有池子被移出金庫）",
+  "va.paidUsdc.stable": "提領一律付 USDC。",
+  "va.paidUsdc.stock": "不論你存的是 USDC 還是 {tok}，提領一律付 USDC：你那份 {tok} 由金庫賣掉換成 USDC。",
+  "va.wait.lateOne": "有 1 場在等計價：{sym} 池子最近一次收盤還沒對帳。",
+  "va.wait.behindOne": "有 1 場在等計價：{sym} 池子落後其他池子，要等所有池子都對帳同一次收盤，這一場才會計價。"
 }

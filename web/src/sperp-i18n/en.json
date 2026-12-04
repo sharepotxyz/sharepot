@@ -277,5 +277,7 @@
  "me.ev.vOut": "Vault withdrawal asked",
  "me.ev.vClaim": "Vault claim",
  "me.d.vOut": "{n} shares",
- "me.d.vClaim": "{usd} USDC paid"
+ "me.d.vClaim": "{usd} USDC paid",
+ "va.paidUsdc.stable": "Withdrawals are paid in USDC.",
+ "va.paidUsdc.stock": "Withdrawals are paid in USDC only, whatever you deposited: the vault sells your part of its {tok}."
 }

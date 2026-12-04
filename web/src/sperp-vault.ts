@@ -289,6 +289,7 @@ function actionCard(w: VaultView) {
     label = val > 0n ? pt("va.depositBtn", { usd: usd(usdNum(v, val)) }) : pt("va.deposit");
     body += val > 0n && !problem ? `<div class="pvprev"><span>${esc(pt("va.depPrev", { usd: usd(usdNum(v, val)), n: w.navPerUnit ? (usdNum(v, val) / w.navPerUnit).toLocaleString("en-US", { maximumFractionDigits: 2 }) : "?" }))}</span></div>` : "";
     if (TESTNET && m && m.usdcBal === 0n && (kind === STABLE || m.stockBal === 0n)) body += `<div class="note">${pt("va.toFaucet")}</div>`;
+    if (kind === STOCK) body += `<div class="note">${esc(pt("va.paidUsdc.stock", { tok: TOK }))}</div>`;
   } else {
     const mine = m?.shares ?? 0n, value = worth(w, mine);
     const usdWant = wBy === "usd" ? parseUnits(wUsdStr, v.usdcDecimals) : null;
@@ -303,6 +304,7 @@ function actionCard(w: VaultView) {
     can = !problem && shares > 0n && !busy && !noSend();
     label = pt("va.withdrawBtn");
     body += shares > 0n && !problem ? `<div class="pvprev"><span>${esc(pt("va.wPrev", { n: sh(w, shares), usd: usd(usdNum(v, worth(w, shares))) }))}</span></div>` : "";
+    body += `<div class="note">${esc(kind === STOCK ? pt("va.paidUsdc.stock", { tok: TOK }) : pt("va.paidUsdc.stable"))}</div>`;
   }
   return `<section class="card pord pvact"><h2>${esc(pt(`va.act.${n}`))}</h2>${seg}${gap}${body}${problem ? `<div class="note warn">${esc(problem)}</div>` : ""}${when}
     <button class="primary big" id="pvgo" ${can ? "" : "disabled"}>${esc(label)}</button>${msgs.act ? `<div class="note pmsg">${msgs.act}</div>` : ""}</section>`;

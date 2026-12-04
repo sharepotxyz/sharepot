@@ -656,5 +656,9 @@
   "va.you.refundedWhy": "Your deposit for the close of {time} was paid back instead of priced: a pool holding some of the vault's money was taken out of the vault while it waited, and a deposit must neither pay for that loss nor buy it cheap. Claim it below.",
   "va.you.willRefund": "This deposit will be paid back",
   "va.you.willRefundWhy": "A pool holding some of the vault's money was taken out of the vault while your deposit for the close of {time} waited: at that close it is paid back in full instead of priced, and you claim it here.",
-  "me.v.refunded": "Paid back: {usd} USDC (a pool was taken out of the vault while your deposit waited)"
+  "me.v.refunded": "Paid back: {usd} USDC (a pool was taken out of the vault while your deposit waited)",
+  "va.paidUsdc.stable": "Withdrawals are paid in USDC.",
+  "va.paidUsdc.stock": "Withdrawals are paid in USDC only, whatever you deposited: the vault sells your part of its {tok}.",
+  "va.wait.lateOne": "1 session is waiting for its price: the {sym} pool's last close has not settled yet.",
+  "va.wait.behindOne": "1 session is waiting for its price: the {sym} pool is behind the others, and a session is priced only once every pool has settled the same close."
 }
