@@ -190,11 +190,11 @@ export function mountShell(page: PageName) {
   document.getElementById("plangbtn")!.onclick = (e) => { e.stopPropagation(); toggleMenu("lang"); };
   document.getElementById("pchainbtn")!.onclick = (e) => { e.stopPropagation(); toggleMenu("chain"); };
   document.getElementById("pnavbtn")!.onclick = (e) => { e.stopPropagation(); toggleMenu("nav"); };
-  // footer: what this is, who controls the token, the contracts (their source is verified on Sourcify), the links
+  // footer: what this is, who controls the token, the contracts (folded away), the links
   const foot = document.getElementById("pfoot");
   if (foot) foot.innerHTML = `<p>${esc(pt("foot"))}</p>
     <p>${pt("foot.issuer")}</p>
-    <p>${esc(pt("foot.contracts"))}</p>${POOLS.map((p) => `<p class="pfootc"><b>${esc(p.symbol)}</b> ${esc(pt("foot.pool"))} ${addrLink(p.address)} · ${esc(pt("foot.token", { tok: p.tokenSymbol }))} ${addrLink(p.token)}</p>`).join("")}
+    <details class="pdecay pfootd"><summary>${esc(pt("foot.contracts"))}</summary>${POOLS.map((p) => `<p class="pfootc"><b>${esc(p.symbol)}</b> ${esc(pt("foot.pool"))} ${addrLink(p.address)} · ${esc(pt("foot.token", { tok: p.tokenSymbol }))} ${addrLink(p.token)}</p>`).join("")}</details>
     <p class="social"><a href="https://sharepot.xyz">sharepot.xyz</a> · <a href="https://base.sharepot.xyz">${esc(pt("foot.base"))}</a> · <a href="https://x.com/sharepotxyz" target="_blank" rel="noopener">X @sharepotxyz</a> · <a href="https://github.com/sharepotxyz/sharepot/tree/solana-perp" target="_blank" rel="noopener">GitHub</a> · <a href="mailto:hello@sharepot.xyz">hello@sharepot.xyz</a> · <a href="#" id="pfootfb">${esc(pt("fb.button"))}</a></p>`;
   const ffb = document.getElementById("pfootfb"); if (ffb) ffb.onclick = (e) => { e.preventDefault(); openFeedback(); };
   mountFeedback();

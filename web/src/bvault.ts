@@ -2,8 +2,9 @@
 // crowded; listed in every pool, so fee-free) and one stock vault per stock (USDC and/or that stock in, 0.5x to 1x: it
 // fills the long side of its pool when shorts are crowded); tabs pick one (?v=stable or ?v=<SYMBOL>). Money first:
 // what the member's share is worth now and what is on its way in or out, then the vault itself (share price, size,
-// exposure now and why, per pool for the stable vault), what it did at each close, and what the keeper and the desk
-// can and cannot do; deposit and withdraw on the right. Every number is read from the contracts here (bvault-chain.ts);
+// exposure now and why, per pool for the stable vault; its limits and keys folded away, with a link to the docs page's
+// "Vaults: safety" for what the keeper and the desk can and cannot do), what it did at each close; deposit and
+// withdraw on the right. Every number is read from the contracts here (bvault-chain.ts);
 // the keeper's plan (/api/vault-plan) only says why. Same look and behaviour as the Solana page (sperp-vault.ts).
 import type { Address } from "viem";
 import { ALL_POOLS, PL, POOLS, TESTNET, addrLink, symbolList, epoch, erc20, errText, esc, fmtDate, fmtTime, geo, noSend, pct, pt, tok, txLink, usd, type Ep, type Pool } from "./perp-core";
@@ -180,7 +181,7 @@ function planNote() {
   const now = chainNow(), age = Math.max(0, now - plan.at), a = age < 60 ? pt("vx.ago0") : pt("vx.agoM", { m: Math.floor(age / 60) });
   const v = view(), pp = v && v.kind === "stock" && v.legs[0]?.pool ? planOfPool(plan, v.legs[0].pool.address) : null;
   const placed = pp ? pp.final : plan.final, uc = pp?.userCutoff ?? plan.userCutoff;
-  const txt = placed ? pt("va.planPlaced", { age: a }) : now >= uc ? pt("va.planGap", { age: a }) : pt("va.planQueue", { age: a, when: deadlineText(uc) });
+  const txt = placed ? pt("va.planPlaced", { age: a }) : now >= uc ? pt("va.planGap", { age: a }) : pt("va.planQueue", { age: a });
   return `<p class="note pvplan">${esc(txt)}${age > 300 ? ` <span class="warn">${esc(pt("va.planOld", { m: Math.floor(age / 60) }))}</span>` : ""}</p>`;
 }
 /** The keeper's word for this vault in `pool`, in our words: why it is in or out, or where its money is without a plan. */
@@ -274,14 +275,14 @@ function vaultCard(v: VaultView) {
   const pendUsd = v.pendingUsdc + (stable ? 0n : v.legs[0] ? legUsd(v, v.legs[0], v.pendingStock) : 0n);
   rows.push([pt("va.queue"), esc(pendUsd === 0n && v.queuedShares === 0n ? pt("va.queueNone") : pt("va.queueVal", { inn: money(v, pendUsd), out: sh(v, v.queuedShares), usd: money(v, worth(v, v.queuedShares)) }))]);
   rows.push([pt("va.owed"), esc(v.owedUsdc === 0n ? pt("va.owedNone") : pt("va.owedVal", { usd: money(v, v.owedUsdc) }))]);
-  rows.push([pt("va.turnover"), esc(pt("va.turnoverVal", { usd: money(v, v.turnoverRoom), pct: pct(v.turnoverBps / 1e4, 0) }))]);
   const why = stable ? "" : v.legs[0] ? `<p class="pvwhy">${esc(whyLine(false, v.legs[0]))}</p>` : "";
   const reason = stable ? plan?.stable?.reason : v.legs[0]?.pool ? planOfPool(plan, v.legs[0].pool.address)?.stock?.reason : "";
   return `<section class="card pvv"><div class="pmkh"><h2>${esc(vName(kind))}</h2>${v.paused ? `<span class="pill warnp">${esc(pt("va.paused"))}</span>` : ""}</div>
     <div class="ptiles">${priceTile}${totalTile}${expTile}</div>
-    ${holdNote(v)}${stable ? `<p class="pvwhy">${esc(pt("va.stableWhy", { list: symbolList() }))}</p>` : why}${planNote()}${keeperWarn()}${legsHtml}
+    ${holdNote(v)}${stable ? `<p class="pvwhy">${esc(pt("va.stableWhy"))}</p>` : why}${planNote()}${keeperWarn()}${legsHtml}
     <dl class="pkv pvkv">${rows.map(([k, val]) => `<dt>${esc(k)}</dt><dd>${val}</dd>`).join("")}</dl>
     <details class="pdecay"><summary>${esc(pt("va.how"))}</summary><div class="note">${pt(stable ? "va.howVault.stableB" : "va.howVault.stockB", { tok: esc(v.legs[0]?.pool?.tokenSymbol ?? "") })}${reason ? `<br>${esc(pt("va.keeperSays", { r: reason }))}` : ""}</div></details>
+    ${limits(v)}<p class="note pvsafe"><a href="/docs#vaults">${esc(pt("va.safeLink"))}</a></p>
   </section>`;
 }
 
@@ -351,20 +352,17 @@ function historyCard(v: VaultView) {
     <tbody>${sinceRow}${rows.reverse().slice(0, 40).map((r) => r.html).join("")}</tbody></table></div></section>`;
 }
 
-function trustCard(v: VaultView) {
-  const stable = v.kind === "stable", T = stable ? pt("va.trust.stocks") : (v.legs[0]?.pool?.tokenSymbol ?? "");
-  const items = [
-    pt("va.trust.b1", { tok: esc(T), tier: esc(tierName(stable)) }),
-    pt("va.trust.b2", { b: pct(v.tradeBoundBps / 1e4, 0), t: pct(v.turnoverBps / 1e4, 0) }),
-    stable ? pt("va.trust.b3stable") : pt("va.trust.b3stock", { s: pct(v.exposureSlackBps / 1e4, 0) }),
-    pt("va.trust.b4"),
-    pt("va.trust.guard", { h: String(Math.round(v.minDisputeSecs / 360) / 10), pct: pct(v.maxMoveBps / 1e4, 0), d: String(Math.round(v.closeDelaySecs / 360) / 10) }),
-    pt("va.st.keeperDayLimit"),
-    pt("va.trust.b5"),
-    pt("va.trust.4"),
-    pt("va.trust.keys", { keeper: addrLink(v.keeper), desk: addrLink(v.desk), admin: addrLink(v.admin), vault: addrLink(v.address) }),
-    ...(TESTNET ? [pt("va.trust.5b")] : [])];
-  return `<section class="card pvtrust"><h2>${esc(pt("va.trust.title"))}</h2><ul>${items.map((i) => `<li>${i}</li>`).join("")}</ul></section>`;
+/** The limits this vault runs under now and its keys, read from the vault, folded away: what they mean (the keeper,
+ *  the desk, the two keys, the close guard) is on the docs page's "Vaults: safety" (/docs#vaults). */
+function limits(v: VaultView) {
+  const rows: [string, string][] = [
+    [pt("va.lim.bound"), esc(pt("va.lim.boundVal", { b: pct(v.tradeBoundBps / 1e4, 0) }))],
+    [pt("va.lim.cap"), esc(pt("va.lim.capVal", { t: pct(v.turnoverBps / 1e4, 0) }))],
+    [pt("va.turnover"), esc(money(v, v.turnoverRoom))],
+    ...(v.kind === "stable" ? [] : [[pt("va.lim.exp"), esc(pt("va.lim.expVal", { s: pct(v.exposureSlackBps / 1e4, 0) }))] as [string, string]]),
+    [pt("va.lim.guard"), esc(pt("va.lim.guardVal", { h: String(Math.round(v.minDisputeSecs / 360) / 10), pct: pct(v.maxMoveBps / 1e4, 0), d: String(Math.round(v.closeDelaySecs / 360) / 10) }))],
+    [pt("va.lim.keys"), pt("va.lim.keysVal", { vault: addrLink(v.address), keeper: addrLink(v.keeper), desk: addrLink(v.desk), admin: addrLink(v.admin) })]];
+  return `<details class="pdecay pvlim"><summary>${esc(pt("va.lim.title"))}</summary><dl class="pkv pvkv">${rows.map(([k, val]) => `<dt>${esc(k)}</dt><dd>${val}</dd>`).join("")}</dl></details>`;
 }
 
 /** The close a request sent now is priced at (and until when it is taken), and a note while this close's window has just
@@ -452,7 +450,7 @@ function render() {
   const root = document.getElementById("perp")!;
   const keep = document.activeElement instanceof HTMLInputElement ? { id: document.activeElement.id, pos: document.activeElement.selectionStart } : null;
   const syms = symbolList();
-  const hero = `<section class="phero"><h1>${pt("va.h1b")}</h1><p>${esc(pt("va.introB", { list: syms }))}</p>${TESTNET ? `<a class="btn pfaucetcta" href="/faucet">${esc(pt("va.faucetCta"))}</a>` : ""}${geo.blocked ? `<div class="note warn">${pt("rules.7", { sym: esc(syms) })}</div>` : ""}</section>`;
+  const hero = `<section class="phero"><h1>${pt("va.h1b")}</h1><p>${esc(pt("va.introB"))}</p>${TESTNET ? `<a class="btn pfaucetcta" href="/faucet">${esc(pt("va.faucetCta"))}</a>` : ""}${geo.blocked ? `<div class="note warn">${pt("rules.7", { sym: esc(syms) })}</div>` : ""}</section>`;
   const tabsList = ["stable", ...POOLS.map((p) => p.symbol)];
   const tabs = `<div class="pvtabs pvtabs4" role="tablist">${tabsList.map((k) => {
     const p = poolOfKind(k);
@@ -467,7 +465,7 @@ function render() {
   }
   const stale = loadErr && lastOkAt ? `<div class="card pwarn perr" title="${esc(loadErr)}"><p>${esc(pt("err.stale", { time: new Date(lastOkAt).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" }) }))}</p><button class="ghost" id="pretry">${esc(pt("err.retry"))}</button></div>` : "";
   const prob = v.problem ? `<div class="card pwarn">${esc(pt("va.err.problem", { why: v.problem }))}</div>` : "";
-  root.innerHTML = hero + tabs + stale + prob + `<div class="pgrid">${youCard(v)}${actionCard(v)}${vaultCard(v)}${historyCard(v)}${trustCard(v)}</div>`;
+  root.innerHTML = hero + tabs + stale + prob + `<div class="pgrid">${youCard(v)}${actionCard(v)}${vaultCard(v)}${historyCard(v)}</div>`;
   bind();
   if (keep?.id) { const el = document.getElementById(keep.id); if (el instanceof HTMLInputElement) { el.focus(); if (keep.pos != null) el.setSelectionRange(keep.pos, keep.pos); } }
 }

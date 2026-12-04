@@ -1,7 +1,8 @@
 // SharePot vaults on Solana (/vault): the stable vault (USDC in, no exposure to the stock) and the stock vault (USDC
 // and/or the stock token in, at most 1x), both on the SPY pool. Money first: what the member's share is worth now and
-// what is on its way in or out, then the vault itself (share price, size, exposure and why), what it did at each close,
-// and what the keeper can and cannot do; deposit and withdraw on the right. Every number is read from the chain here
+// what is on its way in or out, then the vault itself (share price, size, exposure and why; its limits folded away, with
+// a link to the docs page's "Vaults: safety" for what the keeper can and cannot do), what it did at each close; deposit
+// and withdraw on the right. Every number is read from the chain here
 // (sperp-vault-chain.ts) at the pool's latest settled close; the keeper's plan (/api/vault-plan) only says why.
 import { TESTNET, api, errText, esc, fmtDate, fmtTime, noSend, pct, pickedPool, pt, tok, txLink, usd, type Pool } from "./sperp-core";
 import { mountShell, onHealth, onSession, refreshWallet } from "./sperp-shell";
@@ -150,7 +151,7 @@ function youCard(w: VaultView) {
 function planNote() {
   if (!plan) return "";
   const now = chainNow(), age = Math.max(0, now - plan.at), a = age < 60 ? pt("vx.ago0") : pt("vx.agoM", { m: Math.floor(age / 60) });
-  const txt = plan.final ? pt("va.planPlaced", { age: a }) : now >= plan.userCutoff ? pt("va.planGap", { age: a }) : pt("va.planQueue", { age: a, when: deadlineText(plan.userCutoff) });
+  const txt = plan.final ? pt("va.planPlaced", { age: a }) : now >= plan.userCutoff ? pt("va.planGap", { age: a }) : pt("va.planQueue", { age: a });
   return `<p class="note pvplan">${esc(txt)}${age > 300 ? ` <span class="warn">${esc(pt("va.planOld", { m: Math.floor(age / 60) }))}</span>` : ""}</p>`;
 }
 
@@ -197,6 +198,7 @@ function vaultCard(w: VaultView) {
     <p class="pvwhy">${esc(whyLine(w))}</p>${planNote()}
     <dl class="pkv pvkv">${rows.map(([k, val]) => `<dt>${esc(k)}</dt><dd>${val}</dd>`).join("")}</dl>
     <details class="pdecay"><summary>${esc(pt("va.how"))}</summary><div class="note">${pt(`va.howVault.${n}`, { tok: esc(TOK) })}${reason ? `<br>${esc(pt("va.keeperSays", { r: reason }))}` : ""}</div></details>
+    ${limits(w)}<p class="note pvsafe"><a href="/docs#vaults">${esc(pt("va.safeLink"))}</a></p>
   </section>`;
 }
 
@@ -244,11 +246,15 @@ function historyCard(w: VaultView) {
     <div class="ptbl"><table><thead><tr><th>${esc(pt("va.h.date"))}</th><th class="num">${esc(pt("va.h.close", { tok: TOK }))}</th><th class="num">${esc(pt("va.h.px"))}</th><th class="num">${esc(pt("va.h.flows"))}</th><th>${esc(pt("va.h.did"))}</th></tr></thead><tbody>${rows}</tbody></table></div></section>`;
 }
 
-function trustCard(w: VaultView) {
-  const v = w.v, n = KN[kind];
-  const items = [pt("va.trust.1", { tok: esc(TOK), tier: esc(pt(n === "stable" ? "tier.S1" : "tier.L1")) }), pt("va.trust.2", { tok: esc(TOK), b: pct(v.tradeBoundBps / 1e4, 0), t: pct(v.turnoverBps / 1e4, 0) }),
-    pt("va.trust.3", { s: pct(v.exposureSlackBps / 1e4, 0) }), pt("va.trust.4"), ...(TESTNET ? [pt("va.trust.5")] : [])];
-  return `<section class="card pvtrust"><h2>${esc(pt("va.trust.title"))}</h2><ul>${items.map((i) => `<li>${i}</li>`).join("")}</ul></section>`;
+/** The limits this vault runs under now, read from the vault, folded away: what they mean (the keeper, the desk) is on
+ *  the docs page's "Vaults: safety" (/docs#vaults). */
+function limits(w: VaultView) {
+  const v = w.v;
+  const rows: [string, string][] = [
+    [pt("va.lim.bound"), pt("va.lim.boundVal", { b: pct(v.tradeBoundBps / 1e4, 0) })],
+    [pt("va.lim.cap"), pt("va.lim.capVal", { t: pct(v.turnoverBps / 1e4, 0) })],
+    ...(kind === STOCK ? [[pt("va.lim.exp"), pt("va.lim.expVal", { s: pct(v.exposureSlackBps / 1e4, 0) })] as [string, string]] : [])];
+  return `<details class="pdecay pvlim"><summary>${esc(pt("va.lim.title"))}</summary><dl class="pkv pvkv">${rows.map(([k, val]) => `<dt>${esc(k)}</dt><dd>${esc(val)}</dd>`).join("")}</dl></details>`;
 }
 
 /** The close a request sent now is priced at, and a note when this close's window has just ended (the gap). */
@@ -313,7 +319,7 @@ function actionCard(w: VaultView) {
 function render() {
   const root = document.getElementById("perp")!;
   const keep = document.activeElement instanceof HTMLInputElement ? { id: document.activeElement.id, pos: document.activeElement.selectionStart } : null;
-  const hero = `<section class="phero"><h1>${pt("va.h1")}</h1><p>${esc(pt("va.intro", { sym: SYM }))}</p>${TESTNET ? `<a class="btn pfaucetcta" href="/faucet">${esc(pt("va.faucetCta"))}</a>` : ""}</section>`;
+  const hero = `<section class="phero"><h1>${pt("va.h1")}</h1><p>${esc(pt("va.intro"))}</p>${TESTNET ? `<a class="btn pfaucetcta" href="/faucet">${esc(pt("va.faucetCta"))}</a>` : ""}</section>`;
   const tabs = `<div class="pvtabs" role="tablist">${KN.map((n, k) => `<button role="tab" aria-selected="${k === kind}" class="pvtab${k === kind ? " on" : ""}" data-kind="${k}"${busy ? " disabled" : ""}><b>${esc(pt(`va.name.${n}`))}</b><small>${esc(pt(`va.tag.${n}`, { sym: SYM, tok: TOK }))}</small></button>`).join("")}</div>`;
   if (!pool) { root.innerHTML = hero + `<div class="note">${esc(pt("va.noPool"))}</div>`; return; }
   if (!vs) {
@@ -323,7 +329,7 @@ function render() {
   const w = viewOf(kind);
   if (!w) { root.innerHTML = hero + tabs + `<div class="card"><p class="note">${esc(pt("va.notYet"))}</p></div>`; bind(); return; }
   const stale = loadErr && lastOkAt ? `<div class="card pwarn perr" title="${esc(loadErr)}"><p>${esc(pt("err.stale", { time: new Date(lastOkAt).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" }) }))}</p><button class="ghost" id="pretry">${esc(pt("err.retry"))}</button></div>` : "";
-  root.innerHTML = hero + tabs + stale + `<div class="pgrid">${youCard(w)}${actionCard(w)}${vaultCard(w)}${historyCard(w)}${trustCard(w)}</div>`;
+  root.innerHTML = hero + tabs + stale + `<div class="pgrid">${youCard(w)}${actionCard(w)}${vaultCard(w)}${historyCard(w)}</div>`;
   bind();
   if (keep?.id) { const el = document.getElementById(keep.id); if (el instanceof HTMLInputElement) { el.focus(); if (keep.pos != null) el.setSelectionRange(keep.pos, keep.pos); } }
 }

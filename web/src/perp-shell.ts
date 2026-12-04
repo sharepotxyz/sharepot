@@ -180,16 +180,17 @@ document.addEventListener("click", (e) => {
   if (!box || !box.contains(e.target as Node)) { open = null; renderMenus(); }
 });
 
-/** The footer: what this is, who controls the token, the contracts (their source is verified on Sourcify; the vaults
- *  once /api/health names them), the links. Drawn again when /api/health arrives. */
+/** The footer: what this is, who controls the token, the contracts folded away (their source is verified on Sourcify;
+ *  the vaults once /api/health names them), the links. Drawn again when /api/health arrives (an open fold stays open). */
 function renderFoot() {
   const foot = document.getElementById("pfoot"); if (!foot) return;
   const src = (a: string) => (hex(a, 40) ? ` · <a href="https://repo.sourcify.dev/84532/${esc(a)}" target="_blank" rel="noopener">${esc(pt("foot.verified"))}</a>` : "");
   const V = health.vaults, sv = (sym: string) => V.stock.find((x) => x.symbol === sym)?.vault;
+  const wasOpen = !!foot.querySelector<HTMLDetailsElement>("details.pfootd")?.open;
   foot.innerHTML = `<p>${esc(pt("foot"))}</p>
     <p>${pt("foot.issuer")}</p>
-    <p>${esc(pt("foot.contracts"))}</p>${POOLS.map((p) => `<p class="pfootc"><b>${esc(p.symbol)}</b> ${esc(pt("foot.pool"))} ${addrLink(p.address)} · ${esc(pt("foot.token", { tok: p.tokenSymbol }))} ${addrLink(p.token)}${sv(p.symbol) ? ` · ${esc(pt("foot.stockVault"))} ${addrLink(sv(p.symbol)!)}` : ""}${src(p.address)}</p>`).join("")}
-    ${V.stable ? `<p class="pfootc"><b>${esc(pt("va.name.stable"))}</b> ${addrLink(V.stable)}${health.usdc ? ` · ${esc(pt("foot.usdc"))} ${addrLink(health.usdc)}` : ""}${src(V.stable)}</p>` : ""}
+    <details class="pdecay pfootd"${wasOpen ? " open" : ""}><summary>${esc(pt("foot.contracts"))}</summary>${POOLS.map((p) => `<p class="pfootc"><b>${esc(p.symbol)}</b> ${esc(pt("foot.pool"))} ${addrLink(p.address)} · ${esc(pt("foot.token", { tok: p.tokenSymbol }))} ${addrLink(p.token)}${sv(p.symbol) ? ` · ${esc(pt("foot.stockVault"))} ${addrLink(sv(p.symbol)!)}` : ""}${src(p.address)}</p>`).join("")}
+    ${V.stable ? `<p class="pfootc"><b>${esc(pt("va.name.stable"))}</b> ${addrLink(V.stable)}${health.usdc ? ` · ${esc(pt("foot.usdc"))} ${addrLink(health.usdc)}` : ""}${src(V.stable)}</p>` : ""}</details>
     <p class="social"><a href="https://x.com/sharepotxyz" target="_blank" rel="noopener">X @sharepotxyz</a> · <a href="https://github.com/sharepotxyz/sharepot/tree/base-perp" target="_blank" rel="noopener">GitHub</a> · <a href="mailto:hello@sharepot.xyz">hello@sharepot.xyz</a> · <a href="#" id="pfootfb">${esc(pt("fb.button"))}</a></p>`;
   const ffb = document.getElementById("pfootfb"); if (ffb) ffb.onclick = (e) => { e.preventDefault(); openFeedback(); };
 }

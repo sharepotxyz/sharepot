@@ -168,7 +168,7 @@ export function previewAlt(st: St, t: Tier, net: bigint): string {
   const a = fillWith(f.firm, t, net), b = fillWith(f.queue, t, net);
   if (Math.abs(a - b) < 0.005) return "";
   const k = t.isLong ? 1 + t.c * b : 1 - t.c * b;
-  return `<div class="note pfcalt">${esc(pt("vx.prevAlt", { pct: pct(b, 0), sym: st.pool.symbol, x: spct(k / 100, 2), when: deadlineText(f.userCutoff) }))}</div>`;
+  return `<div class="note pfcalt">${esc(pt("vx.prevAlt", { pct: pct(b, 0), sym: st.pool.symbol, x: spct(k / 100, 2) }))}</div>`;
 }
 
 const price = (st: St) => Number(st.lastValue) / 1e8;
@@ -202,7 +202,7 @@ export function forecastCard(st: St, draft: OrderDraft) {
   const head = `<div class="pmkh"><h2>${esc(pt("vx.fcTitle"))}</h2>${f.final ? `<span class="pill ok">${esc(pt("vx.final"))}</span>` : `<span class="pill">${esc(pt("vx.forecast"))}</span>`}</div>`;
   const sub = `<p class="note pfcsub">${esc(f.final
     ? join(pt("vx.fcSubFinal", { time: fmtTime(st.open.cutoff) }), pt(f.placed ? "vx.finalNote" : f.fromPlan ? "vx.finalUsers" : "vx.finalChain"))
-    : join(pt("vx.fcSub", { time: fmtTime(st.open.cutoff) }), pt("vx.changes", { when })))}</p>`;
+    : pt("vx.fcSub"))}</p>`;
   const qd = f.queue.L !== f.firm.L || f.queue.S !== f.firm.S;   // entries are waiting for this close
   if (L + S === 0 && (f.final || !qd)) return `<section class="card pfc">${head}${sub}<div class="note">${esc(pt("vx.fcEmpty"))}</div></section>`;
   const chart = L + S === 0 ? `<div class="note">${esc(pt("vx.fcFirmEmpty", { when }))}</div>` : balanceChart(L, S, Math.min(L, S), dollars)
@@ -211,14 +211,14 @@ export function forecastCard(st: St, draft: OrderDraft) {
   let alt = "";
   if (!f.final && qd) {
     const q = f.queue, g = forecastOf(q.L, q.S, st.fundingBps);
-    alt = `<div class="pfcalt pfcbox"><b>${esc(pt("vx.altHead", { when }))}</b><span>${esc(pt("vx.altVal", { l: dollars(q.L), lp: pct(g.matchedLong, 0), s: dollars(q.S), sp: pct(g.matchedShort, 0), f: pct(g.fundingBpsPerDay / 1e4, 3) }))}</span></div>`;
+    alt = `<div class="pfcalt pfcbox"><b>${esc(pt("vx.altHead"))}</b><span>${esc(pt("vx.altVal", { l: dollars(q.L), lp: pct(g.matchedLong, 0), s: dollars(q.S), sp: pct(g.matchedShort, 0), f: pct(g.fundingBpsPerDay / 1e4, 3) }))}</span></div>`;
   }
   // the vaults' planned moves (they count only once the queue is final), how old the plan is, or why there is none
   let moves = "";
   if (f.plan && f.pp) {
     const list = (["stable", "stock"] as const).map((k) => { const pv = f.pp![k]; return pv ? `<li><b>${esc(pt(k === "stable" ? "va.name.stable" : "va.name.stockOf", { sym: st.pool.symbol }))}</b> ${esc(actionPhrase(pv, k, st))}</li>` : ""; }).join("");
-    const age = ago(f.planAge ?? 0), m = Math.round(st.userLead / 60);
-    const headTxt = f.placed ? pt("vx.planPlaced", { age }) : f.final ? pt("vx.planGap", { age }) : pt("vx.planHead", { age, m });
+    const age = ago(f.planAge ?? 0);
+    const headTxt = f.placed ? pt("vx.planPlaced", { age }) : f.final ? pt("vx.planGap", { age }) : pt("vx.planHead", { age });
     moves = `<div class="pfcplan"><p class="note">${esc(headTxt)}</p><ul class="pfcv">${list}</ul>${(f.planAge ?? 0) > PLAN_OLD ? `<p class="note warn">${esc(pt("vx.planOld", { m: Math.floor((f.planAge ?? 0) / 60) }))}</p>` : ""}</div>`;
   } else moves = `<p class="note">${esc(pt(planRead ? "vx.noPlan" : "loading"))}</p>`;
   // what the visitor is typing, with the same formulas, on the same numbers
