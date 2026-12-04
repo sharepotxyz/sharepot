@@ -35,7 +35,7 @@ const pub = viem.createPublicClient({ chain, transport: viem.http(RPC) });
 const acct = (i) => mnemonicToAccount(MN, { addressIndex: i });
 const hexKey = (i) => "0x" + Buffer.from(acct(i).getHdKey().privateKey).toString("hex");
 // admin = the deployer (broadcasts the forge scripts); poolAdmin = ADMIN of DeployVaults (the pools' admin on Base Sepolia)
-const ROLE = { admin: 0, operator: 1, guardian: 2, keeper: 3, desk: 4, seed: 5, longA: 6, shortB: 7, alice: 8, bob: 9, carol: 10, dave: 11, oldTreasury: 12, poolAdmin: 13, erin: 14 };
+const ROLE = { admin: 0, operator: 1, guardian: 2, keeper: 3, desk: 4, seed: 5, longA: 6, shortB: 7, alice: 8, bob: 9, carol: 10, dave: 11, oldTreasury: 12, poolAdmin: 13, erin: 14, platform: 15 };
 const A = Object.fromEntries(Object.entries(ROLE).map(([k, i]) => [k, acct(i)]));
 const keyFile = (name) => { const f = path.join(DIR, "keys", `${name}.key`); if (!fs.existsSync(f)) { fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, hexKey(ROLE[name]) + "\n", { mode: 0o600 }); } return f; };
 for (const k of Object.keys(ROLE)) keyFile(k);
@@ -133,7 +133,7 @@ async function main() {
   const ks = init(["keystore", "--key", keyFile("admin"), "--out", path.join(DIR, "keys", "deployer.keystore.json"), "--password-file", path.join(DIR, "keys", "deployer.keystore.pass")]);
   check("init keystore: the deployer's key as an encrypted keystore for forge (no key on a command line)", ks.code === 0 && ks.text.includes(A.admin.address) && !ks.text.includes(hexKey(0).slice(2)), ks.text);
   forge("script/DeployVaults.s.sol", { OPERATOR: A.operator.address, GUARDIAN: A.guardian.address, KEEPER: A.keeper.address, DESK: A.desk.address, TOKENS: `${token.NVDA} ${token.TSLA} ${token.META}`,
-    DISPUTE_WINDOW_SECS: String(DISPUTE), USER_LEAD_SECS: String(LEAD), ADMIN: A.poolAdmin.address },
+    DISPUTE_WINDOW_SECS: String(DISPUTE), USER_LEAD_SECS: String(LEAD), ADMIN: A.poolAdmin.address, TREASURY: A.platform.address },
     ["--keystore", path.join(DIR, "keys", "deployer.keystore.json"), "--password-file", path.join(DIR, "keys", "deployer.keystore.pass"), "--sender", A.admin.address]);
   const broadcast = path.join(EVM, "broadcast/DeployVaults.s.sol/31337/run-latest.json");
   // the config as committed before the deploy: the new pools are placeholders, the old one is retired
@@ -155,7 +155,7 @@ async function main() {
   check("job: schedules the three new pools; the retired one holds dave's entry, so it is kept as it was", j.code === 0 && ["NVDA]", "TSLA]", "META]"].every((s) => j.text.includes(`${s} scheduled`)) && !/retired and empty/.test(j.text), j.text.slice(-800));
 
   // ---------------------------------------------------------------- init: setup (dry run, for real, again), seed
-  const setupArgs = ["setup", "--admin-key", keyFile("poolAdmin"), "--keeper-key", keyFile("keeper"), "--desk-key", keyFile("desk"), "--seed-key", keyFile("seed")];
+  const setupArgs = ["setup", "--admin-key", keyFile("poolAdmin"), "--keeper-key", keyFile("keeper"), "--desk-key", keyFile("desk"), "--seed-key", keyFile("seed"), "--treasury", A.platform.address];
   // what DeployVaults could leave undone or a later change could undo: the turnover of a stock vault (its admin is still
   // the deployer until the pools' admin accepts it), a pool's lead (the pools' admin's at once)
   await tx(A.admin, sv("META"), stockAbi, "configure", [8, 3000n]);
@@ -168,8 +168,8 @@ async function main() {
   check("init setup --yes: every step sent (the pools' admin accepted every vault)", r.code === 0 && /"result":"sent"/.test(r.text) && low(await read(STABLE, stableAbi, "admin")) === low(A.poolAdmin.address) && (await read(sv("META"), stockAbi, "turnoverBps")) === 2500 && (await read(pools.TSLA.pool, perpAbi, "userLeadSecs")) === 1200n && (await read(USDC, mockAbi, "balanceOf", [A.desk.address])) >= 1_000_000n * USD, r.text.slice(-900));
   r = init(setupArgs);
   check("init setup again: everything done, nothing to send", r.code === 0 && /"result":"nothing-to-do"/.test(r.text) && !/would:/.test(r.text) && (r.text.match(/done:/g) ?? []).length >= 30, r.text.slice(-600));
-  check("roles: the stable vault is every new pool's treasury and listed first in each pool's vaults; turnover 10000 / 2500",
-    (await Promise.all(Object.values(pools).map(async (p) => low(await read(p.pool, perpAbi, "treasury")) === low(STABLE) && low((await read(p.pool, perpAbi, "vaults"))[0]) === low(STABLE)))).every(Boolean) && (await read(STABLE, stableAbi, "turnoverBps")) === 10000);
+  check("roles: the platform is every new pool's treasury (the fees are its), the stable vault listed first in each pool's vaults (fee-free); turnover 10000 / 2500",
+    (await Promise.all(Object.values(pools).map(async (p) => low(await read(p.pool, perpAbi, "treasury")) === low(A.platform.address) && low((await read(p.pool, perpAbi, "vaults"))[0]) === low(STABLE)))).every(Boolean) && (await read(STABLE, stableAbi, "turnoverBps")) === 10000);
   r = init(["seed", "--seed-key", keyFile("seed")]);
   const rs = init(["seed", "--seed-key", keyFile("seed"), "--yes"]), rs2 = init(["seed", "--seed-key", keyFile("seed")]);
   check("seed: a dry run sends nothing; --yes deposits $1,000 into each of the four vaults; again: all done", /would:.*stable vault/.test(r.text) && (r.text.match(/would:/g) ?? []).length === 4 && /"result":"sent"/.test(rs.text) && (rs2.text.match(/done:/g) ?? []).length === 4,
@@ -276,7 +276,7 @@ async function main() {
   await tx(A.bob, STABLE, stableAbi, "syncMember", [A.alice.address]);   // anyone may book alice's priced deposit
   const aliceShares1 = (await read(STABLE, stableAbi, "member", [A.alice.address])).shares;
   await tx(A.alice, STABLE, stableAbi, "withdraw", [aliceShares1]);
-  await enter(A.carol, "TSLA", "long2x", 5);   // a user's entry pays a fee: the stable vault, the treasury, gets it
+  await enter(A.carol, "TSLA", "long2x", 5);   // a user's entry pays a fee: the platform, the treasury, gets it
   // bob leaves most of the META stock vault while it is in Long 2x: freed in the gap, paid right after the close
   await tx(A.bob, sv("META"), stockAbi, "syncMember", [A.bob.address]);
   const bobLeaves = (await read(sv("META"), stockAbi, "member", [A.bob.address])).shares * 8n / 10n;
@@ -316,8 +316,10 @@ async function main() {
     JSON.stringify(h.vaultKeeper).slice(0, 700));
   const hs = (await api("/api/vault-history?v=stable")).body, hm = (await api("/api/vault-history?s=META")).body;
   const row5 = hs.closes.find((x) => x.key === C(5));
-  check("history (stable): one row per session with a part per pool; at day 5 its TSLA hedge earned funding (longs crowded) and every pool's fees", row5 && BigInt(row5.pools.TSLA.inPool) > 0n && BigInt(row5.pools.TSLA.fundingTokens) > 0n && BigInt(row5.pools.TSLA.feeTokens) > 0n && row5.navUsd && row5.totalShares,
+  check("history (stable): one row per session with a part per pool; at day 5 its TSLA hedge earned funding (longs crowded) and no fees (they are the platform's)", row5 && BigInt(row5.pools.TSLA.inPool) > 0n && BigInt(row5.pools.TSLA.fundingTokens) > 0n && row5.pools.TSLA.feeTokens === "0" && row5.navUsd && row5.totalShares,
     JSON.stringify(row5).slice(0, 600));
+  const platformTsla = await read(pools.TSLA.pool, perpAbi, "sharesOf", [A.platform.address, 1]);
+  check("the users' fees are the platform's: its hedge shares in TSLA (carol's entry)", platformTsla > 0n, `${platformTsla}`);
   const mrow = hm.closes.find((x) => x.day === 5);
   check("history (META stock vault): in Long 2x since day 4, it earns funding from the crowded shorts at day 5", mrow && BigInt(mrow.inPool) > 0n && BigInt(mrow.fundingTokens) > 0n && mrow.feeTokens === "0", JSON.stringify(mrow));
   const ev = (await api("/api/vault-events?v=stable")).body, evm = (await api("/api/vault-events?v=META")).body;
@@ -385,7 +387,7 @@ async function main() {
     `refundThrough ${refundThrough}, refunded ${refundDay.refunded}, claim ${aliceClaim}`);
   k7 = keeper();
   const rec = keeperAlerts().filter((a) => /removed pool NVDA is recovered/.test(a.title));
-  check("the recovery is told once (not every run), with what is left to do: the pool's treasury elsewhere, then abandonPool (fix review K6)", rec.length === 1 && /setTreasury/.test(rec[0].body) && /abandonPool/.test(rec[0].body), JSON.stringify(rec.map((a) => a.body)).slice(0, 600));
+  check("the recovery is told once (not every run), with what is left to do: abandonPool (fix review K6; no setTreasury: the platform, not the vault, is the pool's treasury)", rec.length === 1 && !/setTreasury/.test(rec[0].body) && /abandonPool/.test(rec[0].body), JSON.stringify(rec.map((a) => a.body)).slice(0, 600));
   const h7 = await (async () => { for (let i = 0; i < 40; i++) { const x = (await api("/api/health")).body; if (x?.ok) return x; await sleep(250); } return (await api("/api/health")).body; })();
   check("health is ok again: nothing held, no session waiting, no recovery pending", h7.ok === true && !h7.vaultKeeper[0].heldCloses.length && !h7.vaultKeeper[0].recoveryPending, JSON.stringify(h7.vaultKeeper?.[0]).slice(0, 500));
 
@@ -394,17 +396,17 @@ async function main() {
   for (const [v, abi] of [[STABLE, stableAbi], [sv("META"), stockAbi]]) await tx(A.poolAdmin, v, abi, "configure", [10n, BigInt(DAY)]);
   await member(A.carol, STABLE, stableAbi, 100n * USD);
   await member(A.bob, sv("META"), stockAbi, 100n * USD);
-  await enter(A.longA, "NVDA", "long2x", 10);   // an entry fee in the removed pool: fee shares for its treasury, the stable vault
+  await enter(A.longA, "NVDA", "long2x", 10);   // an entry fee in the removed pool: fee shares for its treasury, the platform
   alertsMark = keeperAlerts().length;
   const d8 = await settleDay(8);
   const held8 = keeperAlerts().slice(alertsMark).filter((a) => /close of day 8 is held \(moved\)/.test(a.title));
   check("day 8: META +32 % is held (moved) in the stock vault and the stable vault: neither prices at it; TSLA's day 8 goes on",
     held8.some((a) => /the stock vault/.test(a.title)) && !(await read(sv("META"), stockAbi, "day", [8n])).priced && !(await read(STABLE, stableAbi, "day", [BigInt(C(8))])).priced && /sessions wait: META/.test(d8.k.text),
     `${keeperAlerts().slice(alertsMark).map((a) => a.title).join(" | ").slice(0, 500)} || ${d8.k.text.split("\n").filter((l) => /META|stable/.test(l)).slice(-4).join(" | ").slice(0, 500)}`);
-  const nvdaFees = await read(pools.NVDA.pool, perpAbi, "sharesOf", [STABLE, 1]);
+  const nvdaFees = await read(pools.NVDA.pool, perpAbi, "sharesOf", [STABLE, 1]), nvdaPlatform = await read(pools.NVDA.pool, perpAbi, "sharesOf", [A.platform.address, 1]);
   await tx(A.alice, USDC, mockAbi, "mint", [A.alice.address, USD]); await tx(A.alice, USDC, mockAbi, "approve", [STABLE, USD]);
-  check("fees in the removed pool: the stable vault (its treasury) gets fee shares there, and they reopen nothing — no recovery pending, deposits taken, the keeper asks no exit",
-    nvdaFees > 0n && (await read(STABLE, stableAbi, "recoveryPending")) === false && (await refused(A.alice, STABLE, stableAbi, "deposit", [USD, 0n])) === "accepted" &&
+  check("fees in the removed pool go to the platform (its treasury), none to the stable vault; nothing reopens — no recovery pending, deposits taken, the keeper asks no exit",
+    nvdaFees === 0n && nvdaPlatform > 0n && (await read(STABLE, stableAbi, "recoveryPending")) === false && (await refused(A.alice, STABLE, stableAbi, "deposit", [USD, 0n])) === "accepted" &&
     (await read(STABLE, stableAbi, "exits", [pools.NVDA.pool])).length === 0 && !/removed pool[^\n]*asked to exit|asked to exit[^\n]*removed pool/.test(d8.k.text), `${nvdaFees} fee shares`);
   alertsMark = keeperAlerts().length;
   const d9 = await settleDay(9);

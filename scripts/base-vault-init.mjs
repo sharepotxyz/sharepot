@@ -10,11 +10,13 @@
 //           `pool`, `deployBlock` and `stockVault` (matched by its stock token), `usdc`, `stableVault`,
 //           `vaultsDeployBlock`, and the seed address in `perpDemoWallets` (the pages label it as ours); the older
 //           pools keep `retired: true`
-//   setup   --admin-key F --keeper-key F --desk-key F --seed-key F [--yes]
+//   setup   --admin-key F --keeper-key F --desk-key F --seed-key F [--treasury ADDRESS] [--yes]
 //           1. each vault: the admin key accepts the admin role (DeployVaults proposes ADMIN, two steps)
 //           2. each vault: keeper and desk are the given keys (configure 0 / 1)
 //           3. turnover: the stable vault 10000 bps (its whole hedge in one gap), each stock vault 2500
-//           4. each live pool: user lead 1200 s, vault list [stable, its stock vault], the stable vault as treasury,
+//           4. each live pool: user lead 1200 s, vault list [stable, its stock vault] (that is what makes the vaults'
+//              entries and exits fee-free), the treasury = --treasury <address> (the platform's fee account; without it
+//              the pool's treasury is left as DeployVaults set it: TREASURY),
 //              listed in the stable vault
 //           5. ETH for the keeper, the desk and the seed (from the admin key) up to KEEPER_ETH / DESK_ETH / SEED_ETH
 //           6. the desk's USDC and each pool's stock up to DESK_USDC / DESK_STOCK whole tokens (public mints, sent by the
@@ -202,6 +204,8 @@ const POOL_ADMIN_ABI = [...perpAbi.filter((x) => x.type === "error"), { type: "f
 const vaults = [{ kind: "stable", address: STABLE_VAULT, abi: stableVaultAbi, label: "stable vault" }, ...VAULT_POOLS.map((p) => ({ kind: "stock", address: p.stockVault, abi: stockVaultAbi, label: `${p.symbol} stock vault`, pool: p }))];
 
 if (cmd === "setup") {
+  const TREASURY_TO = opt("treasury");
+  if (TREASURY_TO && !isAddr(TREASURY_TO)) { say(`--treasury ${TREASURY_TO} is not an address`); process.exit(2); }
   const admin = keyOf("admin-key"), keeper = keyOf("keeper-key"), desk = keyOf("desk-key"), seed = keyOf("seed-key");
   if (low(keeper.address) === low(desk.address)) { say("the keeper and the desk must be two keys"); process.exit(2); }
   say(`${YES ? "setup" : "dry run (nothing is sent; add --yes)"} on ${CHAIN_KEY}: admin ${admin.address}, keeper ${keeper.address}, desk ${desk.address}, seed ${seed.address}`);
@@ -230,7 +234,8 @@ if (cmd === "setup") {
     await step(`${p.symbol} pool: user lead ${lead} s`, async () => Number(await read(p.address, perpAbi, "userLeadSecs")) === lead, () => send(admin, p.address, perpAbi, "setUserLead", [BigInt(lead)]));
     await step(`${p.symbol} pool: vaults [stable, its stock vault]`, async () => { const vs = (await read(p.address, perpAbi, "vaults")).map(low); return vs.length === 2 && vs[0] === low(STABLE_VAULT) && vs[1] === low(p.stockVault); },
       () => send(admin, p.address, perpAbi, "setVaults", [[STABLE_VAULT, p.stockVault]]));
-    await step(`${p.symbol} pool: treasury = the stable vault`, async () => low(await read(p.address, perpAbi, "treasury")) === low(STABLE_VAULT), () => send(admin, p.address, perpAbi, "setTreasury", [STABLE_VAULT]));
+    if (TREASURY_TO) await step(`${p.symbol} pool: treasury = ${TREASURY_TO} (the platform's fee account)`, async () => low(await read(p.address, perpAbi, "treasury")) === low(TREASURY_TO), () => send(admin, p.address, perpAbi, "setTreasury", [TREASURY_TO]));
+    else say(`${p.symbol} pool: treasury ${await read(p.address, perpAbi, "treasury")} (unchanged: no --treasury)`);
     await step(`${p.symbol} pool: listed in the stable vault`, async () => listed.some((x) => low(x.perp) === low(p.address)), () => send(admin, STABLE_VAULT, stableVaultAbi, "addPool", [p.address, 10n ** 8n]));
     await step(`${p.symbol} stock vault: on this pool`, async () => low(await read(p.stockVault, stockVaultAbi, "perp")) === low(p.address), async () => { throw new Error(`${p.stockVault} is another pool's stock vault`); });
   }

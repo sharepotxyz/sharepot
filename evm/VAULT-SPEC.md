@@ -49,7 +49,7 @@ they are (the site shows them retired: exits only).
 | `perp_claim` + `resolve_exit` | one permissionless `perpClaim`: still in the pool → the vault claims it and exactly its tokens (the pool's formula) must arrive (`ClaimMismatch`); already claimed by someone → its tokens must be in the vault beyond the books (`NotArrived`), then booked. Either way the record is dropped only with its tokens booked | same defence (Deviations 1, 10); on EVM the outsider's claim always lands in the vault, so one entry point suffices |
 | close needs the position's entries credited (`EntryUnbooked`) | close needs no entry for a day the pool has not filled (`pendingEntries` day > last settled) | the pool's `sharesOf` already counts filled entries, booked or not; nobody has to credit |
 | exit mirror copied from the position after each CPI | the record of day d is copied from `requests(vault, d, tier)` after each exit request; only the vault can add exits for itself | no list of exits on the EVM pool |
-| fee shares wait in the pool (`fee_shares`) until credited | fee shares are minted straight into the treasury's (= stable vault's) hedge position at each settlement | EVM pool; nothing to special-case |
+| fee shares wait in the pool (`fee_shares`) until credited | fee shares are minted straight into the treasury's hedge position at each settlement (the treasury is the platform's fee account, not a vault: §9d) | EVM pool; nothing to special-case |
 | keeper + desk both sign | the desk sends the transaction, the keeper's EIP-712 authorization is passed in (§4) | one sender per EVM transaction |
 | `configure(change)` enum | `configure(uint8 setting, uint256 value)` + two-step admin (`acceptAdmin`) | contract size; F-J of the first audit asked for a two-step admin |
 | one stable vault per pool | ONE stable vault for all pools, sessions keyed by cutoff time (§3) | owner's decision |
@@ -74,8 +74,8 @@ are paid back.
 ## 3. The stable vault across pools
 
 - **Pools.** `addPool(pool, valueScale)` (admin, ≤ 10 pools, one pool per stock token, tier = `pool.hedgeTier()`).
-  The pool must be version 2, have made the stable vault its treasury (`setTreasury`) and list it in its vaults
-  (`BadConfig` otherwise; the deploy script does both first).
+  The pool must be version 2 and list the stable vault in its vaults (`BadConfig` otherwise; the deploy script does it
+  first): a listed vault's entries and exits are fee-free (§9d); the pool's treasury is the platform's fee account.
 - **Sessions.** The pools share the NYSE calendar but have their own day numbers, so a member request belongs to a
   **session keyed by its cutoff time**: the earliest scheduled cutoff C over the listed pools with
   `C − L > now`, L = the largest `userLeadSecs` of the listed pools (`memberLead()`, `requestSession()`). `day(key)`,
@@ -108,7 +108,7 @@ are paid back.
   the vault takes **no deposits** (`RecoveryPending`, view `recoveryPending()`); withdrawals and claims work. The
   recovery is the vault's position **at the removal** (`poolAt(i).recoverShares`; entries unfilled then are counted in
   at the first `hedgeExit` after they fill, `fillPending`), its exits until brought home (`perpClaim`) and its stock
-  until sold: fee shares the pool keeps paying the vault (its treasury) afterwards are not part of it (fix review C4:
+  until sold: fee shares the pool keeps paying the vault afterwards, were it the pool's treasury, are not part of it (fix review C4:
   they reopened the recovery for ever); a tier wiped out gives nothing back and ends it. No new entries into it
   (`PoolIsRemoved`); its hedge can still come apart (desk + keeper, or the admin alone), its loose stock is still sold
   by the desk within the bound of its latest trusted close, and whatever comes back is booked when it arrives. If
@@ -406,7 +406,7 @@ Mock stock tokens (from `server/evm/chains.json`, the ones the current pools use
 `0xdFe9b139A9DA77Fe3de7Bc4656443c934b497915`, TSLAc `0x1cC48bc9193f92aF35B254f4e0DE3fECD68712D6`, METAc
 `0x1E5C148E8953839C5fCa7C28223978ea874049DD` (8 decimals, values with 8 decimals). The script deploys a mock USDC (6
 decimals, a `MockStock`; or takes `USDC`), the StableVault, then per token a v2 pool (long 2x, hedge, short 1x, short
-2x; treasury = the stable vault; fee/funding 10/10 bps; dispute window 6 h), its StockVault (tier 0), the user lead
+2x; treasury = `TREASURY`, the platform's fee account; fee/funding 10/10 bps; dispute window 6 h), its StockVault (tier 0), the user lead
 (20 min), the pool's vault list `[stable, stock vault]` (the stock vault's address is computed before it is created:
 it checks the pool lists it), and lists the pool in the stable vault (value scale 1e8). The stable vault's turnover is
 set to 10 000 bps (its whole hedge in one gap), the stock vaults keep 2 500. `GUARDIAN` and `ADMIN` are required;
@@ -500,3 +500,18 @@ fail there, all pass here), and a naive group puts the reviewed line back.
 
 All four R3 behaviour tests fail on c76dde5 and pass here (the fifth, a real close after a rejection, passes on both:
 it guards against over-blocking). Mutations M55-M59 and N37, N38 (and the reworded M42, M50): all caught.
+
+## 9d. The fees are the platform's (2026-12-04, the owner)
+
+The pools' 0.1 % entry and exit fees are the platform's: every pool's treasury is the platform's fee account
+(`DeployVaults` `TREASURY`; `base-vault-init.mjs setup --treasury`). The vaults are fee-free because the pool lists them
+in `vaults` (`SharePotPerp._bucketFor`: `user == treasury || isVault(user)`), no longer because the stable vault is the
+treasury — so the stock vault's Long 2x entries and exits are fee-free too, and the stable vault's history shows no
+fees. `StableVault.addPool` needs the pool to list it (not to have it as treasury). The fee-free bucket of a day is
+fixed by a user's first request of that day: the treasury or the vault list changing mid-day refuses a second request
+of that user that day (`BucketMismatch`), as before. The platform collects as any hedge holder does: `requestRedeem`
+of its hedge shares before a bell, `claim` after the close (stock tokens; the treasury's exit is fee-free).
+Tests: `test/VaultFees.t.sol` (3 of its 5 fail on the code before: the vaults' entries paid, addPool refused; the two
+controls — a user's fee goes to the platform, an unlisted address pays — pass on both); `test/DeployVaults.t.sol`;
+the e2e (the platform is every pool's treasury; the stable vault's history has no fees; fees in a removed pool go to
+the platform).

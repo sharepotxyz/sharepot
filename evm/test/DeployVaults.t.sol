@@ -9,7 +9,7 @@ import {StockVault} from "../src/StockVault.sol";
 import {StableVault} from "../src/StableVault.sol";
 
 /// The deploy script, run in the local test EVM only (mock stock tokens put at the Base Sepolia addresses): three v2
-/// pools with the stable vault as treasury and in their vault list next to their stock vault, the user lead, the
+/// pools with the platform as treasury and the stable vault in their vault list next to their stock vault, the user lead, the
 /// turnover setting, and the admin handed over in two steps (each pool and each vault after acceptAdmin).
 contract DeployVaultsTest is Test {
     function test_deployScriptWiresPoolsAndVaults() public {
@@ -28,6 +28,7 @@ contract DeployVaultsTest is Test {
         vm.setEnv("DESK", vm.toString(desk));
         vm.setEnv("ADMIN", vm.toString(finalAdmin));
         vm.setEnv("GUARDIAN", vm.toString(makeAddr("guardian")));
+        vm.setEnv("TREASURY", vm.toString(makeAddr("platform")));
         DeployVaults s = new DeployVaults();
         vm.recordLogs();
         s.run();
@@ -47,7 +48,7 @@ contract DeployVaultsTest is Test {
             SharePotPerp pool = pi.perp;
             assertEq(address(pool.token()), toks[i]);
             assertEq(pool.VERSION(), 2);
-            assertEq(pool.treasury(), address(st));
+            assertEq(pool.treasury(), makeAddr("platform")); // the fees are the platform's; the vaults are fee-free as listed vaults
             assertEq(pool.userLeadSecs(), 1_200);
             assertEq(pool.pendingAdmin(), finalAdmin);
             vm.prank(finalAdmin);

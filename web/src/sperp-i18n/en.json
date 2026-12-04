@@ -279,5 +279,6 @@
  "me.d.vOut": "{n} shares",
  "me.d.vClaim": "{usd} USDC paid",
  "va.paidUsdc.stable": "Withdrawals are paid in USDC.",
- "va.paidUsdc.stock": "Withdrawals are paid in USDC only, whatever you deposited: the vault sells your part of its {tok}."
+ "va.paidUsdc.stock": "Withdrawals are paid in USDC only, whatever you deposited: the vault sells your part of its {tok}.",
+ "va.feesFree": "None on its own entries and exits: the pool lists it as one of its vaults, which makes them fee-free. The {pct} fee the pool's users pay goes to the platform."
 }

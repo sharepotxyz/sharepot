@@ -1414,9 +1414,11 @@ fn user_lead_follows_the_vault_list() {
     assert_err!(w.dep(VAULT_A, HEDGE, ONE), UserWindowClosed);
     assert!(!engine::is_vault(&w.pool, &Pubkey::default()));
     w.dep(VAULT_B, HEDGE, ONE).unwrap();
-    // lead 0: everyone until the cutoff (the pre-12-03 behaviour)
+    // lead 0: everyone until the cutoff (the pre-12-03 behaviour); VAULT_A's hedge request of this day was made while
+    // it was listed (fee-free), so a second one now (fee-paying) is refused: its other tiers are not
     engine::configure(&mut w.pool, &key(ADMIN), Setting::UserLead(0)).unwrap();
-    w.dep(VAULT_A, HEDGE, ONE).unwrap();
+    assert_err!(w.dep(VAULT_A, HEDGE, ONE), BucketMismatch);
+    w.dep(VAULT_A, LONG2, ONE).unwrap();
     w.dep(ALICE, HEDGE, ONE).unwrap();
 }
 
@@ -1547,4 +1549,70 @@ fn migrate_reads_the_old_layout_and_keeps_every_field() {
     assert_err!(engine::read_v1_pool(&wrong), WrongPool);
     assert_err!(engine::read_v1_pool(&bytes[..bytes.len() - 1]), BadState);
     assert_err!(engine::read_v1_pool(&bytes[..4]), WrongPool);
+}
+
+// ------------------------------------------------------------------- fees: the platform's, the vaults fee-free
+
+/// The registered vaults pay no fee on their entries, cancels and exits (2026-12-04: the fees are the platform's, the
+/// treasury, and the vaults are fee-free by being listed, not by being the treasury); the users' fees still all go to
+/// the treasury.
+#[test]
+fn listed_vaults_pay_no_fee_and_the_treasury_collects_the_users() {
+    let mut w = World::new(10, 0);
+    engine::configure(&mut w.pool, &key(ADMIN), Setting::Vaults([key(VAULT_A), key(VAULT_B)])).unwrap();
+    w.mint(VAULT_A, 100 * ONEU);
+    w.mint(VAULT_B, 100 * ONEU);
+    let d1 = w.dep(VAULT_A, HEDGE, 10 * ONE).unwrap();
+    w.dep(VAULT_B, LONG2, 6 * ONE).unwrap();
+    assert_eq!(w.cancel(VAULT_B, LONG2, ONE).unwrap(), ONE, "a vault's cancel keeps no fee");
+    w.dep(ALICE, LONG2, 1_000 * ONE).unwrap();
+    w.close(d1, P100);
+    let (sh, _) = w.claim(VAULT_A, d1, HEDGE).unwrap();
+    approx(engine::shares_to_tokens(&w.pool, HEDGE as usize, sh), 10 * ONEU, 1, "the vault's hedge entry, in full");
+    approx(w.tokens_of(VAULT_B, LONG2), 5 * ONEU, 1, "the stock vault's long 2x entry, in full");
+    // the fee shares are alice's 0.1 % alone
+    approx(engine::shares_to_tokens(&w.pool, HEDGE as usize, w.pool.fee_shares), ONEU, 1, "only the user's fee");
+    let d2 = w.red(VAULT_A, HEDGE, sh).unwrap();
+    w.close(d2, P100);
+    let (_, tok) = w.claim(VAULT_A, d2, HEDGE).unwrap();
+    approx(tok as u128, 10 * ONEU, 1, "the vault's exit, in full");
+    approx(engine::shares_to_tokens(&w.pool, HEDGE as usize, w.pool.fee_shares), ONEU, 1, "no fee from the vault's exit");
+}
+
+/// A vault taken off the list pays the fee like anyone; the list changing mid-day refuses that vault's second request
+/// of the day (its bucket was fixed by the first).
+#[test]
+fn an_unlisted_vault_pays_the_fee_and_a_mid_day_list_change_is_a_bucket_mismatch() {
+    let mut w = World::new(10, 0);
+    engine::configure(&mut w.pool, &key(ADMIN), Setting::Vaults([key(VAULT_A), Pubkey::default()])).unwrap();
+    w.mint(VAULT_A, 100 * ONEU);
+    w.dep(VAULT_A, HEDGE, ONE).unwrap();
+    engine::configure(&mut w.pool, &key(ADMIN), Setting::Vaults([Pubkey::default(), Pubkey::default()])).unwrap();
+    assert_err!(w.dep(VAULT_A, HEDGE, ONE), BucketMismatch);
+    let mut w = World::new(10, 0);
+    w.mint(VAULT_A, 100 * ONEU);
+    let d = w.dep(VAULT_A, HEDGE, 10 * ONE).unwrap();
+    w.close(d, P100);
+    let (sh, _) = w.claim(VAULT_A, d, HEDGE).unwrap();
+    approx(engine::shares_to_tokens(&w.pool, HEDGE as usize, sh), 10 * ONEU - ONEU / 100, 1, "not listed: it pays 0.1 %");
+}
+
+/// The fee shares waiting in the pool are the treasury's: a fee-free vault's hedge booking never takes them, the
+/// treasury's does (the bug the first version of the vault exemption had: the sweep followed the exemption).
+#[test]
+fn a_vaults_hedge_booking_never_sweeps_the_treasurys_fee_shares() {
+    let mut w = World::new(10, 0);
+    engine::configure(&mut w.pool, &key(ADMIN), Setting::Vaults([key(VAULT_A), Pubkey::default()])).unwrap();
+    w.mint(VAULT_A, 100 * ONEU);
+    let d = w.dep(VAULT_A, HEDGE, 10 * ONE).unwrap();
+    w.dep(ALICE, LONG2, 1_000 * ONE).unwrap();
+    w.close(d, P100);
+    let waiting = w.pool.fee_shares;
+    assert!(waiting > 0);
+    w.claim(VAULT_A, d, HEDGE).unwrap();
+    assert_eq!(w.pool.fee_shares, waiting, "the vault took the treasury's fee shares");
+    approx(w.tokens_of(VAULT_A, HEDGE), 10 * ONEU, 1, "the vault's own");
+    w.credit(TREASURY, HEDGE).unwrap();
+    assert_eq!(w.pool.fee_shares, 0);
+    approx(w.tokens_of(TREASURY, HEDGE), ONEU, 1, "the treasury's fees");
 }

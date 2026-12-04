@@ -279,5 +279,6 @@
   "me.d.vOut": "{n} 份",
   "me.d.vClaim": "已付 {usd} USDC",
   "va.paidUsdc.stable": "提領一律付 USDC。",
-  "va.paidUsdc.stock": "不論你存的是 USDC 還是 {tok}，提領一律付 USDC：你那份 {tok} 由金庫賣掉換成 USDC。"
+  "va.paidUsdc.stock": "不論你存的是 USDC 還是 {tok}，提領一律付 USDC：你那份 {tok} 由金庫賣掉換成 USDC。",
+  "va.feesFree": "它自己進出場不用付：池子把它列為金庫，所以免手續費。池子使用者付的 {pct} 手續費歸平台。"
 }

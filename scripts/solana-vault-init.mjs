@@ -27,10 +27,10 @@
 //                         keeper and desk as given; value scale 1e8 (SPY values are close x multiplier in 8 decimals).
 //   5. perp Vaults        [stable Authority, stock Authority]: they may request until the cutoff.
 //   6. perp UserLead      users (and vault members) stop --user-lead seconds before each cutoff (20 min).
-//   7. perp Treasury      the stable vault's Authority: its hedge is fee-free and every fee becomes its hedge shares.
-//                         The old treasury's own hedge position (devnet: Ak3j…, a 200 SPYx seed) stays where it is, now
-//                         an ordinary position; `retire-seed` (separate, optional) exits it — fee-free only if run
-//                         BEFORE this step, 0.1 % (to the stable vault) after.
+//   7. perp Treasury      --treasury <pubkey>: the platform's fee account (every fee becomes its hedge shares; it pays
+//                         none). The vaults are fee-free by being in the pool's Vaults (step 5), not by being the
+//                         treasury (2026-12-04: the fees are the platform's). Without --treasury the step only says who
+//                         it is. A treasury's hedge position stays its own after a change (an ordinary position then).
 //   8. credit x 2         opens both vaults' perp positions (the admin pays the rent; the keeper would otherwise).
 //   9. desk               its USDC and stock accounts, --desk-usdc minted and --desk-stock sent from the faucet key.
 //  10. keeper SOL         tops the keeper up to --keeper-sol (it pays every fee and the rent of its positions' days).
@@ -224,13 +224,15 @@ step(6, `perp configure UserLead(${userLead})`);
 if (st1.userLeadSecs === userLead) done("set");
 else await would("configure UserLead", () => configure({ userLead: { 0: new C.BN(userLead) } }));
 
-// 7. the stable vault becomes the treasury
-step(7, `perp configure Treasury(${auths[0].toBase58()}) — the stable vault's Authority`);
-if (st1.treasury === auths[0].toBase58()) done("set");
+// 7. the platform's fee account (the vaults are fee-free as listed vaults, step 5)
+const treasuryTo = opt("treasury") ? new PublicKey(opt("treasury")) : null;
+step(7, `perp configure Treasury(${treasuryTo ? treasuryTo.toBase58() : "unchanged: no --treasury"}) — the platform's fee account`);
+if (!treasuryTo) done(`unchanged (${st1.treasury})`);
+else if (st1.treasury === treasuryTo.toBase58()) done("set");
 else {
   const old = new PublicKey(st1.treasury), oldPos = await perp.account.position.fetchNullable(C.posPda(P, old, st1.hedgeTier));
-  if (oldPos && BigInt(oldPos.shares.toString()) > 0n) say(`  NOTE: the old treasury ${old.toBase58()} keeps its hedge position (${oldPos.shares.toString()} shares) as an ordinary one; retire-seed exits it (fee-free only before this step)`);
-  await would("configure Treasury", () => configure({ treasury: { 0: auths[0] } }));
+  if (oldPos && BigInt(oldPos.shares.toString()) > 0n) say(`  NOTE: the old treasury ${old.toBase58()} keeps its hedge position (${oldPos.shares.toString()} shares) as an ordinary one`);
+  await would("configure Treasury", () => configure({ treasury: { 0: treasuryTo } }));
 }
 
 // 8. both vaults' perp positions

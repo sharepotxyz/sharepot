@@ -187,7 +187,7 @@ function vaultCard(w: VaultView) {
   rows.push([pt("va.inPool"), posTok > 0n ? esc(pt("va.inPoolVal", { n: tok(posTok), tok: TOK, usd: usd(posUsd), tier: tierName, pct: pct(w.matched, 0) })) : esc(pt("va.inPoolNone"))]);
   if (w.entering > 0n || w.exiting > 0n) rows.push([pt("va.moving"), esc([w.entering > 0n ? pt("va.movingIn", { n: tok(w.entering), tok: TOK }) : "", w.exiting > 0n ? pt("va.movingOut", { n: tok(w.exiting), tok: TOK }) : ""].filter(Boolean).join(" · "))]);
   rows.push([pt("va.funding"), posTok === 0n ? esc(pt("va.fundingOut")) : rate === 0 ? esc(pt("va.fundingNone")) : esc(pt(perDay >= 0 ? "va.fundingGet" : "va.fundingPay", { usd: usd(Math.abs(perDay)), pct: pct(rate, 3) }))]);
-  rows.push([pt("va.fees"), esc(w.authority === P.treasury ? pt("va.feesTreasury", { usd: usd((Number(w.feeTok) / 1e8) * px) }) : pt("va.feesPays", { pct: pct(P.feeBps / 1e4, 1) }))]);
+  rows.push([pt("va.fees"), esc(w.authority === P.treasury ? pt("va.feesTreasury", { usd: usd((Number(w.feeTok) / 1e8) * px) }) : pt("va.feesFree", { pct: pct(P.feeBps / 1e4, 1) }))]);
   const pendUsd = v.pendingUsdc + usdOf(v, v.pendingStock, P.lastValue);
   rows.push([pt("va.queue"), esc(pendUsd === 0n && v.queuedShares === 0n ? pt("va.queueNone") : pt("va.queueVal", { inn: usd(usdNum(v, pendUsd)), out: sh(w, v.queuedShares) }))]);
   rows.push([pt("va.owed"), esc(v.owedUsdc === 0n ? pt("va.owedNone") : pt("va.owedVal", { usd: usd(usdNum(v, v.owedUsdc)) }))]);

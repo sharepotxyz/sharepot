@@ -50,6 +50,7 @@ contract DeployVaults is Script {
         uint64 window;
         uint64 lead;
         uint256 cap;
+        address treasury;
     }
 
     function run() external {
@@ -65,7 +66,8 @@ contract DeployVaults is Script {
             funding: uint16(vm.envOr("FUNDING_BPS", uint256(10))),
             window: uint64(vm.envOr("DISPUTE_WINDOW_SECS", uint256(21_600))),
             lead: uint64(vm.envOr("USER_LEAD_SECS", uint256(1_200))),
-            cap: vm.envOr("CAP_USD", uint256(0))
+            cap: vm.envOr("CAP_USD", uint256(0)),
+            treasury: vm.envAddress("TREASURY")
         });
         require(c.keeper != c.desk, "KEEPER and DESK must be two keys");
         address[] memory tokens = _tokens();
@@ -107,7 +109,7 @@ contract DeployVaults is Script {
         cs[1] = 1;
         cs[2] = 2;
         cs[3] = 3;
-        pool = new SharePotPerp(token, c.me, c.operator, c.guardian, stable, c.fee, c.funding, c.window, cs, longs, 1);
+        pool = new SharePotPerp(token, c.me, c.operator, c.guardian, c.treasury, c.fee, c.funding, c.window, cs, longs, 1);
         pool.setUserLead(c.lead);
         address[] memory vs = new address[](2);
         vs[0] = stable;

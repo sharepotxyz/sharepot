@@ -92,7 +92,7 @@ USDC/stock `approve` + `deposit`, `withdraw`, `claim`, `syncMember`, mock USDC m
 - **Health**: `pools` = the live (version 2) pools, each `{ symbol, tokenSymbol, pool, token, stockVault }`;
   `retiredPools` = the older ones `{ symbol, tokenSymbol, pool, token, retired: true }` (`/api/days?pool=<address>` still
   serves them); `vaults: { stable, stock: [{ symbol, vault, pool }] }` or `null` without vaults; `usdc`; `userLeadSecs`
-  (the first live pool's, re-read every minute); `treasury` = the stable vault; `vaultKeeper` = one entry per live pool,
+  (the first live pool's, re-read every minute); `treasury` = the pools' treasury, the platform's fee account (2026-12-04: the fees are the platform's; the vaults are fee-free as listed vaults); `vaultKeeper` = one entry per live pool,
   the Solana fields with ETH for SOL: `{ symbol, pool, at, ageSecs, stale, ok, failingSince, failing, error, keeperEth,
   keeperEthLow, deskEth, deskEthLow, gap, lastGap }` (`gap`/`lastGap` = `{ day, cutoff, result, vaults: { stable, stock:
   { action, amount, done, left } } }` — never the keeper's notes: fix review S2); `ok` is false while the keeper is

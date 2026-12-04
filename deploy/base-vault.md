@@ -57,7 +57,7 @@ OPERATOR=$OPERATOR GUARDIAN=$GUARDIAN ADMIN=$ADMIN KEEPER=$KEEPER DESK=$DESK for
 ```
 
 It deploys the mock USDC, the linked library VaultPools, the stable vault (turnover 10,000 bps), per token a v2 pool
-(long 2x, hedge, short 1x, short 2x; treasury = the stable vault; 10/10 bps; dispute 6 h; user lead 1,200 s; vaults
+(long 2x, hedge, short 1x, short 2x; treasury = `TREASURY`, the platform's fee account; 10/10 bps; dispute 6 h; user lead 1,200 s; vaults
 [stable, its stock vault]) and its stock vault (turnover 2,500), lists the pools in the stable vault, and has every
 pool and every vault PROPOSE ADMIN (two steps: setup, step 4, accepts on each). GUARDIAN and ADMIN are required. The broadcast record is `evm/broadcast/DeployVaults.s.sol/84532/run-latest.json`.
 
@@ -88,7 +88,7 @@ Each step is read from the chain and skipped when done: the admin accepts each v
 it); keeper and desk are the step-1 keys; turnover 10,000 (stable) / 2,500 (stock); the close guard's settings (a move
 over 25 % held a day after its proposal unless acked; nothing priced under a 1 h dispute window or sooner than 1 h
 after a proposal); each pool: user lead 1,200 s, vaults [stable, its stock vault],
-the stable vault as treasury, listed in the stable vault; ETH for the keeper (0.05), the desk (0.05) and the seed (0.03)
+the treasury = `--treasury` (the platform's fee account; the vaults are fee-free as listed vaults), listed in the stable vault; ETH for the keeper (0.05), the desk (0.05) and the seed (0.03)
 from the admin key; the desk's 1,000,000 test USDC and 1,000 of each stock (public mints, sent by the seed key). Then
 commit `server/evm/chains.json` on `main` (with the security review mark).
 

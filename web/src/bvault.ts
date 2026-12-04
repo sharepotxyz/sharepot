@@ -258,7 +258,7 @@ function vaultCard(v: VaultView) {
         <p class="pvwhy">${esc(whyLine(true, l))}</p><ul class="pvlegl">${lines.map((x) => `<li>${esc(x)}</li>`).join("")}</ul></div>`;
     }).join("")}</div>`;
     const fees = live.reduce((s, l) => s + (l.st && l.st.treasury.toLowerCase() === v.address.toLowerCase() ? 1 : 0), 0);
-    rows.push([pt("va.fees"), esc(fees ? pt("va.feesTreasuryAll", { n: fees }) : pt("va.feesPays", { pct: pct((live[0]?.st?.feeBps ?? 10) / 1e4, 1) }))]);
+    rows.push([pt("va.fees"), esc(fees ? pt("va.feesTreasuryAll", { n: fees }) : pt("va.feesFree", { pct: pct((live[0]?.st?.feeBps ?? 10) / 1e4, 1) }))]);
   } else {
     const l = live[0], T = l?.pool?.tokenSymbol ?? "?";
     if (l) {
@@ -268,7 +268,7 @@ function vaultCard(v: VaultView) {
       rows.push([pt("va.holds"), esc(pt("va.holdsVal", { usdc: money(v, v.ownUsdc), n: tok(own), tok: T, usd: usd((Number(own) / 1e8) * px) }))]);
       if (l.unfilled > 0n || l.exiting > 0n) rows.push([pt("va.moving"), esc([l.unfilled > 0n ? pt("va.movingIn", { n: tok(l.unfilled), tok: T }) : "", l.exiting > 0n ? pt("va.movingOut", { n: tok(l.exiting), tok: T }) : ""].filter(Boolean).join(" · "))]);
       rows.push([pt("va.funding"), esc(fundingText(v, l))]);
-      rows.push([pt("va.fees"), esc(pt("va.feesPays", { pct: pct((l.st?.feeBps ?? 10) / 1e4, 1) }))]);
+      rows.push([pt("va.fees"), esc(pt("va.feesFree", { pct: pct((l.st?.feeBps ?? 10) / 1e4, 1) }))]);
     }
   }
   const pendUsd = v.pendingUsdc + (stable ? 0n : v.legs[0] ? legUsd(v, v.legs[0], v.pendingStock) : 0n);

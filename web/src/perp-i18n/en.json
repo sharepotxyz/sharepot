@@ -660,5 +660,6 @@
   "va.paidUsdc.stable": "Withdrawals are paid in USDC.",
   "va.paidUsdc.stock": "Withdrawals are paid in USDC only, whatever you deposited: the vault sells your part of its {tok}.",
   "va.wait.lateOne": "1 session is waiting for its price: the {sym} pool's last close has not settled yet.",
-  "va.wait.behindOne": "1 session is waiting for its price: the {sym} pool is behind the others, and a session is priced only once every pool has settled the same close."
+  "va.wait.behindOne": "1 session is waiting for its price: the {sym} pool is behind the others, and a session is priced only once every pool has settled the same close.",
+  "va.feesFree": "None on its own entries and exits: the pool lists it as one of its vaults, which makes them fee-free. The {pct} fee the pool's users pay goes to the platform."
 }

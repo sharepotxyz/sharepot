@@ -224,8 +224,11 @@ Admin:
 
 Deposits also stop at a hard ceiling `MAX_USD = 1e18` USDC raw units on `last_nav + pending + this`, cap or not.
 
-Making the stable vault the pool's treasury (fee-free entries/exits, collects every fee as hedge shares) is a perp
-`configure(Treasury(authority))` by the perp admin — no change to the perp program. Its fee-free bucket rule ("requests
+Since 2026-12-04 the perp exempts the vaults it lists (`Vaults`) from its fee, and its treasury is the platform's fee
+account (the fees are the platform's, the owner): both vaults' entries and exits are fee-free, and no fee reaches a vault.
+A stable vault that is the pool's treasury (the earlier layout, `configure(Treasury(authority))`) still works: it then
+also collects every fee as hedge shares, counted in its NAV; only the treasury ever takes the fee shares waiting in the
+pool, never another fee-free vault. Its fee-free bucket rule ("requests
 of one day must all be fee-paying or all the treasury's") is automatic since the Authority always is or isn't treasury.
 
 ## Invariants the tests must hold
@@ -258,7 +261,7 @@ of one day must all be fee-paying or all the treasury's") is automatic since the
     unbooked entry / an unclaimed exit / a non-latest settled day / a missing open `VaultDay`, requests in the lead
     window going to the next day, deposit while paused (withdraw still works), stock deposit into the stable vault;
   - treasury: with Authority set as perp treasury, the stable vault's hedge entry pays no fee and fee shares count in
-    NAV.
+    NAV (the earlier layout; since 2026-12-04 the platform is the treasury and the listed vaults are fee-free).
 - Built as above: `cargo test -p sharepot-vault --offline --lib` (engine + seeded fuzz), `scripts/test-vault-local.sh`
   (native vault + perp, then the validator run; `SKIP_NATIVE=1` for the validator only), and for the perp changes
   `scripts/test-perp-local.sh` (adds the in-place upgrade + `migrate_pool` run on a second validator).

@@ -18,7 +18,8 @@ pragma solidity ^0.8.24;
 ///   close either way, so backing out before the bell gains nothing; the entry fee is kept all the same. A filled entry is the user's position at once (no claim; it is booked on their
 ///   next request or claim); a filled exit waits until the user withdraws it with `claim`. Nothing is ever paid out
 ///   on the user's behalf. Gains, losses and funding all stay in the position and compound. A 0.1 % fee on both
-///   entries and exits is turned into hedge-tier shares owned by the treasury. The treasury itself pays no fee.
+///   entries and exits is turned into hedge-tier shares owned by the treasury. The treasury and the registered vaults
+///   (`vaults`, set by the admin) pay no fee: the fees are the treasury's, the vaults' hedging is free.
 /// * Each tier is accounted as a pool with shares, so a settlement touches a handful of tiers, never positions.
 /// * All rounding is down; remainders stay in the contract (`dust`), so the pool never pays out more than it holds.
 ///
@@ -99,7 +100,7 @@ contract SharePotPerp {
         uint256 rolledTo; // a skipped day's requests were moved here
     }
 
-    /// One per day, tier and bucket (0 = pays fees, 1 = treasury, fee-free).
+    /// One per day, tier and bucket (0 = pays fees, 1 = fee-free: the treasury and the registered vaults).
     struct Batch {
         uint256 depIn; // gross tokens queued to enter
         uint256 sharesOut; // shares minted for them at the close
@@ -700,14 +701,15 @@ contract SharePotPerp {
         if (lead != 0 && block.timestamp + lead >= epochs[day].cutoff && !isVault(msg.sender)) revert UserWindowClosed();
     }
 
+    /// The treasury and the registered vaults pay no fee (their requests go into the fee-free bucket).
     function _bucketFor(address user, uint256 day, uint256 tier) internal returns (uint256) {
-        bool exempt = user == treasury;
+        bool exempt = user == treasury || isVault(user);
         Request storage r = requests[user][day][tier];
         if (!r.used) {
             r.used = true;
             r.exempt = exempt;
         } else if (r.exempt != exempt) {
-            revert BucketMismatch(); // the treasury changed mid-day
+            revert BucketMismatch(); // the treasury or the vault list changed mid-day
         }
         return exempt ? 1 : 0;
     }

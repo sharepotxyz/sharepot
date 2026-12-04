@@ -97,7 +97,7 @@ SOLANA_PERP_NET=devnet CLUSTER_RPC="$RPC" node scripts/solana-vault-init.mjs "${
 Steps it takes, each checked and skipped when already done (header of the script): migrate_pool → vault program is
 deployed → mock USDC (classic SPL, 6 decimals, mint authority = faucet key) → init_vault stable (hedge tier 2) and stock
 (Long 2x tier 1), value scale 1e8 → perp `Vaults([stable Authority, stock Authority])` → perp `UserLead(1200)` →
-perp `Treasury(stable Authority)` → `credit` both vault positions → desk funded (1,000,000 USDC minted, 1,000 SPYx from
+perp `Treasury(--treasury)` (the platform's fee account, 2026-12-04; the vaults are fee-free as listed vaults) → `credit` both vault positions → desk funded (1,000,000 USDC minted, 1,000 SPYx from
 the faucet) → keeper topped up to 1 SOL → the stable vault's `configure Turnover(10000)` (the stock vault keeps the program's 2500).
 
 Optional, separate, off by default — the old treasury's 200 SPYx hedge seed (`Ak3j…`, now an ordinary position):

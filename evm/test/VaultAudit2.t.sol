@@ -9,7 +9,7 @@ import "./VaultFixture.sol";
 abstract contract AuditBase is VaultFixture {
     address guardian = makeAddr("guardian");
 
-    function setUp() public override {
+    function setUp() public virtual override {
         super.setUp();
         for (uint256 i = 0; i < 3; i++) pools[i].setGuardian(guardian);
     }

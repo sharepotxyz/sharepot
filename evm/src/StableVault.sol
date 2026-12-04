@@ -8,8 +8,9 @@ import "./VaultBase.sol";
 ///
 /// Members deposit USDC and want dollars (0x the stock). The vault fills the short side of whichever pools have
 /// longs crowded: it buys a pool's stock from the desk and enters it into that pool's hedge tier (short, c = 1: the
-/// held stock and the short cancel out, 0x) in the same transaction (`hedgeBuy`). It is every listed pool's
-/// treasury: its entries and exits are fee-free and the pools' fees arrive as its hedge shares.
+/// held stock and the short cancel out, 0x) in the same transaction (`hedgeBuy`). Each listed pool lists it among its
+/// vaults, so its entries and exits there are fee-free; the pools' fees go to their treasury (the platform), not to
+/// the vault (a pool whose treasury is this vault would pay its fees in as hedge shares, which it counts too).
 ///
 /// Its NAV spans all pools: USDC + Σ over pools of (loose stock + hedge position) at that pool's last close. Member
 /// requests belong to a session, keyed by its cutoff time (the pools share the NYSE calendar, not their day
@@ -69,11 +70,11 @@ contract StableVault is VaultBase {
 
     // ------------------------------------------------------------------------------------------------- admin
 
-    /// Lists a pool (its hedge tier); at most 10, one per stock token. The pool must be version 2, have this vault as
-    /// its treasury and list it in its `vaults` (the deploy script does both first).
+    /// Lists a pool (its hedge tier); at most 10, one per stock token. The pool must be version 2 and list this vault
+    /// in its `vaults` (the deploy script does it first): that is what makes its hedging fee-free.
     function addPool(SharePotPerp perp, uint256 valueScale) external onlyAdmin {
         if (_poolIdx[address(perp)] != 0) revert BadConfig();
-        if (!_isV2(perp) || perp.treasury() != address(this) || !perp.isVault(address(this))) revert BadConfig();
+        if (!_isV2(perp) || !perp.isVault(address(this))) revert BadConfig();
         uint256 n = _pools.length;
         if (n >= MAX_POOLS) revert TooManyPools();
         IERC20V s = IERC20V(address(perp.token()));

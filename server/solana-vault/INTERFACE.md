@@ -148,8 +148,8 @@ pool.
                   "stock": null } } ] }
   ```
   Per vault: `inPool` = its tokens in its tier before that close; `priceTokens` / `fundingTokens` = its part of its
-  tier's move from the price change / the funding (signed); `feeTokens` = the close's fees (stable vault, as the pool's
-  treasury; `"0"` for the stock vault); `*Usd` = those at that close's value (USDC raw, signed). Raw units as decimal
+  tier's move from the price change / the funding (signed); `feeTokens` = the close's fees when that vault is the pool's
+  treasury (`"0"` otherwise: since 2026-12-04 the platform is the treasury and the listed vaults are fee-free); `*Usd` = those at that close's value (USDC raw, signed). Raw units as decimal
   strings. A vault not in the pool at that close has zeros; `null` = the vault did not exist; a close the keeper did not
   see the pool before has `"note"` and both vaults `null`.
 - The site's index of the vaults' events is bounded (S, 2026-12-03, audit 清單外 C and fix review FR-6): a

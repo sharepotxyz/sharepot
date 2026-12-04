@@ -660,5 +660,6 @@
   "va.paidUsdc.stable": "提領一律付 USDC。",
   "va.paidUsdc.stock": "不論你存的是 USDC 還是 {tok}，提領一律付 USDC：你那份 {tok} 由金庫賣掉換成 USDC。",
   "va.wait.lateOne": "有 1 場在等計價：{sym} 池子最近一次收盤還沒對帳。",
-  "va.wait.behindOne": "有 1 場在等計價：{sym} 池子落後其他池子，要等所有池子都對帳同一次收盤，這一場才會計價。"
+  "va.wait.behindOne": "有 1 場在等計價：{sym} 池子落後其他池子，要等所有池子都對帳同一次收盤，這一場才會計價。",
+  "va.feesFree": "它自己進出場不用付：池子把它列為金庫，所以免手續費。池子使用者付的 {pct} 手續費歸平台。"
 }

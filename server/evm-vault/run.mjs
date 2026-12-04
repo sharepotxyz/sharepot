@@ -597,7 +597,7 @@ async function updateHistory(S, dataRoot) {
           prevValue = rec.lastValue;
           for (const rv of rec.vaults.map(toBig)) {
             const t = tiers[Number(rv.tier)], m = { usdcDecimals: Number(rv.usdcDecimals), stockDecimals: Number(rv.stockDecimals), valueScale: rv.valueScale };
-            parts[rv.kind] = strs({ inPool: K.sharesToTokens(rv.shares, t), ...K.vaultCloseShare({ breakdown: br, tier: Number(rv.tier), tierShares: t.shares, vaultShares: rv.shares, treasury: rv.kind === "stable", value: e.value, m }) });
+            parts[rv.kind] = strs({ inPool: K.sharesToTokens(rv.shares, t), ...K.vaultCloseShare({ breakdown: br, tier: Number(rv.tier), tierShares: t.shares, vaultShares: rv.shares, treasury: rv.treasury === true || rv.treasury === "true", value: e.value, m }) });
           }
         } else note = "the keeper did not see the pool before this close";
         const date = CAL.dateOf(e.cutoff);
@@ -617,7 +617,9 @@ async function updateHistory(S, dataRoot) {
     for (const x of slots) {
       if (!x) continue;
       const hv = await holdingsOf(x, null);
-      vaults.push(strs({ kind: NAMES[x.kind], tier: x.tierIdx, shares: hv.heldShares + hv.queuedOutShares, usdcDecimals: x.m.usdcDecimals, stockDecimals: x.m.stockDecimals, valueScale: x.m.valueScale }));
+      // the pool's fees are this vault's only where it is the pool's treasury (the platform is, since the vaults went
+      // fee-free by being listed: a vault is credited fees in its history only if it really receives them)
+      vaults.push(strs({ kind: NAMES[x.kind], tier: x.tierIdx, shares: hv.heldShares + hv.queuedOutShares, usdcDecimals: x.m.usdcDecimals, stockDecimals: x.m.stockDecimals, valueScale: x.m.valueScale, treasury: !!x.V?.address && low(String(st.treasury)) === low(x.V.address) }));
     }
     h.record[k] = { lastSettled: st.lastSettled, lastValue: st.lastValue.toString(), fundingBps: st.fundingBps, feeBps: st.feeBps, tiers: st.tiers.map((t) => strs({ c: t.c, isLong: t.isLong, gen: t.gen, held: t.held, shares: t.shares })), vaults };
   }
@@ -977,7 +979,7 @@ export async function recoverRemoved(S, x, keeper, desk, b) {
   const { P, sp } = x;
   const sharesOf = await withRetry(() => publicClient.readContract({ address: P.st.address, abi: perpAbi, functionName: "sharesOf", args: [STABLE_VAULT, x.tierIdx] }), 4, "sharesOf");
   if (!recovering(sp, sharesOf)) {
-    RUN.recovered.push({ pool: low(P.pool.address), symbol: P.pool.symbol, feeShares: sharesOf.toString() });   // told once (clearedWatch), not every run
+    RUN.recovered.push({ pool: low(P.pool.address), symbol: P.pool.symbol, feeShares: sharesOf.toString(), treasuryIsVault: low(String(P.st.treasury)) === low(STABLE_VAULT) });   // told once (clearedWatch), not every run
     return `recovered: nothing of the vault's own assets is left in ${P.pool.symbol}${sharesOf ? ` (${sharesOf} fee shares paid after the removal stay: not part of it)` : ""}`;
   }
   const target = recoverTarget(sp, sharesOf);
@@ -1032,7 +1034,7 @@ export async function clearedWatch(S, dataRoot) {
   for (const x of RUN.recovered) {
     cur.recovered[x.pool] = { symbol: x.symbol };
     if (prev.recovered?.[x.pool]) continue;
-    notify(`${title()}: the removed pool ${x.symbol} is recovered`, `Nothing of the stable vault's own assets is left in ${x.pool}: deposits into the stable vault are taken again (recoveryPending false).${x.feeShares !== "0" ? ` ${x.feeShares} fee shares the pool paid the vault after the removal stay there (not part of the recovery; written off).` : ""} To be done with it: the pool's admin points its treasury elsewhere (setTreasury on ${x.pool}: the stable vault is its treasury and keeps getting fee shares there), then the stable vault's admin may drop it from the list with abandonPool(${x.pool}).`, `vault-recovered-${CHAIN_KEY}-${x.pool}-${wallNow()}`, 60);
+    notify(`${title()}: the removed pool ${x.symbol} is recovered`, `Nothing of the stable vault's own assets is left in ${x.pool}: deposits into the stable vault are taken again (recoveryPending false).${x.feeShares !== "0" ? ` ${x.feeShares} fee shares the pool paid the vault after the removal stay there (not part of the recovery; written off).` : ""} To be done with it: ${x.treasuryIsVault ? `the pool's admin points its treasury elsewhere (setTreasury on ${x.pool}: the stable vault is its treasury and keeps getting fee shares there), then ` : ""}the stable vault's admin may drop it from the list with abandonPool(${x.pool}).`, `vault-recovered-${CHAIN_KEY}-${x.pool}-${wallNow()}`, 60);
   }
   writeAtomic(alertedFile(dataRoot), JSON.stringify(cur));
   return cur;

@@ -213,12 +213,14 @@ pub fn check_user_window(pool: &Pool, day: &Day, who: &Pubkey, now: i64) -> Resu
 
 // ----------------------------------------------------------------------------------------------------- positions
 
+/// The treasury and the registered vaults (`pool.vaults`, set by the admin) pay no fee: the fees are the
+/// treasury's, the vaults' hedging is free.
 fn is_exempt(pool: &Pool, pos: &Position) -> bool {
-    pos.owner == pool.treasury
+    pos.owner == pool.treasury || is_vault(pool, &pos.owner)
 }
 
-/// The bucket of `pos`'s requests for day `d` (0 = pays fees, 1 = the treasury): fixed by the first request of
-/// that day; the treasury changing mid-day makes a second one fail.
+/// The bucket of `pos`'s requests for day `d` (0 = pays fees, 1 = fee-free: the treasury and the vaults): fixed by
+/// the first request of that day; the treasury or the vault list changing mid-day makes a second one fail.
 fn bucket_for(pool: &Pool, pos: &Position, d: u64) -> Result<bool> {
     let exempt = is_exempt(pool, pos);
     for e in &pos.entries[..pos.n_entries as usize] {
@@ -287,7 +289,8 @@ pub fn book_entries(pool: &mut Pool, pos: &mut Position, days: &[&Day]) -> Resul
             }
         }
     }
-    if is_exempt(pool, pos) && pos.tier == pool.hedge_tier {
+    // the fee shares are the treasury's alone: a vault is fee-free too, but never takes them (2026-12-04)
+    if pos.owner == pool.treasury && pos.tier == pool.hedge_tier {
         let h = pool.tiers[tier];
         if pos.gen != h.gen {
             pos.shares = 0;

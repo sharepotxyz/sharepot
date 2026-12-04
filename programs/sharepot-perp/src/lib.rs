@@ -12,7 +12,7 @@
 //! * Entries and exits are requests filled at that day's close. An entry can be taken back until its cutoff (the
 //!   entry fee is kept). A filled entry is the user's at once (booked on their next request, claim or `credit`); a
 //!   filled exit waits until it is withdrawn with `claim`, always to the owner. A 0.1 % fee on entries and exits
-//!   becomes hedge-tier shares of the treasury; the treasury pays no fee.
+//!   becomes hedge-tier shares of the treasury; the treasury and the registered vaults (`vaults`) pay no fee.
 //! * Each tier is accounted as a pool with shares, so a settlement touches the tiers, never positions.
 //! * All rounding is down; remainders stay in the vault (`dust`), so the pool never pays out more than it holds.
 //! * User lead (2026-12-03): ordinary users' entries, cancels and exits for a day stop `user_lead_secs` before its
@@ -625,7 +625,7 @@ pub enum PerpError {
     #[msg("not settled (or this settled day did not fill it)")] NotSettled,
     #[msg("nothing to claim")] NothingToClaim,
     #[msg("not enough shares")] InsufficientShares,
-    #[msg("requests of one day must all be fee-paying or all the treasury's")] BucketMismatch,
+    #[msg("requests of one day must all be fee-paying or all fee-free (the treasury's or a vault's)")] BucketMismatch,
     #[msg("too many requests waiting: claim or wait for a close first")] TooManyPending,
     #[msg("pool full")] PoolFull,
     #[msg("value out of range")] ValueOutOfRange,
