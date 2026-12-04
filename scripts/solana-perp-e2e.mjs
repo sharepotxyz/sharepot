@@ -215,7 +215,7 @@ async function main() {
   await shot(page, "6-withdrawn");
 
   // H. day 4: the operator's source is wrong; the verifier (guardian key) must reject it, then the right close settles
-  const rejected = await waitFor("verifier reject of day 4", async () => /day 4 MISMATCH[^\n]*rejected/.test(fs.readFileSync(path.join(DIR, "verify.log"), "utf8")), DAY * 3).catch(() => false);
+  const rejected = await waitFor("verifier reject of day 4", async () => /day 4 [^\n]*MISMATCH[^\n]*rejected/.test(fs.readFileSync(path.join(DIR, "verify.log"), "utf8")), DAY * 3).catch(() => false);
   check("verifier rejects a wrong day-4 proposal with the guardian key", !!rejected);
   fs.writeFileSync(fakeA, JSON.stringify(fake()));
   // bots act for the open day meanwhile (they are ours; the site labels them)
