@@ -143,10 +143,12 @@ library VaultPools {
         return 0;
     }
 
-    /// A SharePotPerp of version 2 or later (user lead, vault list).
+    /// A SharePotPerp of version 3 or later: the user lead, the vault list, and the listed vaults fee-free. A version 2
+    /// pool exempts only its treasury, so a vault there would pay the fee on every entry and exit: refused (fees review
+    /// F2, 2026-12-04; the name stays for the callers).
     function isV2(SharePotPerp p) external view returns (bool) {
         (bool ok, bytes memory r) = address(p).staticcall(abi.encodeWithSelector(p.VERSION.selector));
-        return ok && r.length >= 32 && abi.decode(r, (uint256)) >= 2;
+        return ok && r.length >= 32 && abi.decode(r, (uint256)) >= 3;
     }
 
     // ------------------------------------------------------------------------------------- the exit record

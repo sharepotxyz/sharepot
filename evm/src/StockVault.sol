@@ -137,8 +137,8 @@ contract StockVault is VaultBase {
         emit PerpExitRequested(address(perp), d, shares);
     }
 
-    /// Admin only (emergencies: each cancel keeps the perp's entry fee, so a keeper looping enter + cancel could
-    /// bleed the vault): takes back `amount` (0 = all) of the vault's entry waiting for the current perp day.
+    /// Admin only (emergencies; the keeper's entry is once a day and must not be undone and redone at will): takes back
+    /// `amount` (0 = all) of the vault's entry waiting for the current perp day.
     function perpCancel(uint256 amount) external nonReentrant onlyAdmin {
         _checkPerpAction();
         (, uint256 got) = _perpCancel(perp, tier, stock, amount);

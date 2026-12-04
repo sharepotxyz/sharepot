@@ -72,8 +72,9 @@ contract SharePotPerp {
     /// How far ahead a cutoff may be scheduled. A day scheduled years out (a stolen operator key, or milliseconds
     /// passed as seconds) would take every later request and could not be proposed or skipped before it.
     uint64 public constant MAX_AHEAD_SECS = 30 days;
-    /// Version 2: the user lead and the vault list.
-    uint8 public constant VERSION = 2;
+    /// Version 2: the user lead and the vault list. Version 3 (2026-12-04): the listed vaults are fee-free too (the
+    /// fees are the treasury's, the platform's; before, only the treasury was fee-free).
+    uint8 public constant VERSION = 3;
     /// Ceiling on `userLeadSecs` (the gap before each cutoff where only the registered vaults may request).
     uint64 public constant MAX_USER_LEAD_SECS = 3600;
     /// Most addresses in the vault list (a pool has one stock vault and the stable vault; room to migrate).

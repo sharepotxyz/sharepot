@@ -9,7 +9,8 @@ import {StableVault} from "../src/StableVault.sol";
 import {IERC20V} from "../src/VaultBase.sol";
 
 /// Base Sepolia: three NEW SharePot Perp pools (version 2: user lead + vault list) on the existing mock stock tokens,
-/// one StockVault per pool, ONE StableVault for all three (every pool's treasury), roles and the user lead
+/// one StockVault per pool, ONE StableVault for all three (listed in every pool: fee-free; the pools' treasury is
+/// TREASURY, the platform's fee account), roles and the user lead
 /// (evm/VAULT-SPEC.md "Deployment"). The old pools are not touched (the site shows them as retired). NOT RUN here.
 ///
 ///   forge script script/DeployVaults.s.sol --rpc-url https://sepolia.base.org --broadcast --keystore <file> --password-file <file> --sender <deployer>
@@ -98,7 +99,7 @@ contract DeployVaults is Script {
         vm.stopBroadcast();
     }
 
-    /// A version 2 pool (long 2x, hedge, short 1x, short 2x; the stable vault its treasury), the user lead, the vault
+    /// A version 3 pool (long 2x, hedge, short 1x, short 2x; treasury = TREASURY, the platform), the user lead, the vault
     /// list [stable vault, stock vault] (the stock vault's address is computed first: it checks the pool lists it) and
     /// the stock vault.
     function _pool(Cfg memory c, address token, address usdc, address stable) internal returns (SharePotPerp pool, StockVault sv) {

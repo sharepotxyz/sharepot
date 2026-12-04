@@ -52,7 +52,8 @@ OPERATOR=$(cast call 0x834412789E5D585f4835670909f64Aaf6dacAC5F 'operator()(addr
 GUARDIAN=$(cast call 0x834412789E5D585f4835670909f64Aaf6dacAC5F 'guardian()(address)' --rpc-url "$RPC")
 ADMIN=$(cast call 0x834412789E5D585f4835670909f64Aaf6dacAC5F 'admin()(address)' --rpc-url "$RPC")
 KEEPER=<keeper address of step 1> DESK=<desk address of step 1> DEPLOYER=<the address the keystore step printed>
-OPERATOR=$OPERATOR GUARDIAN=$GUARDIAN ADMIN=$ADMIN KEEPER=$KEEPER DESK=$DESK forge script script/DeployVaults.s.sol --rpc-url "$RPC" --broadcast --slow \
+TREASURY=<the platform's fee account: the owner's wallet>   # the pools' fees are the platform's (2026-12-04)
+OPERATOR=$OPERATOR GUARDIAN=$GUARDIAN ADMIN=$ADMIN KEEPER=$KEEPER DESK=$DESK TREASURY=$TREASURY forge script script/DeployVaults.s.sol --rpc-url "$RPC" --broadcast --slow \
   --keystore $E/deployer.keystore.json --password-file $E/deployer.keystore.pass --sender $DEPLOYER
 ```
 
@@ -189,7 +190,7 @@ blocked by a late pool or a stuck transaction turns red and goes to Telegram.
 ## 8. Check
 
 - `curl -s https://base.sharepot.xyz/api/health` → `pools` (3, each with `stockVault`), `retiredPools` (3), `vaults`,
-  `usdc`, `userLeadSecs: 1200`, `treasury` = the stable vault, `ok: true`, `vaultKeeper[*]`: `stale: false`,
+  `usdc`, `userLeadSecs: 1200`, `treasury` = the platform's fee account (`TREASURY`), `ok: true`, `vaultKeeper[*]`: `stale: false`,
   `ageSecs` < 180, `keeperEth`/`deskEth` > 0.005, `missed`/`sessionsBlocked` false, `insolvent` [], `stuckTx` 0
   (`ok` is false when any of those is wrong; `error` is a kind such as `rpc` or `keys`, the message is in the Tokyo log).
 - `curl -s https://base.sharepot.xyz/api/vault-plan` is not `null` within 4 minutes: three pools, streaks, actions.
@@ -216,9 +217,9 @@ blocked by a late pool or a stuck transaction turns red and goes to Telegram.
   if it still holds the vault's assets, the deposits waiting at that moment are paid back when their session is
   priced and new deposits are refused until it is recovered (`RecoveryPending`; withdrawals work). The keeper recovers
   it by itself (asks its position at the removal out, claims the exits, the desk buys the stock back at a live price
-  within the vault's bound) and says once when deposits reopen. Fee shares the pool pays the vault later (it is the
-  pool's treasury) are not part of the recovery and reopen nothing; point the pool's treasury elsewhere (`setTreasury`
-  on the pool) and drop it with `abandonPool(pool)` when done. The desk never buys the stock at a
+  within the vault's bound) and says once when deposits reopen. (Were the stable vault the pool's treasury — the layout
+  before 2026-12-04 — fee shares it got later would not be part of the recovery and reopen nothing; point the treasury
+  elsewhere with `setTreasury`.) Drop it with `abandonPool(pool)` when done. The desk never buys the stock at a
   stale close: a removed pool chains.json no longer names (no live price), or a price outside the bound, is a daily
   Telegram and waits for the admin — list the pool again (as `retired`) or `abandonPool(pool)`, which writes off what
   is left and reopens deposits.

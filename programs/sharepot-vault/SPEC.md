@@ -228,8 +228,10 @@ Since 2026-12-04 the perp exempts the vaults it lists (`Vaults`) from its fee, a
 account (the fees are the platform's, the owner): both vaults' entries and exits are fee-free, and no fee reaches a vault.
 A stable vault that is the pool's treasury (the earlier layout, `configure(Treasury(authority))`) still works: it then
 also collects every fee as hedge shares, counted in its NAV; only the treasury ever takes the fee shares waiting in the
-pool, never another fee-free vault. Its fee-free bucket rule ("requests
-of one day must all be fee-paying or all the treasury's") is automatic since the Authority always is or isn't treasury.
+pool, never another fee-free vault. The perp's bucket rule ("requests of one day must all be fee-paying or all
+fee-free") refuses a vault's second request of a day if the treasury or the Vaults list changed in between
+(`BucketMismatch`): change them outside the 20-minute gap. The program's cancel comments still say a cancel keeps the
+perp's entry fee: true for an unlisted vault only (a listed one is fee-free); the cancel stays admin-only.
 
 ## Invariants the tests must hold
 

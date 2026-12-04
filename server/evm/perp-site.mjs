@@ -57,8 +57,8 @@ const STATIC = path.resolve(process.env.STATIC_DIR ?? new URL("../../web/dist-ba
 const DATA = process.env.DATA_DIR ?? path.join(process.cwd(), "data");
 if (!POOLS.length) throw new Error(`chains.json ${CHAIN_KEY}: no perp pools`);
 // Wallets that are ours, shown as such on the site: the demo bots and the vaults' platform seed (chains.json
-// perpDemoWallets) and the treasury (read from the first live pool; every live pool has the same: the stable vault on
-// version 2 pools). The contest's rules disqualify presenting them as users.
+// perpDemoWallets) and the treasury (read from the first live pool; every live pool has the same: the platform's fee
+// account since 2026-12-04; the vaults are fee-free as listed vaults). The contest's rules disqualify presenting them as users.
 const DEMO = (chainCfg.perpDemoWallets ?? []).filter((a) => /^0x[0-9a-fA-F]{40}$/.test(a));
 let TREASURY = null, USER_LEAD = null;
 const FIRST_LIVE = POOLS.find((p) => !p.retired) ?? POOLS[0];

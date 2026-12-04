@@ -47,7 +47,7 @@ contract DeployVaultsTest is Test {
             StableVault.PoolInfo memory pi = st.poolAt(i);
             SharePotPerp pool = pi.perp;
             assertEq(address(pool.token()), toks[i]);
-            assertEq(pool.VERSION(), 2);
+            assertEq(pool.VERSION(), 3);
             assertEq(pool.treasury(), makeAddr("platform")); // the fees are the platform's; the vaults are fee-free as listed vaults
             assertEq(pool.userLeadSecs(), 1_200);
             assertEq(pool.pendingAdmin(), finalAdmin);

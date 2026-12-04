@@ -11,7 +11,7 @@
 import type { Address } from "viem";
 import { ALL_POOLS, api, esc, poolLabel, exposures, fillOf, fmtTime, hex, loadMine, loadState, pt, short, spct, tierCls, tierKey, tok, txLink, usd, waitWhy, type Mine, type Pool, type St } from "./perp-core";
 import { buildLedger, type LedgerDay, type LedgerEvent, type LedgerRow, type TierSum } from "./perp-ledger";
-import { getSession, mountShell, onHealth, onSession, oursKind } from "./perp-shell";
+import { getSession, mountShell, onHealth, onSession, oursKind, vaultKind } from "./perp-shell";
 import { effBlock } from "./perp-viz";
 import * as ext from "./perp-ext";
 
@@ -96,7 +96,7 @@ function ledgerOf(v: PoolView, rows: Row[]) {
   const exitsNet = new Map<string, bigint>();
   for (const r of mine) if (r.ev === "Claimed" && r.tokens && r.tokens !== "0") exitsNet.set(`${r.day}:${r.tier}`, BigInt(r.tokens));
   for (const x of v.mine.exits) if (x.ready) exitsNet.set(`${x.day}:${x.tier}`, x.tokens);
-  const L = buildLedger({ tiers: v.st.tiers, feeBps: v.st.feeBps, exempt: oursKind(viewing() ?? "") === "treasury", days: v.days, events: mine, exitsNet });
+  const L = buildLedger({ tiers: v.st.tiers, feeBps: v.st.feeBps, exempt: oursKind(viewing() ?? "") === "treasury" || vaultKind(viewing() ?? "") != null /* the vaults are fee-free too (2026-12-04) */, days: v.days, events: mine, exitsNet });
   const result = v.st.tiers.map((t) => {
     const of = mine.filter((r) => r.tier === t.i), sum = (ev: string, f: "amount" | "tokens") => of.filter((r) => r.ev === ev).reduce((s, r) => s + Number(r[f] ?? 0), 0);
     const p = v.mine.pos[t.i], stillIn = Number(p.tokens) + p.pending.reduce((s, q) => s + Number(q.amount), 0) + v.mine.exits.filter((x) => x.tier === t.i).reduce((s, x) => s + Number(x.tokens), 0);

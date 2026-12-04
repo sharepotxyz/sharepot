@@ -65,9 +65,9 @@ if (!POOLS.length) throw new Error(`solana-perps ${NET}: no pools`);
 const src = sourcesFor();
 const isB58 = (s) => typeof s === "string" && /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(s);
 const DEMO = (cfg.demoWallets ?? []).filter(isB58);
-let TREASURY = null, USER_LEAD = null;
+let TREASURY = null, USER_LEAD = null, POOL_VAULTS = [];
 // the treasury and the user lead can change (perp configure): re-read every minute
-const readFirstPool = () => readPool(POOLS[0]).then((p) => { TREASURY = p.treasury; USER_LEAD = p.userLeadSecs; }).catch(() => {});
+const readFirstPool = () => readPool(POOLS[0]).then((p) => { TREASURY = p.treasury; USER_LEAD = p.userLeadSecs; POOL_VAULTS = (p.vaults ?? []).filter((v) => v && v !== "11111111111111111111111111111111"); }).catch(() => {});
 readFirstPool(); setInterval(readFirstPool, 60_000).unref();
 const TYPES = { ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg", ".ico": "image/x-icon", ".json": "application/json", ".webmanifest": "application/manifest+json", ".woff2": "font/woff2", ".txt": "text/plain; charset=utf-8", ".mp4": "video/mp4" };
 const country = (req) => String(req.headers["cf-ipcountry"] ?? "").toUpperCase().slice(0, 2);
@@ -335,7 +335,7 @@ function activity(addr) {
   for (const S of SITES) {
     const pool = S.pool.address;
     const mine = S.events.filter((r) => USER_EVENTS.has(r.ev) && r.a.user === addr).map((r) => ({ sym: S.pool.symbol, pool, ev: r.ev, ts: r.ts, tx: r.tx, day: Number(r.a.day), tier: Number(r.a.tier),
-      amount: r.ev === "DepositCancelled" ? cancelGross(r.a.refund, S.feeBps, addr === TREASURY) : r.a.amount ?? null,
+      amount: r.ev === "DepositCancelled" ? cancelGross(r.a.refund, S.feeBps, addr === TREASURY || POOL_VAULTS.includes(addr)) : r.a.amount ?? null,
       shares: r.a.shares ?? null, tokens: r.ev === "DepositCancelled" ? r.a.refund ?? null : r.a.tokens ?? null }));
     const sum = (ev, f) => mine.filter((r) => r.ev === ev).reduce((s, r) => s + BigInt(r[f] ?? 0), 0n);
     pools[pool] = { symbol: S.pool.symbol, retired: false, deposited: sum("DepositRequested", "amount").toString(), withdrawn: (sum("Claimed", "tokens") + sum("DepositCancelled", "tokens")).toString() };

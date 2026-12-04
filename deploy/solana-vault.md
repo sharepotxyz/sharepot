@@ -103,7 +103,7 @@ the faucet) → keeper topped up to 1 SOL → the stable vault's `configure Turn
 Optional, separate, off by default — the old treasury's 200 SPYx hedge seed (`Ak3j…`, now an ordinary position):
 `node scripts/solana-vault-init.mjs retire-seed --treasury-key $D/perp-treasury.json [--yes]` requests its exit (run it
 again after the close to withdraw). Fee-free only while `Ak3j…` is still the treasury, i.e. before `setup --yes`; after
-that 0.1 % (to the stable vault). Today that seed is most of the short side (others' r ≈ −97 %): while it is there the
+that 0.1 % (to the treasury: the stable vault in the 12-03 layout, the platform since 2026-12-04). Today that seed is most of the short side (others' r ≈ −97 %): while it is there the
 stock vault will enter Long 2x after three closes; once it is gone the pool's demo positions decide.
 
 ## 4. Config (commit on main)
@@ -203,3 +203,13 @@ from Tokyo's root crontab (by its full path, `/root/stocklana/solana-vault-keepe
 lead stays on the pool (perp `configure UserLead(0)` by the admin turns it off); members' money stays in the vaults
 (withdrawals keep working on-chain; claims need a keeper or anyone selling through the desk — re-enable the keeper to
 pay them).
+
+## 2026-12-04: the fees are the platform's (perp program upgrade + treasury switch, in this order)
+
+1. Upgrade the perp program in place (the listed Vaults become fee-free; `engine::is_exempt`), **outside** the 20-minute
+   gap before a cutoff (a vault's second request of that day would be refused, `BucketMismatch`, until the cutoff).
+2. `node scripts/solana-vault-init.mjs setup … --treasury <the platform's fee account>` (dry run first): step 7 checks
+   that the stable vault's Authority is in the pool's Vaults, and in ONE transaction sweeps the fee shares waiting for
+   the stable vault into its hedge position (its NAV counts them) and switches the treasury. Without the sweep the new
+   treasury would take them and the stable vault's NAV would drop at its next close (fees review F1).
+3. Deploy the site (the vault pages say the vaults are fee-free and the users' fees go to the platform).

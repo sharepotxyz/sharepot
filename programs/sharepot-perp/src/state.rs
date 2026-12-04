@@ -102,7 +102,7 @@ pub struct Pool {
 pub const POOL_LEN: usize = 8 + Pool::INIT_SPACE;
 pub const POOL_V1_LEN: usize = POOL_LEN - POOL_ADDED_SPACE;
 
-/// One per day, tier and bucket (0 = pays fees, 1 = treasury, fee-free).
+/// One per day, tier and bucket (0 = pays fees, 1 = fee-free: the treasury and the registered vaults).
 #[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy, Default, Debug, PartialEq, Eq, InitSpace)]
 pub struct Batch {
     /// Gross tokens queued to enter.

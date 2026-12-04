@@ -1,5 +1,5 @@
 // SharePot vaults on Base (/vault): the stable vault (USDC in, 0x: it fills the short side of whichever pool has longs
-// crowded, and it is every pool's treasury) and one stock vault per stock (USDC and/or that stock in, 0.5x to 1x: it
+// crowded; listed in every pool, so fee-free) and one stock vault per stock (USDC and/or that stock in, 0.5x to 1x: it
 // fills the long side of its pool when shorts are crowded); tabs pick one (?v=stable or ?v=<SYMBOL>). Money first:
 // what the member's share is worth now and what is on its way in or out, then the vault itself (share price, size,
 // exposure now and why, per pool for the stable vault), what it did at each close, and what the keeper and the desk

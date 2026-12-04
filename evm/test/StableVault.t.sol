@@ -67,6 +67,9 @@ contract StableVaultTest is VaultFixture {
         FakeV1 v1 = new FakeV1(address(m), address(st));
         vm.expectRevert(BadConfig.selector); // a version 1 pool (no VERSION, no user lead)
         st.addPool(SharePotPerp(address(v1)), SCALE);
+        FakeV2 v2 = new FakeV2(address(m), address(st));
+        vm.expectRevert(BadConfig.selector); // a version 2 pool: only its treasury is fee-free, the vault would pay (fees review F2)
+        st.addPool(SharePotPerp(address(v2)), SCALE);
         st.addPool(pm, SCALE);
         assertEq(st.poolCount(), 4);
     }
@@ -507,4 +510,11 @@ contract FakeV1 {
     function isVault(address) external pure returns (bool) {
         return true;
     }
+}
+
+/// A version 2 pool (2026-12-03): user lead and vault list, but only its treasury is fee-free. The vaults refuse it.
+contract FakeV2 is FakeV1 {
+    uint8 public constant VERSION = 2;
+
+    constructor(address t, address tr) FakeV1(t, tr) {}
 }

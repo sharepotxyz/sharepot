@@ -9,8 +9,8 @@
 //     waiting now stays" only beside it; from the deadline the queue is final and counts, with the vaults' planned
 //     moves from /api/vault-plan while they are not placed yet (a plan written after the deadline, at most 5 min old).
 //     The numbers come from the chain; the plan only adds the vaults' moves and says how old it is;
-//   - the vaults' positions named in the pool's composition (the stable vault is every v2 pool's treasury: its chip
-//     replaces the treasury's), and a wallet's vault money and requests on /me.
+//   - the vaults' positions named in the pool's composition (were the stable vault a pool's treasury, its chip would
+//     replace the treasury's), and a wallet's vault money and requests on /me.
 import type { Address } from "viem";
 import { LOCALE, PL, POOLS, esc, fmtTime, geo, pc, pct, pt, read, spct, tierKey, tok, usd, type St, type Tier } from "./perp-core";
 import { health, onHealth, vaultKind } from "./perp-shell";

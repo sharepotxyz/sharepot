@@ -78,17 +78,30 @@ contract VaultFeesTest is AuditBase {
         assertApproxEqAbs(tokensOf(0, address(sv), LONG2), 6 * TOK, 2);
     }
 
-    /// An address the pool does not list as a vault pays the fee (being a vault contract is not enough).
-    function test_onlyListedVaultsAreFeeFree() public {
+    /// A vault contract taken off the pool's list pays the fee like anyone: being a vault contract is not enough, the
+    /// pool's list is what makes it fee-free (fees review F4: the earlier version of this test used a plain wallet and
+    /// did not catch "every contract is fee-free").
+    function test_anUnlistedStockVaultPaysTheFee() public {
         opened();
         address[] memory onlyStable = new address[](1);
         onlyStable[0] = address(st);
-        pools[0].setVaults(onlyStable); // the stock vault is no longer listed
+        pools[0].setVaults(onlyStable);
         assertFalse(pools[0].isVault(address(sv)));
         atMember(2);
-        pdep(mallory, 0, LONG2, 100 * TOK);
+        dep(sv, alice, 1_000 * USD, 20 * TOK);
         settle(0, 2, val(100));
-        assertApproxEqAbs(tokensOf(0, mallory, LONG2), 100 * TOK - TOK / 10, 2);
+        sv.closeDay();
+        uint256 fees = tokensOf(0, platform, HEDGE);
+        atMember(3); // before the lead: an unlisted vault is an ordinary user
+        enter(6 * TOK);
+        settle(0, 3, val(100));
+        assertApproxEqAbs(tokensOf(0, platform, HEDGE) - fees, 6 * TOK / 1000, 2, "the unlisted vault's entry fee");
+        assertApproxEqAbs(tokensOf(0, address(sv), LONG2), 6 * TOK - 6 * TOK / 1000, 2);
+    }
+
+    /// The pools are version 3: their listed vaults are fee-free (a version 2 pool is refused by the vaults).
+    function test_thePoolsAreVersion3() public view {
+        for (uint256 i = 0; i < 3; i++) assertEq(pools[i].VERSION(), 3);
     }
 
     /// A pool whose treasury is the platform can be listed in the stable vault; one that does not list the vault

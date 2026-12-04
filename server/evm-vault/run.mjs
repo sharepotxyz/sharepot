@@ -597,7 +597,7 @@ async function updateHistory(S, dataRoot) {
           prevValue = rec.lastValue;
           for (const rv of rec.vaults.map(toBig)) {
             const t = tiers[Number(rv.tier)], m = { usdcDecimals: Number(rv.usdcDecimals), stockDecimals: Number(rv.stockDecimals), valueScale: rv.valueScale };
-            parts[rv.kind] = strs({ inPool: K.sharesToTokens(rv.shares, t), ...K.vaultCloseShare({ breakdown: br, tier: Number(rv.tier), tierShares: t.shares, vaultShares: rv.shares, treasury: rv.treasury === true || rv.treasury === "true", value: e.value, m }) });
+            parts[rv.kind] = strs({ inPool: K.sharesToTokens(rv.shares, t), ...K.vaultCloseShare({ breakdown: br, tier: Number(rv.tier), tierShares: t.shares, vaultShares: rv.shares, treasury: rv.treasury == null ? rv.kind === "stable" : rv.treasury === true || rv.treasury === "true", value: e.value, m }) });   // a record from before 2026-12-04 has no flag: the stable vault was the treasury then
           }
         } else note = "the keeper did not see the pool before this close";
         const date = CAL.dateOf(e.cutoff);

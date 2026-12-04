@@ -230,9 +230,19 @@ step(7, `perp configure Treasury(${treasuryTo ? treasuryTo.toBase58() : "unchang
 if (!treasuryTo) done(`unchanged (${st1.treasury})`);
 else if (st1.treasury === treasuryTo.toBase58()) done("set");
 else {
-  const old = new PublicKey(st1.treasury), oldPos = await perp.account.position.fetchNullable(C.posPda(P, old, st1.hedgeTier));
+  const cur = await C.readPool(pool), stableAuth = auths[0].toBase58();
+  // the stable vault must be fee-free as a listed vault before it stops being the treasury (else its hedge pays 0.1 %)
+  if (!cur.vaults.includes(stableAuth)) throw new Error(`the stable vault's Authority ${stableAuth} is not in the pool's Vaults (step 5): switching the treasury now would make its hedge pay the fee`);
+  const old = new PublicKey(cur.treasury), oldPos = await perp.account.position.fetchNullable(C.posPda(P, old, cur.hedgeTier));
   if (oldPos && BigInt(oldPos.shares.toString()) > 0n) say(`  NOTE: the old treasury ${old.toBase58()} keeps its hedge position (${oldPos.shares.toString()} shares) as an ordinary one`);
-  await would("configure Treasury", () => configure({ treasury: { 0: treasuryTo } }));
+  // fee shares waiting in the pool are the treasury's and the stable vault's NAV counts them while it is the treasury:
+  // swept into its hedge position in the same transaction as the switch (else the new treasury would take them and the
+  // vault's NAV would drop at its next close: fees review F1)
+  const sweep = cur.treasury === stableAuth && cur.feeShares > 0n && cur.feeGen === cur.tiers[cur.hedgeTier].gen;
+  if (sweep) say(`  the stable vault takes in the ${cur.feeShares} fee shares waiting for it first (same transaction)`);
+  const ixs = async () => [...(sweep ? [await C.ix.credit(pool, auths[0], cur.hedgeTier, admin.publicKey)] : []),
+    await perp.methods.configure({ treasury: { 0: treasuryTo } }).accountsPartial({ pool: P, signer: admin.publicKey }).instruction()];
+  await would(`${sweep ? "credit (the stable vault's fee shares) + " : ""}configure Treasury`, async () => send(await ixs(), [admin]));
 }
 
 // 8. both vaults' perp positions

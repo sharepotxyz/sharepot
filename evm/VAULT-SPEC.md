@@ -10,7 +10,7 @@ mutation groups N01–N16 below).
 
 | File | What |
 |---|---|
-| `src/SharePotPerp.sol` | the pool, **version 2**: user lead + vault list, two-step admin, reschedule never later, days ≥ 6 h apart (§1) |
+| `src/SharePotPerp.sol` | the pool, **version 3** (§9d: the listed vaults fee-free; 2: user lead + vault list), two-step admin, reschedule never later, days ≥ 6 h apart (§1) |
 | `src/VaultMath.sol` | 512-bit mulDiv, share pricing with the virtual holder, price bounds; every error of the vaults |
 | `src/VaultBase.sol` | what both vaults share: members, closes, books, turnover cap, EIP-712 keeper authorizations, the close guard |
 | `src/VaultPools.sol` | **external library** both vaults link: reading a pool (the calendar's binary search), the exit record, bringing exits home, the close guard (its check and its reference); the file-level structs `PerpExit`, `Guard` |
@@ -21,7 +21,7 @@ mutation groups N01–N16 below).
 | `foundry.toml` | default profile **via-IR** (what deploys and what the final runs use: StableVault 23,199 B, StockVault 20,031 B, VaultPools 7,687 B, SharePotPerp 16,031 B); `dev` and `mutation` profiles build the legacy way (faster; their vaults exceed 24 KB, so they lift the test EVM's size limit) |
 | `mutation/` | the mutation pass (`run.sh`) and its list (`mutations.py`) |
 
-## 1. The pool, version 2 (`SharePotPerp.VERSION() == 2`)
+## 1. The pool, version 2 (`SharePotPerp.VERSION()` is 3 since §9d: the listed vaults are fee-free)
 
 The pools are not upgradeable, so this ships as **new pool deployments**; the three live Base Sepolia pools stay as
 they are (the site shows them retired: exits only).
@@ -74,7 +74,7 @@ are paid back.
 ## 3. The stable vault across pools
 
 - **Pools.** `addPool(pool, valueScale)` (admin, ≤ 10 pools, one pool per stock token, tier = `pool.hedgeTier()`).
-  The pool must be version 2 and list the stable vault in its vaults (`BadConfig` otherwise; the deploy script does it
+  The pool must be version 3 (§9d) and list the stable vault in its vaults (`BadConfig` otherwise; the deploy script does it
   first): a listed vault's entries and exits are fee-free (§9d); the pool's treasury is the platform's fee account.
 - **Sessions.** The pools share the NYSE calendar but have their own day numbers, so a member request belongs to a
   **session keyed by its cutoff time**: the earliest scheduled cutoff C over the listed pools with
@@ -245,7 +245,7 @@ deposits paid back instead of priced, StableVault §3; its members are owed thei
 ### StockVault
 
 `constructor(SharePotPerp pool, IERC20 usdc, uint8 tier, uint256 valueScale, address admin, address keeper, address desk)`
-(the pool must be version 2 and **already list the vault's address** in its vaults — compute it before creating
+(the pool must be version 3 and **already list the vault's address** in its vaults — compute it before creating
 it, as the deploy script does; tier must be long with c = 1).
 
 | Function | Who | Notes |
@@ -509,7 +509,9 @@ in `vaults` (`SharePotPerp._bucketFor`: `user == treasury || isVault(user)`), no
 treasury — so the stock vault's Long 2x entries and exits are fee-free too, and the stable vault's history shows no
 fees. `StableVault.addPool` needs the pool to list it (not to have it as treasury). The fee-free bucket of a day is
 fixed by a user's first request of that day: the treasury or the vault list changing mid-day refuses a second request
-of that user that day (`BucketMismatch`), as before. The platform collects as any hedge holder does: `requestRedeem`
+of that user that day (`BucketMismatch`), as before. The pool's `VERSION()` is 3, and the vaults (StableVault.addPool,
+the StockVault constructor) refuse a version 2 pool: there only the treasury is fee-free, so a vault would pay the fee
+on every entry and exit (fees review F2). The Base pools of 2026-12-03 are version 2: the change needs new pools. The platform collects as any hedge holder does: `requestRedeem`
 of its hedge shares before a bell, `claim` after the close (stock tokens; the treasury's exit is fee-free).
 Tests: `test/VaultFees.t.sol` (3 of its 5 fail on the code before: the vaults' entries paid, addPool refused; the two
 controls — a user's fee goes to the platform, an unlisted address pays — pass on both); `test/DeployVaults.t.sol`;

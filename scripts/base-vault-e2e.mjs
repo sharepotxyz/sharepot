@@ -337,6 +337,22 @@ async function main() {
   // ---------------------------------------------------------------- day 6: a close the guard holds, a pool behind the others
   // carol joins the stable vault, bob adds to META's stock vault; then the pool's guardian rejects TSLA's day-6 proposal
   // (the pool proposes again) and, once META's day 6 has settled, rejects that close for META's stock vault
+  // the stable vault holds an NVDA hedge before day 7's removal, filled at day 6's close (bought from the desk on the vault
+  // admin's authorization):
+  // with the fees the platform's (2026-12-04) it would hold nothing there otherwise — it only ever had fee shares in NVDA
+  {
+    // a quarter of what the vault has free (its USDC net of what it owes and members' unpriced deposits)
+    const lvN = await read(pools.NVDA.pool, perpAbi, "lastValue"), freeU = await read(STABLE, stableAbi, "ownUsdc");
+    const stockOut = ((freeU / 4n) * 10n ** 10n) / lvN, usdcIn = (stockOut * lvN) / 10n ** 10n;
+    if (stockOut === 0n) throw new Error(`the stable vault has no USDC of its own for an NVDA hedge (${freeU})`);
+    await tx(A.desk, token.NVDA, mockAbi, "approve", [STABLE, stockOut]);
+    const nonce = BigInt(Date.now()) * 1000n + 7n, deadline = BigInt((await chainNow()) + 600);
+    const sig = await A.poolAdmin.signTypedData({ domain: { name: "SharePot StableVault", version: "1", chainId: await pub.getChainId(), verifyingContract: STABLE },
+      types: { HedgeBuy: [{ name: "pool", type: "address" }, { name: "usdcIn", type: "uint256" }, { name: "stockOut", type: "uint256" }, { name: "nonce", type: "uint256" }, { name: "deadline", type: "uint256" }] },
+      primaryType: "HedgeBuy", message: { pool: pools.NVDA.pool, usdcIn, stockOut, nonce, deadline } });
+    await tx(A.desk, STABLE, stableAbi, "hedgeBuy", [pools.NVDA.pool, usdcIn, stockOut, nonce, deadline, sig]);
+    check("day 6: the stable vault enters an NVDA hedge for day 7's removal (hedgeBuy on the vault admin's authorization)", (await read(STABLE, stableAbi, "position", [pools.NVDA.pool])).unfilled > 0n);
+  }
   await member(A.carol, STABLE, stableAbi, 500n * USD);
   await member(A.bob, sv("META"), stockAbi, 500n * USD);
   await warp(C(6) + PROPOSE_DELAY + 1); job();

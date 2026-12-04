@@ -336,7 +336,9 @@ describe("sharepot-perp: daily-settled long/short pool paid in the stock token",
     await redeem(dave, HEDGE, new BN(1), d);
     const day = await fetchDay(d);
     assert.equal(Number(day.batches[LONG2][0].depIn), 2 * T);
-    assert.equal(Number(day.batches[HEDGE][0].depIn), T / 2);
+    // a registered vault is fee-free (2026-12-04: the fees are the platform's): its request is in the fee-free bucket
+    assert.equal(Number(day.batches[HEDGE][0].depIn), 0);
+    assert.equal(Number(day.batches[HEDGE][1].depIn), T / 2);
     await closeNow(d, V(105));
     await conf(admin, { userLead: { 0: new BN(0) } });
     await conf(admin, { vaults: { 0: [PublicKey.default, PublicKey.default] } });

@@ -56,7 +56,7 @@ contract SharePotPerpV2Test is Test {
     }
 
     function test_version() public view {
-        assertEq(perp.VERSION(), 2);
+        assertEq(perp.VERSION(), 3);
         assertEq(perp.userLeadSecs(), LEAD);
         assertTrue(perp.isVault(vaultA));
         assertFalse(perp.isVault(vaultB));

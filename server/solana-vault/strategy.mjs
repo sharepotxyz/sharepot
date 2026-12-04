@@ -16,8 +16,9 @@
 //    its stock and, the 1x guard, its USDC after them). While in: top up only if V* > 1.25 × current; reduce to V* if
 //    current > |L − S| (part would be unmatched); exit fully once |r| < 0.05 on its side; always reduce to the cap first
 //    (withdrawals due at this close are freed before anything else).
-//  * "In" means a position of at least VAULT_IN_BPS (1 %) of the vault's NAV: the stable vault is the pool's treasury,
-//    so every fee lands in its hedge as shares; that dust alone does not make it "in". A top-up is a further entry and
+//  * "In" means a position of at least VAULT_IN_BPS (1 %) of the vault's NAV: were the stable vault the pool's treasury
+//    (the layout before 2026-12-04; the platform is now), every fee would land in its hedge as shares; dust alone does
+//    not make it "in". A top-up is a further entry and
 //    needs what an entry needs (its side ≥ 20 % ahead for 3 closes, the other vault out) besides V* > 1.25 × current.
 //  * Withdrawals due at a close are paid right after it, so in its gap a vault frees at least the leavers' share of its
 //    position, in shares (rounded up): a share of a tier is the same fraction of it whatever the close does to the
