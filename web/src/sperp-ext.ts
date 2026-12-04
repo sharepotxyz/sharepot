@@ -9,8 +9,9 @@
 //     and the forecast counts it, with the vaults' moves from their plan (/api/vault-plan) when it was written after
 //     the deadline. The numbers come from the chain as the page reads it; the plan only adds the vaults' moves and says
 //     how old it is (#11: it lagged a cancel by 2–4 minutes);
-//   - the last close's tile names the token's value (the close × the issuer's multiplier) and the stock's official
-//     close beside it (#20);
+//   - the last close's tile names the token's value and the stock's official close beside it (#20), and what moved the
+//     value that day: the stock's total return (the close plus any dividend going ex; since 2026-12-04, the Base pools'
+//     rule) — or, for a day settled before, the issuer's multiplier the close was multiplied by;
 //   - the two vaults' positions named in the pool's composition, and a wallet's vault money and requests on /me (#16).
 import { PublicKey } from "@solana/web3.js";
 import { LOCALE, PL, POOLS, esc, fmtDate, fmtTime, pct, pt, spct, tierKey, tok, usd, type St, type Tier } from "./sperp-core";
@@ -73,8 +74,9 @@ export const lockTexts = (st: St) => {
 
 // ---------------------------------------------------------------- the vaults, their plan, the last close
 let plan: Plan | null = null, vaults: Vaults | null = null, planRead = false;
-/** The settled close the last close's tile names: the stock's official close and the issuer's multiplier at it. */
-let lastClose: { pool: string; day: number; close: number | null; multiplier: string | null } | null = null;
+/** The settled close the last close's tile names: the stock's official close, the day's move (value ÷ previous value
+ *  − 1) and dividend going ex (the total-return rule), or the issuer's multiplier (a day settled before 2026-12-04). */
+let lastClose: { pool: string; day: number; close: number | null; multiplier: string | null; move: number | null; dividend: number } | null = null;
 let finalAt = 0, finalTimer = 0;
 export async function loadExtra(st: St) {
   seen(st);
@@ -93,8 +95,8 @@ function armFinal(st: St) {
   const ms = (at - chainNow() + 1) * 1000;
   if (ms > 0 && ms < 2 ** 31 - 1) finalTimer = window.setTimeout(changed, ms);
 }
-/** The official close and the multiplier of the pool's last settled close, from the site's days (its evidence summary);
- *  read again only when another close has settled. */
+/** The official close, the move and the dividend (or the multiplier) of the pool's last settled close, from the site's
+ *  days (its evidence summary and the settled event's previous value); read again only when another close has settled. */
 async function loadLastClose(st: St) {
   const d = st.settled?.day;
   if (!d || (lastClose && lastClose.pool === st.pool.address && lastClose.day === d)) return;
@@ -102,10 +104,14 @@ async function loadLastClose(st: St) {
     const r = await fetch(`/api/days?pool=${encodeURIComponent(st.pool.address)}`, { headers: { accept: "application/json" } });
     const j = r.ok ? await r.json() : null;
     if (!Array.isArray(j?.days)) return;
-    const ev = j.days.find((x: any) => x?.day === d)?.evidence;
+    const row = j.days.find((x: any) => x?.day === d), ev = row?.evidence;
     const close = typeof ev?.close === "number" && ev.close > 0 ? ev.close : null;
-    const multiplier = typeof ev?.multiplier === "string" && /^\d{1,6}(\.\d{1,30})?$/.test(ev.multiplier) ? ev.multiplier : null;
-    lastClose = { pool: st.pool.address, day: d, close, multiplier };
+    const tr = ev?.rule === "total-return";
+    const multiplier = !tr && typeof ev?.multiplier === "string" && /^\d{1,6}(\.\d{1,30})?$/.test(ev.multiplier) ? ev.multiplier : null;
+    const v = Number(row?.value), pv = Number(row?.prevValue);
+    const move = tr && v > 0 && pv > 0 ? v / pv - 1 : null;
+    const div = Number(ev?.sessions?.[ev.sessions.length - 1]?.dividend);
+    lastClose = { pool: st.pool.address, day: d, close, multiplier, move, dividend: tr && div > 0 ? div : 0 };
   } catch { /* the tile then shows the date only */ }
 }
 const planFor = (st: St) => (plan && st.open && plan.pool === st.pool.address && plan.day === st.open.day ? plan : null);
@@ -185,16 +191,21 @@ export function previewAlt(st: St, t: Tier, net: bigint): string {
 }
 
 const price = (st: St) => Number(st.lastValue) / 1e8;
-/** The last settled close's tile: the pool settles on the token's value (the official close × the issuer's
- *  multiplier), so the tile is named for the token, with the stock's official close beside it, as /history shows both. */
+/** The last settled close's tile: the pool settles on the token's value, which moves each day by the stock's total
+ *  return, so the tile is named for the token, with the stock's official close beside it (as /history shows both) and
+ *  that day's move — with the dividend going ex when there was one. A day settled before 2026-12-04 (the close × the
+ *  issuer's multiplier) shows its multiplier instead. */
 export const lastCloseTile = (st: St) => {
   if (!st.settled) return null;
   const c = lastClose && lastClose.pool === st.pool.address && lastClose.day === st.settled.day ? lastClose : null;
   const m = c?.multiplier ? Number(c.multiplier).toLocaleString("en-US", { maximumFractionDigits: 6 }) : null;
+  // a dividend is shown to the tenth of a cent it is paid in (SPY: $1.904), not rounded to cents
+  const d = "$" + (c?.dividend ?? 0).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 4 });
+  const tr = c?.move != null ? pt(c.dividend > 0 ? "vx.lastTrDiv" : "vx.lastTr", { pct: spct(c.move, 2), sym: st.pool.symbol, d }) : "";
   return {
     label: pt("vx.lastValue", { tok: st.pool.tokenSymbol }),
     sub: c?.close != null ? pt("vx.lastClose", { date: fmtDate(st.settled.cutoff), sym: st.pool.symbol, px: usd(c.close) }) : fmtDate(st.settled.cutoff),
-    sub2: m ? pt("vx.lastMult", { m }) : "",
+    sub2: m ? pt("vx.lastMult", { m }) : tr,
   };
 };
 /** The vaults' positions in the pool, named as theirs (the stable vault's includes the fee shares when it is the
