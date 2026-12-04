@@ -282,7 +282,7 @@ test("the desk's price: last close x live / last official close; fresh while ope
   const wall = 1_800_000_000, live = (x) => ({ ok: true, price: 101.5, lastClose: 100, at: wall - 30, open: true, ...x });
   const d = K.deskValue({ lastValue: V100, live: live(), wallNow: wall, maxAgeSecs: 120 });
   assert.equal(d.value, 10_150_000_000n); assert.equal(d.movePct, 1.5);
-  // the multiplier is in the last value: only the move comes from the live source
+  // the last value is the pool's (whatever its rule): only the move comes from the live source
   assert.equal(K.deskValue({ lastValue: 7_445_737_533n, live: live({ price: 744.57, lastClose: 744.57 }), wallNow: wall }).value, 7_445_737_533n);
   const stale = K.deskValue({ lastValue: V100, live: live({ at: wall - 121 }), wallNow: wall, maxAgeSecs: 120 });
   assert.equal(stale.value, null); assert.match(stale.why, /121 s old/);

@@ -85,7 +85,7 @@ async function main() {
   const cutoff1 = (await chainNow()) + DAY1_IN, start = cutoff1 - DAY, base = "2030-01-01";
   const closes = { 1: 100, 2: 101, 3: 100.5, 4: 101, 5: 103, 6: 102, 7: 101, 8: 102, 9: 103, 10: 104, 11: 105, 12: 104 };
   const fakeFile = path.join(DIR, "fake.json");
-  fs.writeFileSync(fakeFile, JSON.stringify({ start, daySecs: DAY, base, multiplier: "1", closes: Object.fromEntries(Object.entries(closes).map(([i, c]) => [addDays(base, Number(i)), c])) }));
+  fs.writeFileSync(fakeFile, JSON.stringify({ start, daySecs: DAY, base, closes: Object.fromEntries(Object.entries(closes).map(([i, c]) => [addDays(base, Number(i)), c])) }));
   const cutoff = (d) => start + d * DAY;
   const run = (name, cmd, extra) => { const out = fs.openSync(path.join(DIR, `${name}.log`), "a"); const c = spawn("bash", ["-c", cmd], { cwd: REPO, env: { ...env, ...extra }, stdio: ["ignore", out, out], detached: true }); children.push(c); return c; };
   run("job", "while true; do node server/solana-perp/perp.mjs; sleep 2; done", { SOLANA_PERP_OPERATOR_KEY_FILE: keyFile.operator, SOLANA_PERP_FAKE_FILE: fakeFile, PERP_PROPOSE_DELAY_SECS: "1", PERP_AHEAD_DAYS: "4" });

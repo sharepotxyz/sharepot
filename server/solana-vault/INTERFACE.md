@@ -48,7 +48,9 @@ web pages). This file is the contract between them. Change it only together, and
     transaction, so a member can claim the moment the close lands; if someone else priced it, the next run (≤ 2 min)
     makes the same trade from the state.
   - the desk quotes the live price (S, 2026-12-03, reliability 清單外-5: the stable vault was not 0x on its entry day):
-    `last close × (live price / last official close)`, the live price being Yahoo's last regular trade at most
+    `last close × (live price / last official close)` — the pool's last value (a total-return value since 2026-12-04)
+    moved by the price alone, as on Base: on an ex-dividend day the quote is that dividend below where the close will
+    settle (SPY ≈ 0.26 % a quarter, well inside the bound) — the live price being Yahoo's last regular trade at most
     `VAULT_LIVE_MAX_AGE_SECS` (120 s) old while the market is open, the last session's final price while it is closed;
     a quote outside the program's ±`trade_bound_bps` of the last close is not traded. In the gap, without such a price
     the stable vault does not buy (its action becomes `wait` — or a smaller `enter`/`top-up` with what it already has —

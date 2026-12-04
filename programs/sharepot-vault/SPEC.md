@@ -32,8 +32,13 @@ tier, and the desk at a bounded price. It can never send anything anywhere else.
 - `Vault` — `[b"vault", perp_pool, &[kind]]`
   - `kind: u8`, `perp_pool`, `tier: u8`, `admin`, `keeper`, `desk`, `usdc_mint`, `stock_mint` (== pool.mint),
     `usdc_account`, `stock_account`, `auth_bump`, `bump`
-  - `value_scale: u64` — the perp `Day.value` is "close × issuer multiplier" in fixed point; USD per whole stock token
-    = value / value_scale (SPY pools: 1e8; devnet value 74457375330 = $744.57)
+  - `value_scale: u64` — the perp `Day.value` in fixed point; USD per whole stock token = value / value_scale (SPY
+    pools: 1e8; devnet value 74457375330 = $744.57). The value was "close × issuer multiplier" until 2026-12-04; since
+    then it is the last settled value × the stock's total-return move (close + dividend going ex, the Base pools' rule:
+    server/total-return.mjs), chained from the close × multiplier value as it stood — so it no longer follows the
+    issuer's multiplier: between a dividend's ex-date and the issuer's payment-date multiplier change it is the dividend
+    above the token's market value, and the issuer's withholding (SPYx: +0.17 % for a ≈ 0.25 % dividend) accrues as a
+    gap over time. The program uses it only as a price; nothing here changes.
   - `usdc_decimals`, `stock_decimals` — read from the mints at init (the `usd()` conversion needs them)
   - (no `lead_secs`: the member window ends at the perp pool's own `user_lead_secs`, see "Which day")
   - `trade_bound_bps: u16` (≤ 1000, default 300), `exposure_slack_bps: u16` (≤ 2000, default 500), `paused: bool`,

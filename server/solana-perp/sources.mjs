@@ -1,47 +1,13 @@
-// Where the Solana perp job gets its sessions, closes and the issuer's multiplier. Production: the NYSE calendar and
-// the official close of server/prices.mjs (officialClose: Yahoo's final daily close on the same cent as Alpaca's SIP
-// daily close, Nasdaq's official close a third check; Yahoo and Nasdaq to the cent when Alpaca cannot answer) and the
-// real issuer mint's ScaledUiAmount multiplier read from Solana mainnet. A local test run (SOLANA_PERP_NET=localnet
-// only) can swap in a fake calendar and fake closes from a JSON file, so days are seconds long.
+// Where the Solana perp job gets its sessions and its values. Production: the NYSE calendar and the total-return chain
+// of server/total-return.mjs (the Base pools' rule: Yahoo's daily bars, the official close of prices.mjs officialClose —
+// Yahoo's final daily close on the same cent as Alpaca's SIP daily close, Nasdaq's official close a third check; Yahoo
+// and Nasdaq to the cent when Alpaca cannot answer — and every dividend going ex confirmed by a second source). The
+// issuer's ScaledUiAmount multiplier is not read any more (2026-12-04: value.mjs). A local test run
+// (SOLANA_PERP_NET=localnet only) can swap in a fake calendar and fake closes from a JSON file, so days are seconds long.
 import fs from "node:fs";
-import { sessions, closeMove, nyDate, addDays, yahooDaily, alpacaLatestTrade, alpacaClose } from "../prices.mjs";
-import { withRetry } from "../retry.mjs";
-import { NET, cfg } from "./chain.mjs";
-
-const MAINNET_RPC = process.env.MAINNET_RPC || cfg.mainnetRpc || "https://api.mainnet-beta.solana.com";
-
-/** A decimal string ("1.007474126658766") as a fixed-point bigint with `digits` decimals, truncated (never rounded up). */
-export function scaleDecimal(str, digits = 18) {
-  const m = String(str ?? "").trim().match(/^(\d+)(?:\.(\d+))?$/);
-  if (!m) throw new Error(`not a plain positive decimal: ${str}`);
-  return BigInt(m[1]) * 10n ** BigInt(digits) + BigInt(((m[2] ?? "") + "0".repeat(digits)).slice(0, digits) || "0");
-}
-
-/** The multiplier in effect at `ts` from a ScaledUiAmount config as getAccountInfo(jsonParsed) shows it:
- *  newMultiplier from its effective timestamp on, multiplier before. The config keeps only the current change, so a
- *  close is read correctly as long as at most one change took effect between that close and now (xStocks change it on
- *  a dividend's payment date, a few times a year; the job proposes within hours of the bell). */
-export function multiplierFromConfig(c, ts) {
-  if (!c) return { multiplier: "1", rule: "no ScaledUiAmount extension: 1" };
-  const eff = Number(c.newMultiplierEffectiveTimestamp ?? 0);
-  return ts >= eff
-    ? { multiplier: String(c.newMultiplier), rule: `close ${ts} >= newMultiplierEffectiveTimestamp ${eff}: newMultiplier` }
-    : { multiplier: String(c.multiplier), rule: `close ${ts} < newMultiplierEffectiveTimestamp ${eff}: multiplier` };
-}
-
-async function mainnetMultiplierAt(mint, ts) {
-  if (!mint) throw new Error("this pool has no mainnetMint: its token value has no issuer multiplier to read");
-  const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getAccountInfo", params: [mint, { encoding: "jsonParsed", commitment: "finalized" }] });
-  const raw = await withRetry(async () => {
-    const r = await fetch(MAINNET_RPC, { method: "POST", headers: { "content-type": "application/json" }, body, signal: AbortSignal.timeout(20_000) });
-    const t = await r.text(); if (!r.ok) throw new Error(`${r.status} mainnet getAccountInfo: ${t.slice(0, 120)}`); return t;
-  }, 4, "mainnet multiplier");
-  const v = JSON.parse(raw)?.result?.value;
-  if (!v) throw new Error(`mainnet mint ${mint} not found`);
-  const ext = (v.data?.parsed?.info?.extensions ?? []).find((e) => e.extension === "scaledUiAmountConfig")?.state ?? null;
-  const config = ext ? { multiplier: String(ext.multiplier), newMultiplier: String(ext.newMultiplier), newMultiplierEffectiveTimestamp: Number(ext.newMultiplierEffectiveTimestamp) } : null;
-  return { ...multiplierFromConfig(config, ts), config, evidence: { source: `solana-mainnet getAccountInfo ${mint} (jsonParsed, finalized)`, response: raw } };
-}
+import { sessions, nyDate, addDays, yahooDaily, alpacaLatestTrade, alpacaClose } from "../prices.mjs";
+import { chainValue, gapStep, SCALE } from "../total-return.mjs";
+import { NET } from "./chain.mjs";
 
 export const realSources = {
   kind: "real",
@@ -50,10 +16,10 @@ export const realSources = {
   upcoming: async (now, aheadDays) => (await sessions(nyDate(now), addDays(nyDate(now), aheadDays))).map((s) => ({ date: s.date, close: s.close })),
   /** The session on `date`, or null when the NYSE does not trade that day. */
   sessionOn: async (date) => { const [s] = await sessions(date, date); return s ? { date: s.date, close: s.close } : null; },
-  /** `opts.closedSessions`: sessions skipped on-chain since the last settled day (see closeMove: an unscheduled closure).
-   *  The perp pools' official close rule (prices.mjs officialClose). */
-  closeOf: (symbol, date, now, opts = {}) => closeMove(symbol, date, now, null, { ...opts, official: true }),
-  multiplierAt: (pool, ts) => mainnetMultiplierAt(pool.mainnetMint, ts),
+  /** The session's value chained from the last settled one (total-return.mjs chainValue, the NYSE calendar).
+   *  `opts`: closedSessions (sessions skipped on-chain since the last settled day: an unscheduled closure), knownCloses,
+   *  dividendOverrides. */
+  chainValue: (symbol, date, lastValue, lastDate, now, opts = {}) => chainValue(symbol, date, lastValue, lastDate, now, { ...opts, cal: { sessions } }),
   liveOf: (symbol, lastDate) => confirmedLive(symbol, lastDate),
 };
 
@@ -114,8 +80,11 @@ export async function confirmedLive(symbol, lastDate, wall = Math.floor(Date.now
 
 // ---------------------------------------------------------------- fake (local tests only)
 // SOLANA_PERP_FAKE_FILE = { "start": unix, "daySecs": 60, "base": "2030-01-01", "closes": { "2030-01-02": 100, … },
-// "multiplier": "1" }: session i (1, 2, …) is the date base + i days and closes at start + i × daySecs. The file is
-// re-read on every call, so a test can add tomorrow's close while the job runs.
+// "dividends": { "2030-01-03": 0.5, … } (optional) }: session i (1, 2, …) is the date base + i days and closes at
+// start + i × daySecs. The file is re-read on every call, so a test can add tomorrow's close while the job runs.
+// A fake value is chained like a real one (from the pool's last settled value), every step with the gap arithmetic —
+// floor(value × (close + dividend) / previous close) — so without dividends it is the close × 1e8 exactly; a date with no
+// close never traded (the previous close is the last one on or before the last settled date).
 function fakeSources(file) {
   const read = () => JSON.parse(fs.readFileSync(file, "utf8"));
   const idxOf = (f, cutoff) => { const k = (cutoff - f.start) / f.daySecs; return Number.isInteger(k) && k >= 1 ? k : null; };
@@ -132,12 +101,23 @@ function fakeSources(file) {
       const f = read(), i = Math.round((Date.parse(date + "T12:00:00Z") - Date.parse(f.base + "T12:00:00Z")) / 864e5);
       return i >= 1 && dateAt(f, i) === date ? { date, close: f.start + i * f.daySecs } : null;
     },
-    closeOf: async (symbol, date) => {
-      const f = read(), close = f.closes?.[date];
-      if (!(close > 0)) return { ok: false, reason: `no fake close for ${symbol} ${date} yet` };
-      return { ok: true, value: 0, detail: { symbol, source: "fake", date, close, crossCheck: { source: "fake", agreed: true, close }, official: { rule: "fake", agreed: true, close } }, evidence: { source: `fake:${file}`, response: JSON.stringify({ date, close }) } };
+    chainValue: async (symbol, date, lastValue, lastDate, now, { dividendOverrides = {} } = {}) => {
+      const f = read(), closes = f.closes ?? {}, close = closes[date];
+      if (!(close > 0)) return { ok: false, wait: "yahoo", reason: `no fake close for ${symbol} ${date} yet` };
+      const official = { rule: "fake", agreed: true, close }, crossCheck = { source: "fake", agreed: true, close };
+      const evidence = [{ source: `fake:${file}`, response: JSON.stringify({ closes, dividends: f.dividends ?? {} }) }];
+      if (lastValue === 0n || lastDate === null) {
+        return { ok: true, value: BigInt(Math.round(close * 10_000)) * (SCALE / 10_000n), details: [{ symbol, source: "fake", date, close, dividend: 0, crossCheck, official }], dividends: [], evidence };
+      }
+      const dates = Object.keys(closes).filter((d) => closes[d] > 0).sort(), from = dates.filter((d) => d <= lastDate).pop();
+      if (!from) return { ok: false, alert: true, reason: `no fake close on or before the last settled date ${lastDate}` };
+      const div = (d) => Number(dividendOverrides[d]?.amount ?? f.dividends?.[d] ?? 0);
+      const path = dates.filter((d) => d > from && d <= date);
+      const steps = path.map((d, k) => ({ date: d, prevClose: closes[k ? path[k - 1] : from], close: closes[d], dividend: div(d) }));
+      const value = steps.reduce(gapStep, lastValue), s = steps[steps.length - 1];
+      return { ok: true, value, details: [{ symbol, source: "fake", date, close, prevDate: from, prevClose: steps[0].prevClose, dividend: s.dividend, ...(steps.length > 1 ? { gapSteps: steps } : {}), crossCheck, official }],
+        dividends: steps.map((x) => ({ date: x.date, source: dividendOverrides[x.date] ? "human" : "fake", amount: x.dividend, agreed: true })), evidence };
     },
-    multiplierAt: async (pool, ts) => ({ multiplier: String(read().multiplier ?? "1"), rule: "fake multiplier", config: null, evidence: { source: "fake", response: "{}" } }),
     // the vault desk's live price at chain time `now`: during session i the price is the last close (session i − 1)
     // in the first half of the session and session i's own close in the second half (where the vaults' gap is), so a
     // test's trades after a close are at that close and a gap's at the coming one. `liveAt` (unix, optional) pins the

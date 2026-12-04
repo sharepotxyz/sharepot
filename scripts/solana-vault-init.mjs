@@ -24,7 +24,7 @@
 //   3. mock USDC          classic SPL Token, 6 decimals, mint authority = the faucet key (the site's faucet and the desk
 //                         mint from it), no freeze authority. Reused if --usdc-mint / solana-perps.json `usdcMint` exists.
 //   4. init_vault x 2     stable (kind 0) on the pool's hedge tier; stock (kind 1) on its Long 2x tier (long, c = 1);
-//                         keeper and desk as given; value scale 1e8 (SPY values are close x multiplier in 8 decimals).
+//                         keeper and desk as given; value scale 1e8 (SPY values: 8 decimals; total return since 2026-12-04).
 //   5. perp Vaults        [stable Authority, stock Authority]: they may request until the cutoff.
 //   6. perp UserLead      users (and vault members) stop --user-lead seconds before each cutoff (20 min).
 //   7. perp Treasury      --treasury <pubkey>: the platform's fee account (every fee becomes its hedge shares; it pays

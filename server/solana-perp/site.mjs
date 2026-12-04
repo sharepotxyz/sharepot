@@ -6,7 +6,8 @@
 //                             with vaults on, the keeper's last run and gaps (vault-status.json) — `ok` is false when
 //                             the keeper is stale (no run for VAULT_KEEPER_STALE_SECS) or has failed for 30 min
 //   /api/days?s=SYM|pool=…    every scheduled day of a pool: its close, the value proposed and settled, what moved, the
-//                             funding, the transactions, a summary of the price evidence
+//                             funding, the transactions, a summary of the price evidence (the previous close, the
+//                             close, the dividend, the move, the confirming sources: evidenceSummary)
 //   /api/evidence/SYM/:day    the evidence file byte for byte: its sha256 is the hash recorded on-chain
 //   /api/activity/:address    one wallet's entries, cancels, exits, bookings and withdrawals in every pool
 //   /api/vault-plan?s=SYM|pool=…  the vault keeper's plan for the current day (server/solana-vault/keeper.mjs writes
@@ -231,12 +232,21 @@ const indexedAt = () => (SITES.every((S) => S.lastSyncAt) ? Math.floor(Math.min(
 
 // ---------- days ----------
 const evidenceFile = (S, day) => path.join(S.dir, `evidence-${day}.json`);
+/** What /api/days shows of a day's evidence file. `rule`: "total-return" (from 2026-12-04: the last value × the move,
+ *  dividends added back; the Base pools' rule) or "close-x-multiplier" (the days settled before: the close × the
+ *  issuer's multiplier, kept as `multiplier`); "rescue" for a value the admin carried over. Per session: the previous
+ *  close, the close, the dividend going ex and the move (ppm; null before 2026-12-04), how the close was confirmed
+ *  (Alpaca's SIP close, Nasdaq's) — and per dividend, which sources confirmed it. */
 function evidenceSummary(S, day) {
   const f = evidenceFile(S, day); if (!fs.existsSync(f)) return null;
   try {
-    const d = JSON.parse(fs.readFileSync(f, "utf8"));
-    return { sessions: (d.sessions ?? []).map((s) => ({ date: s.date, close: s.close, prevClose: s.prevClose ?? null, prevDate: s.prevDate ?? null, dividend: s.dividend ?? 0, movePpm: null, nasdaq: s.crossCheck?.agreed ?? null, nasdaqClose: s.crossCheck?.close ?? null, nasdaqNote: s.crossCheck?.note ?? null })),
-      close: d.close ?? null, multiplier: d.multiplier ?? null, chainlink: null,
+    const d = JSON.parse(fs.readFileSync(f, "utf8")), last = d.sessions?.[d.sessions.length - 1] ?? {};
+    return { rule: d.kind === "rescue" ? "rescue" : d.rule ?? (d.multiplier != null ? "close-x-multiplier" : null),
+      sessions: (d.sessions ?? []).map((s) => ({ date: s.date, close: s.close, prevClose: s.prevClose ?? null, prevDate: s.prevDate ?? null, dividend: s.dividend ?? 0, movePpm: s.movePpm ?? null,
+        nasdaq: s.crossCheck?.agreed ?? null, nasdaqClose: s.crossCheck?.close ?? null, nasdaqNote: s.crossCheck?.note ?? null,
+        official: s.official?.rule ?? null, alpacaClose: s.official?.alpaca?.close ?? null, gapSteps: Array.isArray(s.gapSteps) ? s.gapSteps.length : null })),
+      close: last.close ?? d.close ?? null, multiplier: d.multiplier ?? null, from: d.from ?? null, lastValue: d.lastValue ?? null, chainlink: null,
+      dividends: (d.dividends ?? []).map((x) => ({ date: x.date, amount: x.amount, source: x.source })),
       sources: (d.evidence ?? []).map((e) => String(e?.source ?? "").split("?")[0]).filter((u) => /^https:\/\//.test(u)) };
   } catch { return null; }
 }

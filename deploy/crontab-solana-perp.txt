@@ -1,8 +1,11 @@
 # SharePot Perp on Solana devnet — lines for the `sharepot` user's crontab (a fragment: SHELL, PATH and S=/home/sharepot
 # come from the header of deploy/crontab.txt), once the pool is initialised and listed in server/solana-perps.json.
-# perp.mjs is idempotent: it schedules the next two weeks of NYSE sessions, proposes each value (official close x the
-# SPYx multiplier) once the close is official — Yahoo's on one cent with Alpaca's SIP daily close (readable 15 min after
-# the bell; ALPACA_ENV_FILE = Alpaca's paper data key, market data only: deploy/alpaca.md), Nasdaq a third check —
+# perp.mjs is idempotent: it schedules the next two weeks of NYSE sessions, proposes each value (since 2026-12-04 the
+# Base pools' total-return chain: the last settled value × (close + dividend going ex) / previous close; before, the
+# official close x the SPYx multiplier) once the close is official — Yahoo's on one cent with Alpaca's SIP daily close
+# (readable 15 min after the bell; ALPACA_ENV_FILE = Alpaca's paper data key, market data only: deploy/alpaca.md),
+# Nasdaq a third check — and the day's dividend (or none) confirmed by a second source (Alpaca's corporate actions,
+# Nasdaq's dividend history; Yahoo posts an ex-dividend event only ~6 h after the bell, so such a day waits for it),
 # and settles after the 6 h dispute window. Without Alpaca the job waits for Nasdaq (it publishes after the
 # after-hours session): SECOND_SOURCE_GRACE_SECS=21600 keeps a closure check quiet for 6 h, and
 # PERP_HOLD_ALERT_SECS=28800 sends the "held" Telegram only past 8 h. It never claims for anyone. Operator key only.

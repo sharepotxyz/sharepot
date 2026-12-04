@@ -318,8 +318,9 @@ export function stockRebalance({ usdcOwn, looseStock, inPool, value, m, bandBps 
 
 /**
  * The value (pool units, like pool.last_value) the desk trades at now: the last close moved by the stock's move since
- * it, `lastValue × price / lastClose` (the issuer's multiplier is in lastValue; the move comes from one source, prices
- * in dollars with 4 decimals). `live` = sources.liveOf(): { ok, price, lastClose, at (unix, wall clock), open } or
+ * it, `lastValue × price / lastClose` (lastValue is the pool's value — a total-return value since 2026-12-04 — and
+ * the move comes from the live price alone, prices in dollars with 4 decimals; on an ex-dividend day the quote is
+ * therefore that dividend below where the close will settle, as on Base's desk). `live` = sources.liveOf(): { ok, price, lastClose, at (unix, wall clock), open } or
  * { ok: false, reason }. While the market is open the price must be at most `maxAgeSecs` old; while it is closed it is
  * the last session's final price (liveOf checks that) and stands. Returns { value, movePct } or { value: null, why }.
  * Whether a quote at this value fits the program's bound is withinBound()'s call (the keeper checks every quote).

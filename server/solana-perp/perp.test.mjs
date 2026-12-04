@@ -25,7 +25,7 @@ test.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 const chain = await import("./chain.mjs");
 const { realSources: src } = await import("./sources.mjs");
 const { nyToUnix } = await import("../prices.mjs");
-const { scheduleProblems, scheduleAhead, settledContext, holdAlerts } = await import("./perp.mjs");
+const { scheduleProblems, scheduleAhead, settledContext, holdAlerts, chainInputs } = await import("./perp.mjs");
 const { State } = chain;
 
 const now = Math.floor(Date.parse("2026-12-01T15:00:00Z") / 1000);   // Tue 10:00 in New York
@@ -80,7 +80,7 @@ test("schedule: the job logs it and sends one Telegram (not one per tick), and s
   assert.match(sent[0], /on-chain schedule is wrong from day 10/);
 });
 
-test("settledContext: the last settled date and the days skipped since (the only gap the price check may accept)", async () => {
+test("settledContext: the last settled date and the days skipped since (what the next value chains from and spans)", async () => {
   const at = (d) => nyToUnix(d, "16:00");
   const chainDays = { 1: { state: State.Settled, cutoff: at("2026-12-07") }, 2: { state: State.Settled, cutoff: at("2026-12-08") }, 3: { state: State.Skipped, cutoff: at("2026-12-09") }, 4: { state: State.Skipped, cutoff: at("2026-12-10") } };
   const read = async (_p, d) => chainDays[d] ?? null;
@@ -136,3 +136,29 @@ test("holdAlerts: quiet while waiting, then the deadline and both commands, a la
   assert.match(noNext[0].body, /先排程/);
 });
 
+
+// the total-return chain's inputs (2026-12-04): the pool's last settled value and day, the days skipped since, this host's
+// recorded closes (its evidence files — the old close x multiplier ones too — and closes.json) and dividends.json
+test("chainInputs: the last value and day, the skipped days, the closes this host recorded and a human's dividends", async () => {
+  const pool = chain.POOLS[0], root = path.join(tmp, "chain-data"), dir = chain.dataDir(pool, root);
+  fs.writeFileSync(path.join(dir, "evidence-3.json"), JSON.stringify({ date: "2026-12-03", close: 739.18, multiplier: "1.007474126658766", sessions: [{ date: "2026-12-03", close: 739.18 }] }));
+  fs.writeFileSync(path.join(dir, "evidence-4.json"), JSON.stringify({ kind: "rescue", date: "2026-12-04", value: "1" }));   // a rescue has no close
+  fs.writeFileSync(path.join(dir, "closes.json"), JSON.stringify({ "2026-12-02": 738.86 }));
+  fs.writeFileSync(path.join(dir, "dividends.json"), JSON.stringify({ "2026-12-19": { amount: 1.95, reason: "SPY Q4, the issuer's notice", at: "x" }, "2026-12-20": { amount: 1 } }));
+  const ctx = { lastDate: "2026-12-03", skipped: ["2026-12-05"] };
+  const got = chainInputs(pool, { lastValue: 74_470_472_494n }, ctx, root);
+  assert.deepEqual(got, { lastValue: 74_470_472_494n, lastDate: "2026-12-03", closedSessions: ["2026-12-05"], knownCloses: { "2026-12-03": 739.18, "2026-12-02": 738.86 }, dividendOverrides: { "2026-12-19": { amount: 1.95, reason: "SPY Q4, the issuer's notice", at: "x" } } });
+});
+
+test("holdAlerts: a dividend only a human can settle names the admin's dividend override, not a skip", () => {
+  const H = 3600, cutoff = 1_000_000, next = cutoff + 24 * H;
+  const at = (now) => holdAlerts({ label: "sol-SPY", symbol: "SPY", chainTitle: "Perp t SPY", day: 9, date: "2026-12-19", reason: "Yahoo's SPY dividend going ex on 2026-12-19 is $1.95; no second source agrees", alert: true, dispute: true, cutoff, next, now, holdAlertSecs: 8 * H });
+  const a = at(cutoff + H);
+  assert.equal(a.length, 1);
+  assert.match(a[0].body, /PERP_DIVIDEND=<amount> PERP_DIVIDEND_REASON="<why>" \/root\/stocklana\/solana-perp-admin-propose\.sh SPY 9/);
+  assert.match(a[0].body, /跳過沒用/);
+  assert.doesNotMatch(a[0].body, /perp\.mjs skip 9/);
+  const stuck = at(next + 60);
+  assert.deepEqual(stuck.map((x) => x.key), ["perp-stuck-sol-SPY-9"]);
+  assert.match(stuck[0].body, /PERP_DIVIDEND=<amount>/);
+});

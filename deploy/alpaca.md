@@ -17,7 +17,8 @@ length.
   the old rule stands; elsewhere → hold + alert). **Never weaker:** Yahoo alone is not a close any more, on either
   chain — on Base, "Yahoo + Chainlink within 1 %" after Nasdaq's 30-min grace used to pass; Chainlink is now a sanity
   check only (it can hold a day, never confirm one).
-* **Dividends (Base only; a Solana value is close × multiplier and has none)** — `confirmDividends`, every day, "none"
+* **Dividends (both chains; Solana since 2026-12-04, when its value stopped being close × multiplier and took Base's
+  total-return chain, server/total-return.mjs)** — `confirmDividends`, every day, "none"
   included. Yahoo posts an ex-dividend event only in its end-of-day rebuild (~5–6 h after the bell), so before that
   its "no dividend" says nothing. The other two sources: Alpaca's corporate actions (13 months back, so a payer always
   has entries) and Nasdaq's dividend history (both list declared dividends weeks ahead).
@@ -227,7 +228,7 @@ verifier on old code would not confirm a 21:30Z proposal until Nasdaq publishes 
   final that early, the cent check holds the day ("Yahoo … and Alpaca SIP … are not on one cent … waiting for
   Nasdaq"); it never proposes on it. Tell the developer if that line shows up.
 
-## When a dividend is disputed (Base): the override
+## When a dividend is disputed: the override (Base; Solana since 2026-12-04)
 
 The "held" Telegram says so ("only a human can decide this day's dividend") and gives the command. Check the right
 amount at the issuer (its dividend announcement: amount and ex-date), then on Tokyo:
@@ -243,6 +244,16 @@ step 3), proposes with the admin key, and puts the evidence file (`dividends: [{
 on the site. The verifier then recomputes the same value; the dispute window and the settle run as on any day.
 `PERP_DIVIDEND=0` records "no dividend". A skip does not help a dividend dispute: the next day's move spans the day
 and asks for the same dividend. The wrapper runs from `/root/stocklana/repo`, so this needs the merged code.
+
+Solana, the same with its wrapper (it runs the reviewed copy in `/root/stocklana/verify-app`):
+
+```bash
+PERP_DIVIDEND=1.95 PERP_DIVIDEND_REASON="SPY declared \$1.95, ex 2026-12-19 (ssga.com)" /root/stocklana/solana-perp-admin-propose.sh SPY 15
+```
+
+`solana-perp-admin-propose.sh` needs one line for Tokyo's verifier to see the override (not in the repo; add it after
+its `export DATA_DIR=` line): `export PERP_DIVIDEND_ALSO_DATA_DIRS=/root/stocklana/verify-data`. Without it the
+verifier recomputes without the human's amount, cannot match, and rejects the proposal in its window's last hour.
 
 ### 7. Rollback
 

@@ -98,7 +98,7 @@ async function main() {
   const cutoff1 = (await chainNow()) + DAY1_IN, start = cutoff1 - DAY, base = "2030-01-01";
   // day 6 has no close in either source (audit F007): it is held, outlives its skip deadline and is rescued by the admin
   const closes = { 1: 100, 2: 105, 3: 99.75, 4: 101, 5: 102, 7: 101, 8: 102 };
-  const fake = (over = {}) => ({ start, daySecs: DAY, base, multiplier: "1", closes: Object.fromEntries(Object.entries({ ...closes, ...over }).map(([i, c]) => [addDays(base, Number(i)), c])) });
+  const fake = (over = {}) => ({ start, daySecs: DAY, base, closes: Object.fromEntries(Object.entries({ ...closes, ...over }).map(([i, c]) => [addDays(base, Number(i)), c])) });
   const fakeA = path.join(DIR, "fake-operator.json"), fakeB = path.join(DIR, "fake-verifier.json");
   fs.writeFileSync(fakeA, JSON.stringify(fake({ 4: 101.5 })));   // day 4: the operator's source is wrong on purpose
   fs.writeFileSync(fakeB, JSON.stringify(fake()));
@@ -277,7 +277,9 @@ async function main() {
   const errs = errors.filter((e) => !/favicon/.test(e));
   check("no console errors on any page", errs.length === 0, errs.slice(0, 5).join(" | "));
   const ev = JSON.parse(fs.readFileSync(path.join(DIR, "data", "perp", "solana-localnet", P.address, "evidence-2.json"), "utf8"));
-  check("evidence file: value = close x multiplier", ev.value === String(105n * ONE) && ev.close === 105 && ev.multiplier === "1", `value ${ev.value}`);
+  // the total-return chain (2026-12-04): day 1's 100 × 105 / 100; the fake has no dividends, so it is the close × 1e8
+  check("evidence file: value = last value x (close + dividend) / previous close", ev.rule === "total-return" && ev.value === String(105n * ONE) && ev.close === 105
+    && ev.lastValue === String(100n * ONE) && ev.from === addDays(base, 1) && ev.sessions?.[0]?.prevClose === 100 && ev.sessions?.[0]?.dividend === 0 && ev.multiplier === undefined, `value ${ev.value} from ${ev.from} ${ev.lastValue}`);
   await browser.close();
   console.log(JSON.stringify({ passed: results.filter((r) => r.ok).length, failed: failures, results }, null, 1));
   fs.writeFileSync(path.join(DIR, "results.json"), JSON.stringify(results, null, 1));
