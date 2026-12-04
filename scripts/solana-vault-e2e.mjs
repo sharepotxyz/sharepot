@@ -121,7 +121,9 @@ async function main() {
   const uAta = (owner) => getAssociatedTokenAddressSync(usdcMint, owner, true, TCL);
   const bal = async (a) => { try { return BigInt((await conn.getTokenAccountBalance(a, "confirmed")).value.amount); } catch { return 0n; } };
   const s0 = await st();
-  check("pool after setup: user lead, the two vault Authorities, the stable vault as treasury", s0.userLeadSecs === LEAD && s0.vaults[0] === authOf(0).toBase58() && s0.vaults[1] === authOf(1).toBase58() && s0.treasury === authOf(0).toBase58(),
+  // the 12-04 layout: the vaults are fee-free as listed vaults; the treasury stays the platform's fee account (setup
+  // without --treasury leaves it: treasury0, which init_pool set)
+  check("pool after setup: user lead, the two vault Authorities listed (fee-free), the platform's fee account still the treasury", s0.userLeadSecs === LEAD && s0.vaults[0] === authOf(0).toBase58() && s0.vaults[1] === authOf(1).toBase58() && s0.treasury === K.treasury0.publicKey.toBase58(),
     JSON.stringify({ lead: s0.userLeadSecs, vaults: s0.vaults, treasury: s0.treasury }));
 
   // ---------------------------------------------------------------- keeper (pausable, on "its own host"), site
@@ -190,9 +192,9 @@ async function main() {
   check("stock vault, first close priced by a stranger: $3,000 at $100 still becomes $1,500 + ≈15 SPYx (bought from the desk from its state, not tied to the close)",
     u1 >= 1500n * USD && u1 < 1500n * USD + 10_000n && s1 > (1485n * ONE) / 100n && s1 <= 15n * ONE, `USDC ${usd(u1)}, stock ${tok(s1)}`);
   const stv1 = await vaultOf(0);
-  const fees1 = (await st()).feeShares;
-  check("stable vault, first close: alice's $5,000 priced at 1e6 shares per raw unit; as the treasury it also owns day 1's entry fees (hedge shares)",
-    stv1.totalShares === 5000n * USD * 1_000_000n && (await bal(new PublicKey(stv1.usdcAccount))) === 5000n * USD && stv1.lastNav > 5000n * USD && fees1 > 0n, `last NAV ${usd(stv1.lastNav)}, fee shares ${fees1}`);
+  const s1st = await st(), fees1 = s1st.feeShares;
+  check("stable vault, first close: alice's $5,000 priced at 1e6 shares per raw unit, NAV exactly $5,000; day 1's entry fees are the platform's (fee shares for the pool's treasury, not the vault)",
+    stv1.totalShares === 5000n * USD * 1_000_000n && (await bal(new PublicKey(stv1.usdcAccount))) === 5000n * USD && stv1.lastNav === 5000n * USD && fees1 > 0n && s1st.treasury === K.treasury0.publicKey.toBase58(), `last NAV ${usd(stv1.lastNav)}, fee shares ${fees1}, treasury ${s1st.treasury}`);
   const p2 = await waitPlan("day 2, longs ahead for 1 close", (p) => p.day === 2 && p.streak.long === 1);
   check("plan day 2: stable waits (longs ahead for 1 close), stock stays out", p2.vaults.stable.action === "wait" && /longs ahead 43% for 1 close; enters after 3/.test(p2.vaults.stable.reason) && p2.vaults.stock.action === "stay-out" && p2.vaults.stock.exposure === 0.5 && p2.vaults.stable.exposure === 0,
     `${p2.vaults.stable.action}: ${p2.vaults.stable.reason} | ${p2.vaults.stock.action}: ${p2.vaults.stock.reason} | exposure ${p2.vaults.stable.exposure}/${p2.vaults.stock.exposure}`);
@@ -214,14 +216,16 @@ async function main() {
   check("a member's deposit for day 4 in the gap is refused too (members stop with the users; it belongs to day 5 now)", /WrongDay/.test(mRefused), mRefused.slice(0, 160));
   const entry4 = await waitFor("the stable vault's entry for day 4", async () => (await vposOf(0))?.entries.find((e) => e.day === 4), LEAD);
   const pf4 = await waitPlan("day 4 final", (p) => p.day === 4 && p.final, LEAD);
-  // V* from the chain, independently: others = everything but the vault's own hedge (its fee shares) and its entry
+  // V* from the chain, independently: others = everything but the vault's own hedge and its entry. The pool's fee shares
+  // are the treasury's: the vault's own only were it the treasury (before 12-04); now the platform's, so part of "others"
   const s4 = await st(), day4 = await C.readDay(P, 4), pos4 = await vposOf(0), h4 = s4.tiers[2];
-  const feeTok = ((pos4.gen === h4.gen ? pos4.shares : 0n) + (s4.feeGen === h4.gen ? s4.feeShares : 0n)) * h4.held / h4.shares;
+  const ownFee4 = s4.treasury === authOf(0).toBase58() && s4.feeGen === h4.gen ? s4.feeShares : 0n;
+  const feeTok = ((pos4.gen === h4.gen ? pos4.shares : 0n) + ownFee4) * h4.held / h4.shares;
   const after = (i) => s4.tiers[i].held + day4.batches[i][0].depIn + day4.batches[i][1].depIn;
   const L4 = 2n * after(0) + after(1), S4 = after(2) - feeTok - entry4.dep + 2n * after(3) + 3n * after(4), T4 = L4 + S4;
   const vstar = isqrt(T4 * T4 + T4 * (L4 - S4)) - T4;
   const stv4 = await vaultOf(0), navUsd4 = await bal(new PublicKey(stv4.usdcAccount)) + entry4.dep * s4.lastValue * 1_000_000n / (100_000_000n * ONE) - stv4.owedUsdc - stv4.pendingUsdc;
-  check(`stable vault enters V* = T(√(1+r)−1) = ${tok(vstar)} SPYx (r ${(Number(L4 - S4) / Number(T4) * 100).toFixed(1)}%) less the ${tok(feeTok)} its fee shares already hedge, in the gap, bought from the desk in the same transaction, fee-free (treasury)`,
+  check(`stable vault enters V* = T(√(1+r)−1) = ${tok(vstar)} SPYx (r ${(Number(L4 - S4) / Number(T4) * 100).toFixed(1)}%) less the ${tok(feeTok)} it already holds in Hedge, in the gap, bought from the desk in the same transaction, fee-free (a listed vault)`,
     entry4.dep === vstar - feeTok && entry4.exempt === true, `entry ${entry4.dep} vs V* ${vstar}; stable USDC left ${usd(await bal(new PublicKey(stv4.usdcAccount)))}; NAV ≈ ${usd(navUsd4)}`);
   check("plan day 4 final: action enter, amount = the entry on-chain, others and streak as on-chain",
     pf4.vaults.stable.action === "enter" && pf4.vaults.stable.amount === entry4.dep.toString() && pf4.others.long === L4.toString() && pf4.others.short === S4.toString() && pf4.streak.long === 3 && pf4.vaults.stock.action === "stay-out",
@@ -249,7 +253,7 @@ async function main() {
   };
   const navA = await nav(0);
   // reliability 清單外-5: it bought its hedge in the gap at the live price (day 4's close), not at day 3's, so the day's
-  // move did not touch it: its NAV moved only by fees/funding on its fee dust (the old desk: ≈ +0.27 % here)
+  // move did not touch it: its NAV moved only by funding (the old desk: ≈ +0.27 % here; no fee dust since 12-04)
   check(`stable vault 0x on its entry day: NAV ${usd(navBefore4)} at day 3's close → ${usd(navA)} at day 4's (the stock +0.5 %), bought at the live price`,
     navA - navBefore4 < (navBefore4 * 5n) / 10_000n && navBefore4 - navA < (navBefore4 * 5n) / 10_000n, `moved ${(Number(navA - navBefore4) / Number(navBefore4) * 100).toFixed(4)} %`);
 
@@ -326,9 +330,11 @@ async function main() {
   const usdc9 = await bal(new PublicKey(sv9.usdcAccount)) - sv9.pendingUsdc - sv9.owedUsdc;
   const worth9 = (entry9.dep * s9.lastValue * 1_000_000n) / (100_000_000n * ONE);
   check("stock vault enters Long 2x when shorts are crowded, within its 1x (Long 2x tokens worth ≤ its own USDC)", entry9.dep > 0n && worth9 <= usdc9 && pf9.vaults.stock.amount === entry9.dep.toString(), `entry ${tok(entry9.dep)} worth ${usd(worth9)} ≤ USDC ${usd(usdc9)}`);
-  const h9 = s9.tiers[2], dust9 = ((sp9.gen === h9.gen ? sp9.shares : 0n) + (s9.feeGen === h9.gen ? s9.feeShares : 0n)) * h9.held / h9.shares, nav9 = await nav(0);
-  check("never both in: while the stock vault enters, the stable vault holds only its fee dust (< 1 % of its NAV), requests nothing",
-    sp9.entries.length === 0 && (dust9 * s9.lastValue * 1_000_000n) / (100_000_000n * ONE) * 100n < nav9 && !["enter", "top-up"].includes(pf9.vaults.stable.action), `fee dust ${tok(dust9)} SPYx, NAV ${usd(nav9)}, ${pf9.vaults.stable.action}`);
+  // its own Hedge only (plus the fee shares, were it the treasury): the pool's fee shares are the platform's
+  const h9 = s9.tiers[2], ownFee9 = s9.treasury === authOf(0).toBase58() && s9.feeGen === h9.gen ? s9.feeShares : 0n;
+  const dust9 = ((sp9.gen === h9.gen ? sp9.shares : 0n) + ownFee9) * h9.held / h9.shares, nav9 = await nav(0);
+  check("never both in: while the stock vault enters, the stable vault holds at most dust in the pool (< 1 % of its NAV), requests nothing",
+    sp9.entries.length === 0 && (dust9 * s9.lastValue * 1_000_000n) / (100_000_000n * ONE) * 100n < nav9 && !["enter", "top-up"].includes(pf9.vaults.stable.action), `in the pool ${tok(dust9)} SPYx, NAV ${usd(nav9)}, ${pf9.vaults.stable.action}`);
   await waitSettled(9);
   await waitFor("the stock vault's entry booked", async () => { const p = await vposOf(1); return p && p.entries.length === 0 && p.shares > 0n; }, DAY);
   const p10 = await waitPlan("day 10", (p) => p.day === 10 && p.vaults.stock.inPool !== "0", DAY);
@@ -362,8 +368,8 @@ async function main() {
   check("/api/vault-events: the vaults' closes, trades and perp actions", ["DayClosed", "DayPriced", "Traded", "PerpEntered", "PerpExitRequested", "PerpClaimed", "Swept", "ExitResolved"].every((e) => ve.rows.some((r) => r.ev === e)) && ["DayClosed", "Traded", "PerpEntered"].every((e) => vs.rows.some((r) => r.ev === e)),
     `stable: ${[...new Set(ve.rows.map((r) => r.ev))].join(",")} | stock: ${[...new Set(vs.rows.map((r) => r.ev))].join(",")}`);
   const hist = await waitFor("the history of day 10 (the stock vault's first close in Long 2x)", async () => { const h = await getJson("/api/vault-history?s=SPY"); return h.closes.some((c) => c.day === 10) ? h : null; }, DAY * 3), hd = (d) => hist.closes.find((c) => c.day === d);
-  check("/api/vault-history: per close, the stable vault's funding while hedged with longs crowded (day 5) and the fees it collects as treasury (day 6)",
-    hd(5)?.vaults.stable && BigInt(hd(5).vaults.stable.fundingTokens) > 0n && BigInt(hd(5).vaults.stable.fundingUsd) > 0n && BigInt(hd(6)?.vaults.stable?.feeTokens ?? 0) > 0n && hd(9)?.vaults.stock,
+  check("/api/vault-history: per close, the stable vault's funding while hedged with longs crowded (day 5), and no fees at day 6 (they are the platform's: a listed vault collects none)",
+    hd(5)?.vaults.stable && BigInt(hd(5).vaults.stable.fundingTokens) > 0n && BigInt(hd(5).vaults.stable.fundingUsd) > 0n && hd(6)?.vaults.stable && hd(6).vaults.stable.feeTokens === "0" && hd(9)?.vaults.stock,
     JSON.stringify([hd(5)?.vaults.stable, hd(6)?.vaults.stable]).slice(0, 400));
   check("/api/vault-history: the stock vault in Long 2x (filled at day 9) earns funding from the crowded shorts at day 10", hd(10)?.vaults.stock && BigInt(hd(10).vaults.stock.inPool) > 0n && BigInt(hd(10).vaults.stock.fundingTokens) > 0n && hd(10).vaults.stock.feeTokens === "0", JSON.stringify(hd(10)?.vaults.stock));
 
