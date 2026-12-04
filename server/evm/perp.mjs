@@ -51,7 +51,8 @@ import crypto from "node:crypto";
 import { createPublicClient, http, parseAbiItem, getContract } from "viem";
 import { base } from "viem/chains";
 import { publicClient, walletFor, chainCfg, CHAIN_KEY, erc20Abi } from "./chain.mjs";
-import { sessions, closeMove, nyDate, addDays, yahooDaily, nasdaqClose, officialClose, confirmDividends, assertPaperKey } from "../prices.mjs";
+import { sessions, nyDate, addDays, assertPaperKey } from "../prices.mjs";
+import { chainValue, knownClosesIn, recordCloseIn, dividendOverridesIn, writeDividendOverrideIn, dividendOverrideFromEnv, MAX_DIVIDEND_YIELD } from "../total-return.mjs";
 import { verifyAction } from "../perp-verify.mjs";
 import { withRetry, guardProcess, firstLine } from "../retry.mjs";
 import { notify, notifyFlush } from "../notify.mjs";
@@ -59,8 +60,6 @@ import { notify, notifyFlush } from "../notify.mjs";
 export const perpAbi = JSON.parse(fs.readFileSync(new URL("../../evm/abi/SharePotPerp.json", import.meta.url), "utf8"));
 export const State = { None: 0, Scheduled: 1, Proposed: 2, Settled: 3, Skipped: 4 };
 export const SCALE = 100_000_000n; // token values carry 8 decimals, like the Chainlink feed
-const PPM = 1_000_000n;
-const c4 = (x) => BigInt(Math.round(x * 10_000));
 
 const AHEAD_DAYS = Number(process.env.PERP_AHEAD_DAYS ?? 14);
 const PROPOSE_DELAY = Number(process.env.PERP_PROPOSE_DELAY_SECS ?? 1800);
@@ -70,9 +69,7 @@ const CHAINLINK_MAX_BPS = Number(process.env.PERP_CHAINLINK_MAX_BPS ?? 100);
 // feed checks nothing (audit 11-22 F003; widened in the second review). Chainlink is a sanity check only since 2026-12-03:
 // it can hold a day, never confirm a close.
 const CHAINLINK_MAX_AGE_SECS = Number(process.env.PERP_CHAINLINK_MAX_AGE_SECS ?? 100 * 3600);
-// A dividend adds to the move (confirmed by a second source first: confirmDividends); a large one waits for a human
-// even then (these stocks pay well under 1 % a quarter)
-const MAX_DIVIDEND_YIELD = Number(process.env.PERP_MAX_DIVIDEND_PCT ?? 2) / 100;
+// A dividend over PERP_MAX_DIVIDEND_PCT (2 %) of the close waits for a human even when confirmed (total-return.mjs)
 // The guardian rejects a proposal it still cannot recompute this close to the end of its dispute window
 const REJECT_UNVERIFIED_SECS = Number(process.env.PERP_REJECT_UNVERIFIED_SECS ?? 3600);
 // A pool whose tick keeps failing is as stuck as a held day: Telegram after this long failing in a row
@@ -207,41 +204,6 @@ async function chainlinkAt(pool, ts) {
 
 // ---------------------------------------------------------------- the value of a day
 
-/** The total-return move of `symbol` from the close of `fromDate` to the close of `toDate` over the daily bars that
- *  exist, with the same guards as closeMove on the target close (final bar, the official close rule). */
-async function gapMove(symbol, fromDate, toDate, now) {
-  const [cal] = await CAL.sessions(toDate, toDate);
-  if (!cal) return { ok: false, alert: true, reason: `${toDate} is not a session` };
-  const { bars, raw, url, lastTradeTs } = await yahooDaily(symbol, addDays(fromDate, -7), toDate);
-  const i0 = bars.findIndex((b) => b.date === fromDate), i1 = bars.findIndex((b) => b.date === toDate);
-  if (i0 < 0) return { ok: false, alert: true, reason: `no ${symbol} bar for the last settled close ${fromDate}` };
-  if (i1 <= i0) return { ok: false, wait: "yahoo", reason: `no ${symbol} daily close for ${toDate} yet` };
-  if (lastTradeTs != null && lastTradeTs < cal.close) return { ok: false, reason: `the ${toDate} bar is not final yet` };
-  const cur = bars[i1];
-  let nasdaq;
-  try { nasdaq = { value: await nasdaqClose(symbol, toDate) }; } catch (e) { nasdaq = { error: e }; }
-  const o = await officialClose(symbol, toDate, cur.close, now, nasdaq);
-  if (!o.ok) return o;
-  const r4 = (x) => Math.round(x * 10_000) / 10_000;
-  // each session's step (valueFor chains them, floor per step, with each one's confirmed dividend)
-  const steps = bars.slice(i0 + 1, i1 + 1).map((b, k) => ({ date: b.date, prevClose: r4(bars[i0 + k].close), close: r4(b.close), dividend: r4(b.dividend) }));
-  return {
-    ok: true,
-    detail: { symbol, source: "yahoo", date: toDate, close: r4(cur.close), prevDate: fromDate, prevClose: r4(bars[i0].close), dividend: r4(cur.dividend), gapSteps: steps, lastTradeTs, crossCheck: o.crossCheck, official: o.official },
-    evidence: { source: url, response: raw },
-    moreEvidence: o.evidence,
-  };
-}
-
-/** Floored total-return move in ppm, the same integer arithmetic as closeMove (prices.mjs). */
-const movePpmOf = (prevClose, close, dividend) => {
-  const p0 = BigInt(Math.round(prevClose * 10_000)), p1 = BigInt(Math.round((close + dividend) * 10_000)), num = (p1 - p0) * PPM, q = num / p0;
-  return num % p0 !== 0n && num < 0n ? q - 1n : q;
-};
-/** A hold as valueFor returns it: the reason and what the caller needs to act on it (alert now, what it waits for,
- *  whether the sources now contradict a value, whether only a human can settle the day). */
-const heldBy = (x, prefix = "") => ({ ok: false, reason: prefix + x.reason, alert: !!x.alert, wait: x.wait ?? null, conflict: !!x.conflict, dispute: !!x.dispute });
-
 /**
  * Token value of `pool`'s stock for the session on `date`, chained from the last settled value (or the close itself for
  * the first settlement). { ok: true, value (bigint, 8 decimals), doc } or { ok: false, reason, alert, wait, conflict,
@@ -257,66 +219,11 @@ export async function valueFor(pool, date, lastValue, lastDate, now, { knownClos
     const value = BigInt(Math.round(close * 10_000)) * (SCALE / 10_000n);
     return { ok: true, value, doc: { symbol: SYMBOL, date, from: lastDate, lastValue: lastValue.toString(), value: value.toString(), sessions: [{ date, close, dividend: 0, official: { rule: "fake", agreed: true, close } }], dividends: [], chainlink: null, evidence: [{ source: `fake:${path.basename(CAL.file)}`, response: JSON.stringify({ date, close }) }] } };
   }
-  const evidence = [], details = [];
-  let value, steps = null, single = null;
-  if (lastValue === 0n || lastDate === null) {
-    const m = await closeMove(SYMBOL, date, now, null, { official: true });
-    if (!m.ok) return heldBy(m);
-    details.push(m.detail); evidence.push(m.evidence, ...(m.moreEvidence ?? []));
-    value = BigInt(Math.round(m.detail.close * 10_000)) * (SCALE / 10_000n);
-  } else {
-    const between = await CAL.sessions(addDays(lastDate, 1), date);
-    if (!between.length || between[between.length - 1].date !== date) return { ok: false, alert: true, reason: `${date} is not a session after ${lastDate}` };
-    if (between.length === 1) {
-      const m = await closeMove(SYMBOL, date, now, null, { official: true });
-      if (!m.ok) return heldBy(m, `${date}: `);
-      details.push({ ...m.detail, movePpm: m.value }); evidence.push(m.evidence, ...(m.moreEvidence ?? []));
-      single = m;
-      steps = [{ date: m.detail.date, prevClose: m.detail.prevClose, close: m.detail.close, dividend: m.detail.dividend }];
-    } else {
-      // Skipped days in between — a data problem, or a closure the rule-based calendar cannot know about: take the
-      // move from the last settled close straight to this one over the daily bars that actually exist, so a day that
-      // never traded is simply not there (closeMove would wait forever for its bar).
-      const g = await gapMove(SYMBOL, lastDate, date, now);
-      if (!g.ok) return heldBy(g);
-      details.push(g.detail); evidence.push(g.evidence, ...(g.moreEvidence ?? []));
-      steps = g.detail.gapSteps;
-    }
-  }
-  const last = details[details.length - 1];
-  // Inputs the close's confirmation never sees (audit 11-22 F003): the move is (close + dividend) / previous close, and
-  // only the close is checked against Alpaca and Nasdaq. The previous close must be the one this host recorded when that
-  // day settled — Yahoo rewriting it (a split, a data error) waits for a human; a dividend over the cap waits too, and
-  // every dividend, "none" included, needs confirming (confirmDividends; the NVDA 2026-12-02 incident).
-  const prev = details[0];
-  if (knownCloses && lastDate && knownCloses[lastDate] != null && prev?.prevClose != null && Math.abs(prev.prevClose - knownCloses[lastDate]) > 0.005) {
-    // Yahoo restates every earlier close on the new share basis from a split's day on: the split it reports for this
-    // session explains the difference exactly (10:1 → the old close is a tenth), and then the day goes ahead
-    const m = String(prev.split ?? "").match(/^(\d+(?:\.\d+)?)[:/](\d+(?:\.\d+)?)$/), ratio = m ? Number(m[1]) / Number(m[2]) : NaN;
-    const bySplit = Number.isFinite(ratio) && ratio > 0 && Math.abs(prev.prevClose * ratio - knownCloses[lastDate]) <= 0.005 * Math.max(1, ratio);
-    if (!bySplit) return { ok: false, alert: true, reason: `Yahoo now gives ${prev.prevClose} for the ${lastDate} close, but ${knownCloses[lastDate]} was recorded when that day settled, and no split on ${date} explains it: holding until Yahoo agrees again (a human who has checked the right close can write it into closes.json in this pool's data folder on both hosts)` };
-  }
-  // The dividend each session of the move adds back: Yahoo's once confirmed, or a human's where an override stands
-  const divs = steps ? await confirmDividends(SYMBOL, steps, { now, overrides: dividendOverrides }) : { ok: true, checks: [], evidence: [], amounts: {} };
-  if (!divs.ok) return heldBy(divs, steps.length === 1 ? `${date}: ` : "");
-  evidence.push(...divs.evidence);
-  const used = steps ? steps.map((s) => ({ ...s, dividend: divs.amounts[s.date] ?? s.dividend })) : null;
-  for (const step of used ?? details) {
-    if (!Number.isFinite(step.dividend) || step.dividend < 0 || !(step.close > 0)) {
-      return { ok: false, alert: true, reason: `${step.date}: a dividend of ${step.dividend} on a close of ${step.close} — not a usable number: holding for a human` };
-    }
-    if (step.dividend > 0 && step.dividend / step.close > MAX_DIVIDEND_YIELD) {
-      return { ok: false, alert: true, reason: `${step.date}: a dividend of ${step.dividend}, ${((step.dividend / step.close) * 100).toFixed(2)} % of the close — over the ${MAX_DIVIDEND_YIELD * 100} % this job takes without a human (if it is real, raise PERP_MAX_DIVIDEND_PCT on both hosts for that day)` };
-    }
-  }
-  if (single) {
-    const s = used[0], ppm = s.dividend === steps[0].dividend ? BigInt(single.value) : movePpmOf(s.prevClose, s.close, s.dividend);
-    if (s.dividend !== steps[0].dividend) details[0] = { ...details[0], dividend: s.dividend, movePpm: Number(ppm), yahooDividend: steps[0].dividend };
-    value = lastValue * (PPM + ppm) / PPM; // floor; a move is always > −100 %
-  } else if (used) {
-    value = used.reduce((acc, st) => (acc * c4(st.close + st.dividend)) / c4(st.prevClose), lastValue);   // floor per step
-    details[0] = { ...details[0], gapSteps: used };
-  }
+  // the total-return chain, shared with the Solana pool (server/total-return.mjs): the close's detail, the move, every
+  // dividend confirmed, the previous close checked against what this host recorded
+  const c = await chainValue(SYMBOL, date, lastValue, lastDate, now, { cal: CAL, knownCloses, dividendOverrides, maxDividendYield: MAX_DIVIDEND_YIELD });
+  if (!c.ok) return c;
+  const { value, details, evidence } = c, last = details[details.length - 1];
   let chainlink = null;
   try {
     const cal = await sessions(date, date);
@@ -345,7 +252,7 @@ export async function valueFor(pool, date, lastValue, lastDate, now, { knownClos
   if (last?.official?.agreed !== true) {
     return { ok: false, alert: true, reason: `the ${date} close is not confirmed as official (${last?.crossCheck?.note ?? "no confirming source"}) — holding until two sources agree to the cent` };
   }
-  const doc = { symbol: SYMBOL, date, from: lastDate, lastValue: lastValue.toString(), value: value.toString(), sessions: details, dividends: divs.checks, chainlink, evidence };
+  const doc = { symbol: SYMBOL, date, from: lastDate, lastValue: lastValue.toString(), value: value.toString(), sessions: details, dividends: c.dividends, chainlink, evidence };
   return { ok: true, value, doc };
 }
 
@@ -371,48 +278,17 @@ const writeAtomic = (file, text) => { const tmp = `${file}.tmp${process.pid}`; f
 
 /** The close of each session this host proposed or verified (NY date → close), from its evidence files and closes.json:
  *  valueFor holds a day whose previous close Yahoo now reports differently (audit 11-22 F003). */
-export function knownCloses(pool, dataDir) {
-  const dir = poolDir(pool, dataDir), out = {};
-  for (const f of fs.readdirSync(dir)) {
-    if (!/^evidence-\d+\.json$/.test(f)) continue;
-    try { const d = JSON.parse(fs.readFileSync(path.join(dir, f), "utf8")); const last = d.sessions?.[d.sessions.length - 1]; if (d.date && last?.close != null) out[d.date] = last.close; } catch {}
-  }
-  try { Object.assign(out, JSON.parse(fs.readFileSync(path.join(dir, "closes.json"), "utf8"))); } catch {}
-  return out;
-}
-function recordClose(pool, dataDir, date, doc) {
-  const last = doc?.sessions?.[doc.sessions.length - 1];
-  if (last?.close == null) return;
-  const f = path.join(poolDir(pool, dataDir), "closes.json");
-  let m = {}; try { m = JSON.parse(fs.readFileSync(f, "utf8")); } catch {}
-  m[date] = last.close;
-  writeAtomic(f, JSON.stringify(Object.fromEntries(Object.keys(m).sort().slice(-90).map((k) => [k, m[k]]))));
-}
+export const knownCloses = (pool, dataDir) => knownClosesIn(poolDir(pool, dataDir));
+const recordClose = (pool, dataDir, date, doc) => recordCloseIn(poolDir(pool, dataDir), date, doc);
 /** A human's dividend decisions for this pool: dividends.json in its data folder, { "<date>": { amount, reason, at } },
  *  read by the job, the verifier and the admin alike (valueFor uses them instead of the sources for that day and says
  *  so in the evidence). Written by the admin's dividend override (admin-propose with PERP_DIVIDEND) into its own data
  *  folder and PERP_DIVIDEND_ALSO_DATA_DIRS (Tokyo's verifier). Entries without a finite amount >= 0 and a reason are
  *  ignored. */
-export function dividendOverrides(pool, dataDir) {
-  let m = null; try { m = JSON.parse(fs.readFileSync(path.join(poolDir(pool, dataDir), "dividends.json"), "utf8")); } catch { return {}; }
-  return Object.fromEntries(Object.entries(m && typeof m === "object" ? m : {}).filter(([d, o]) => /^\d{4}-\d{2}-\d{2}$/.test(d) && typeof o?.amount === "number" && Number.isFinite(o.amount) && o.amount >= 0 && typeof o?.reason === "string" && o.reason.trim()));
-}
-function writeDividendOverride(pool, dataDir, date, o) {
-  const f = path.join(poolDir(pool, dataDir), "dividends.json");
-  let m = {}; try { m = JSON.parse(fs.readFileSync(f, "utf8")) ?? {}; } catch {}
-  m[date] = o;
-  writeAtomic(f, JSON.stringify(m));
-  return f;
-}
-/** The admin's dividend override from the environment: PERP_DIVIDEND (dollars a share, 0 = none) and
- *  PERP_DIVIDEND_REASON (required: it goes into the evidence). null when PERP_DIVIDEND is unset; throws on a bad one. */
-export function dividendOverrideFromEnv(env = process.env) {
-  if (env.PERP_DIVIDEND == null || env.PERP_DIVIDEND === "") return null;
-  if (!/^\d+(\.\d{1,6})?$/.test(env.PERP_DIVIDEND)) throw new Error(`PERP_DIVIDEND=${env.PERP_DIVIDEND} is not an amount in dollars (e.g. 0.25)`);
-  const reason = String(env.PERP_DIVIDEND_REASON ?? "").trim();
-  if (reason.length < 8) throw new Error("PERP_DIVIDEND needs PERP_DIVIDEND_REASON: why this amount (it is published in the evidence)");
-  return { amount: Number(env.PERP_DIVIDEND), reason: reason.slice(0, 300) };
-}
+export const dividendOverrides = (pool, dataDir) => dividendOverridesIn(poolDir(pool, dataDir));
+const writeDividendOverride = (pool, dataDir, date, o) => writeDividendOverrideIn(poolDir(pool, dataDir), date, o);
+/** The admin's dividend override from the environment (PERP_DIVIDEND, PERP_DIVIDEND_REASON): total-return.mjs. */
+export { dividendOverrideFromEnv };
 
 /** A day the operator could legitimately have scheduled: an NYSE session after the last settled one, its cutoff that
  *  session's close. Anything else can never be right, whatever the sources say (audit 11-22 F002). */
