@@ -25,7 +25,7 @@ test.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 const chain = await import("./chain.mjs");
 const { realSources: src } = await import("./sources.mjs");
 const { nyToUnix } = await import("../prices.mjs");
-const { scheduleProblems, scheduleAhead, settledContext, holdAlerts, chainInputs } = await import("./perp.mjs");
+const { scheduleProblems, scheduleAhead, settledContext, holdAlerts, chainInputs, overrideDate } = await import("./perp.mjs");
 const { State } = chain;
 
 const now = Math.floor(Date.parse("2026-12-01T15:00:00Z") / 1000);   // Tue 10:00 in New York
@@ -144,15 +144,15 @@ test("chainInputs: the last value and day, the skipped days, the closes this hos
   fs.writeFileSync(path.join(dir, "evidence-3.json"), JSON.stringify({ date: "2026-12-03", close: 739.18, multiplier: "1.007474126658766", sessions: [{ date: "2026-12-03", close: 739.18 }] }));
   fs.writeFileSync(path.join(dir, "evidence-4.json"), JSON.stringify({ kind: "rescue", date: "2026-12-04", value: "1" }));   // a rescue has no close
   fs.writeFileSync(path.join(dir, "closes.json"), JSON.stringify({ "2026-12-02": 738.86 }));
-  fs.writeFileSync(path.join(dir, "dividends.json"), JSON.stringify({ "2026-12-19": { amount: 1.95, reason: "SPY Q4, the issuer's notice", at: "x" }, "2026-12-20": { amount: 1 } }));
+  fs.writeFileSync(path.join(dir, "dividends.json"), JSON.stringify({ "2026-12-18": { amount: 1.95, reason: "SPY Q4, the issuer's notice", at: "x" }, "2026-12-21": { amount: 1 } }));
   const ctx = { lastDate: "2026-12-03", skipped: ["2026-12-05"] };
   const got = chainInputs(pool, { lastValue: 74_470_472_494n }, ctx, root);
-  assert.deepEqual(got, { lastValue: 74_470_472_494n, lastDate: "2026-12-03", closedSessions: ["2026-12-05"], knownCloses: { "2026-12-03": 739.18, "2026-12-02": 738.86 }, dividendOverrides: { "2026-12-19": { amount: 1.95, reason: "SPY Q4, the issuer's notice", at: "x" } } });
+  assert.deepEqual(got, { lastValue: 74_470_472_494n, lastDate: "2026-12-03", closedSessions: ["2026-12-05", "2026-12-03"], knownCloses: { "2026-12-03": 739.18, "2026-12-02": 738.86 }, dividendOverrides: { "2026-12-18": { amount: 1.95, reason: "SPY Q4, the issuer's notice", at: "x" } } });
 });
 
 test("holdAlerts: a dividend only a human can settle names the admin's dividend override, not a skip", () => {
   const H = 3600, cutoff = 1_000_000, next = cutoff + 24 * H;
-  const at = (now) => holdAlerts({ label: "sol-SPY", symbol: "SPY", chainTitle: "Perp t SPY", day: 9, date: "2026-12-19", reason: "Yahoo's SPY dividend going ex on 2026-12-19 is $1.95; no second source agrees", alert: true, dispute: true, cutoff, next, now, holdAlertSecs: 8 * H });
+  const at = (now) => holdAlerts({ label: "sol-SPY", symbol: "SPY", chainTitle: "Perp t SPY", day: 9, date: "2026-12-18", reason: "Yahoo's SPY dividend going ex on 2026-12-18 is $1.95; no second source agrees", alert: true, dispute: true, cutoff, next, now, holdAlertSecs: 8 * H });
   const a = at(cutoff + H);
   assert.equal(a.length, 1);
   assert.match(a[0].body, /PERP_DIVIDEND=<amount> PERP_DIVIDEND_REASON="<why>" \/root\/stocklana\/solana-perp-admin-propose\.sh SPY 9/);
@@ -161,4 +161,21 @@ test("holdAlerts: a dividend only a human can settle names the admin's dividend 
   const stuck = at(next + 60);
   assert.deepEqual(stuck.map((x) => x.key), ["perp-stuck-sol-SPY-9"]);
   assert.match(stuck[0].body, /PERP_DIVIDEND=<amount>/);
+});
+
+// audit 2026-12-04 L1: a disputed dividend going ex on a skipped day inside the move is overridden for THAT date
+test("overrideDate: PERP_DIVIDEND_DATE names a date inside the move (after the last settled one, up to the day); else the day", () => {
+  assert.equal(overrideDate({}, "2026-12-21", "2026-12-17"), "2026-12-21");
+  assert.equal(overrideDate({ PERP_DIVIDEND_DATE: "2026-12-18" }, "2026-12-21", "2026-12-17"), "2026-12-18");
+  assert.equal(overrideDate({ PERP_DIVIDEND_DATE: "2026-12-21" }, "2026-12-21", "2026-12-17"), "2026-12-21");
+  assert.throws(() => overrideDate({ PERP_DIVIDEND_DATE: "2026-12-17" }, "2026-12-21", "2026-12-17"), /not inside this day's move/);
+  assert.throws(() => overrideDate({ PERP_DIVIDEND_DATE: "2026-12-22" }, "2026-12-21", "2026-12-17"), /not inside this day's move/);
+  assert.throws(() => overrideDate({ PERP_DIVIDEND_DATE: "18/12/2026" }, "2026-12-21", "2026-12-17"), /not a date/);
+});
+
+test("holdAlerts: a dispute over a skipped day's dividend names that date in the override command", () => {
+  const cutoff = 1_000_000, a = holdAlerts({ label: "sol-SPY", symbol: "SPY", chainTitle: "t", day: 10, date: "2026-12-21", reason: "Yahoo's SPY dividend going ex on 2026-12-18 is $1.95; no second source agrees", alert: true, dispute: true, disputeDate: "2026-12-18", cutoff, next: cutoff + 86400, now: cutoff + 3600, holdAlertSecs: 8 * 3600 });
+  assert.match(a[0].body, /PERP_DIVIDEND=<amount> PERP_DIVIDEND_REASON="<why>" PERP_DIVIDEND_DATE=2026-12-18 \/root\/stocklana\/solana-perp-admin-propose\.sh SPY 10/);
+  const own = holdAlerts({ label: "sol-SPY", symbol: "SPY", chainTitle: "t", day: 10, date: "2026-12-18", reason: "r", alert: true, dispute: true, disputeDate: "2026-12-18", cutoff, next: cutoff + 86400, now: cutoff + 3600, holdAlertSecs: 8 * 3600 });
+  assert.doesNotMatch(own[0].body, /PERP_DIVIDEND_DATE/);
 });

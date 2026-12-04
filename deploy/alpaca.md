@@ -21,7 +21,11 @@ length.
   total-return chain, server/total-return.mjs)** — `confirmDividends`, every day, "none"
   included. Yahoo posts an ex-dividend event only in its end-of-day rebuild (~5–6 h after the bell), so before that
   its "no dividend" says nothing. The other two sources: Alpaca's corporate actions (13 months back, so a payer always
-  has entries) and Nasdaq's dividend history (both list declared dividends weeks ahead).
+  has entries) and Nasdaq's dividend history (both list declared dividends weeks ahead). Nasdaq keeps that history only
+  for symbols it lists: for SPY (NYSE Arca) it answers "Dividend History for Non-Nasdaq symbols is not available", which
+  is no answer, never a "none" (fix review 2026-12-04 H1; only its "never provided a dividend" wording — TSLA — is). So
+  a SPY day's "none" is Alpaca's plus Yahoo's after its end-of-day update (bell + `YAHOO_REBUILD_SECS`, 7 h): the
+  Solana pool proposes about 7 h after the bell and settles before the next open. NVDA, TSLA and META are unchanged.
   * Yahoo lists an amount: Alpaca on the same amount confirms it; otherwise Nasdaq decides (two of three, Yahoo one of
     them). Nobody else on Yahoo's amount: held for a human (alert, with the override command).
   * Yahoo lists none: if Alpaca or Nasdaq lists one (an Alpaca entry without a usable rate counts), the day waits for
@@ -248,7 +252,7 @@ and asks for the same dividend. The wrapper runs from `/root/stocklana/repo`, so
 Solana, the same with its wrapper (it runs the reviewed copy in `/root/stocklana/verify-app`):
 
 ```bash
-PERP_DIVIDEND=1.95 PERP_DIVIDEND_REASON="SPY declared \$1.95, ex 2026-12-19 (ssga.com)" /root/stocklana/solana-perp-admin-propose.sh SPY 15
+PERP_DIVIDEND=1.95 PERP_DIVIDEND_REASON="SPY declared \$1.95, ex 2026-12-18 (ssga.com)" /root/stocklana/solana-perp-admin-propose.sh SPY 15
 ```
 
 `solana-perp-admin-propose.sh` needs one line for Tokyo's verifier to see the override (not in the repo; add it after

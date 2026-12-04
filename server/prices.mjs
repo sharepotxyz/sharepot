@@ -284,7 +284,11 @@ export async function nasdaqDividend(symbol, date) {
     const { json, raw } = await getJson(url, NASDAQ_HEADERS);
     if (!json?.data) continue;
     nasdaqClass.set(symbol, ac);
-    const all = json.data.dividends?.rows ?? [];
+    // rows: null is "no history" only with Nasdaq's never-paid wording (TSLA); anything else (SPY: "Dividend History for
+    // Non-Nasdaq symbols is not available") is no answer, never a "none"
+    const rows0 = json.data.dividends?.rows;
+    if (rows0 == null && !/never provided a dividend/i.test(String(json.message ?? ""))) throw new Error(`nasdaq: no dividend history for ${symbol} (${String(json.message ?? "no rows").slice(0, 60)})`);
+    const all = rows0 ?? [];
     if (!Array.isArray(all)) throw new Error(`nasdaq: an unreadable dividend history for ${symbol}`);
     const rows = all.filter((r) => usDate(r?.exOrEffDate) === date && /^cash$/i.test(String(r?.type ?? "")));
     const amount = rows.reduce((a, r) => a + (usd(r.amount) ?? NaN), 0);

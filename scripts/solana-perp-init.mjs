@@ -5,7 +5,8 @@
 //   SOLANA_PERP_NET=devnet CLUSTER_RPC=<url> node scripts/solana-perp-init.mjs seed --treasury-key <key.json> \
 //        --amount <tokens> [--symbol SPY] [--yes]
 // Tiers are fixed: long 3x (c 2), long 2x (c 1), hedge (c 1, short), short 1x (c 2), short 2x (c 3); hedge tier 2.
-// After `init`, put { symbol, tokenSymbol, id, mint, mainnetMint, pool } into server/solana-perps.json.
+// After `init`, put { symbol, tokenSymbol, id, mint, mainnetMint (the real issuer's mint, for reference), pool } into
+// server/solana-perps.json.
 import fs from "node:fs";
 import path from "node:path";
 import anchor from "@coral-xyz/anchor";

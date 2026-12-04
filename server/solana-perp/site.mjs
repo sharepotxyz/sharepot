@@ -242,7 +242,9 @@ function evidenceSummary(S, day) {
   try {
     const d = JSON.parse(fs.readFileSync(f, "utf8")), last = d.sessions?.[d.sessions.length - 1] ?? {};
     return { rule: d.kind === "rescue" ? "rescue" : d.rule ?? (d.multiplier != null ? "close-x-multiplier" : null),
-      sessions: (d.sessions ?? []).map((s) => ({ date: s.date, close: s.close, prevClose: s.prevClose ?? null, prevDate: s.prevDate ?? null, dividend: s.dividend ?? 0, movePpm: s.movePpm ?? null,
+      // over skipped days the dividend added back is every step's (the gap's), as the arithmetic used them (audit 12-04 L4)
+      sessions: (d.sessions ?? []).map((s) => ({ date: s.date, close: s.close, prevClose: s.prevClose ?? null, prevDate: s.prevDate ?? null,
+        dividend: Array.isArray(s.gapSteps) ? Math.round(s.gapSteps.reduce((a, x) => a + (Number(x?.dividend) || 0), 0) * 10_000) / 10_000 : s.dividend ?? 0, movePpm: s.movePpm ?? null,
         nasdaq: s.crossCheck?.agreed ?? null, nasdaqClose: s.crossCheck?.close ?? null, nasdaqNote: s.crossCheck?.note ?? null,
         official: s.official?.rule ?? null, alpacaClose: s.official?.alpaca?.close ?? null, gapSteps: Array.isArray(s.gapSteps) ? s.gapSteps.length : null })),
       close: last.close ?? d.close ?? null, multiplier: d.multiplier ?? null, from: d.from ?? null, lastValue: d.lastValue ?? null, chainlink: null,

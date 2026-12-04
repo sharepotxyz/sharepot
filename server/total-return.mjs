@@ -51,7 +51,10 @@ export async function gapMove(symbol, fromDate, toDate, now, cal, { closedSessio
   const [s] = await cal.sessions(toDate, toDate);
   if (!s) return { ok: false, alert: true, reason: `${toDate} is not a session` };
   const { bars, raw, url, lastTradeTs } = await yahooDaily(symbol, addDays(fromDate, -7), toDate);
-  const i0 = bars.findIndex((b) => b.date === fromDate), i1 = bars.findIndex((b) => b.date === toDate);
+  let i0 = bars.findIndex((b) => b.date === fromDate);
+  // the last settled day never traded (a closure the admin rescued): chain from the bar before it, once Nasdaq agrees (below)
+  if (i0 < 0 && closedSessions?.includes(fromDate)) i0 = bars.findLastIndex((b) => b.date < fromDate);
+  const i1 = bars.findIndex((b) => b.date === toDate);
   if (i0 < 0) return { ok: false, alert: true, reason: `no ${symbol} bar for the last settled close ${fromDate}` };
   if (i1 <= i0) return { ok: false, wait: "yahoo", reason: `no ${symbol} daily close for ${toDate} yet` };
   if (lastTradeTs != null && lastTradeTs < s.close) return { ok: false, reason: `the ${toDate} bar is not final yet` };
@@ -61,7 +64,7 @@ export async function gapMove(symbol, fromDate, toDate, now, cal, { closedSessio
   let closed = null;
   if (closedSessions) {
     const have = new Set(bars.slice(i0, i1 + 1).map((b) => b.date));
-    const missing = (await cal.sessions(addDays(fromDate, 1), addDays(toDate, -1))).map((x) => x.date).filter((d) => !have.has(d));
+    const missing = (await cal.sessions(addDays(bars[i0].date, 1), addDays(toDate, -1))).map((x) => x.date).filter((d) => !have.has(d));
     if (missing.length) {
       const pastGrace = now >= s.close + SECOND_SOURCE_GRACE_SECS;
       const unskipped = missing.filter((d) => !closedSessions.includes(d));
@@ -82,7 +85,7 @@ export async function gapMove(symbol, fromDate, toDate, now, cal, { closedSessio
   const steps = bars.slice(i0 + 1, i1 + 1).map((b, k) => ({ date: b.date, prevClose: r4(bars[i0 + k].close), close: r4(b.close), dividend: r4(b.dividend) }));
   return {
     ok: true,
-    detail: { symbol, source: "yahoo", date: toDate, close: r4(cur.close), prevDate: fromDate, prevClose: r4(bars[i0].close), dividend: r4(cur.dividend), gapSteps: steps, lastTradeTs, crossCheck: o.crossCheck, official: o.official, ...(closed ? { closedSessions: closed } : {}) },
+    detail: { symbol, source: "yahoo", date: toDate, close: r4(cur.close), prevDate: bars[i0].date, prevClose: r4(bars[i0].close), dividend: r4(cur.dividend), gapSteps: steps, lastTradeTs, crossCheck: o.crossCheck, official: o.official, ...(closed ? { closedSessions: closed } : {}) },
     evidence: { source: url, response: raw },
     moreEvidence: o.evidence,
   };
@@ -97,7 +100,7 @@ export async function gapMove(symbol, fromDate, toDate, now, cal, { closedSessio
  * movePpm or gapSteps, crossCheck, official), `dividends`: how each dividend was confirmed, `evidence`: the raw source
  * responses — or a hold { ok: false, reason, alert, wait, conflict, dispute }. The caller checks `official` last.
  */
-export async function chainValue(symbol, date, lastValue, lastDate, now, { cal, knownCloses = null, dividendOverrides = {}, maxDividendYield = MAX_DIVIDEND_YIELD, closedSessions = null } = {}) {
+export async function chainValue(symbol, date, lastValue, lastDate, now, { cal, knownCloses = null, dividendOverrides = {}, maxDividendYield = MAX_DIVIDEND_YIELD, closedSessions = null, confirmPrevClose = false } = {}) {
   const evidence = [], details = [], cs = closedSessions ?? [];
   let value, steps = null, single = null;
   if (lastValue === 0n || lastDate === null) {
@@ -128,13 +131,28 @@ export async function chainValue(symbol, date, lastValue, lastDate, now, { cal, 
   // only the close is checked against Alpaca and Nasdaq. The previous close must be the one this host recorded when that
   // day settled — Yahoo rewriting it (a split, a data error) waits for a human; a dividend over the cap waits too, and
   // every dividend, "none" included, needs confirming (confirmDividends; the NVDA 2026-12-02 incident).
-  const prev = details[0];
-  if (knownCloses && lastDate && knownCloses[lastDate] != null && prev?.prevClose != null && Math.abs(prev.prevClose - knownCloses[lastDate]) > 0.005) {
-    // Yahoo restates every earlier close on the new share basis from a split's day on: the split it reports for this
-    // session explains the difference exactly (10:1 → the old close is a tenth), and then the day goes ahead
-    const m = String(prev.split ?? "").match(/^(\d+(?:\.\d+)?)[:/](\d+(?:\.\d+)?)$/), ratio = m ? Number(m[1]) / Number(m[2]) : NaN;
-    const bySplit = Number.isFinite(ratio) && ratio > 0 && Math.abs(prev.prevClose * ratio - knownCloses[lastDate]) <= 0.005 * Math.max(1, ratio);
-    if (!bySplit) return { ok: false, alert: true, reason: `Yahoo now gives ${prev.prevClose} for the ${lastDate} close, but ${knownCloses[lastDate]} was recorded when that day settled, and no split on ${date} explains it: holding until Yahoo agrees again (a human who has checked the right close can write it into closes.json in this pool's data folder on both hosts)` };
+  // `from`: the session whose close the move starts from — the last settled one, or (Solana) the bar before it when it
+  // never traded (a closure the admin rescued: gapMove, closeMove with `closedSessions`)
+  const prev = details[0], from = prev?.prevDate ?? lastDate;
+  // Yahoo restates every earlier close on the new share basis from a split's day on: the split it reports for this
+  // session explains a difference exactly (10:1 → the old close is a tenth)
+  const sm = String(prev?.split ?? "").match(/^(\d+(?:\.\d+)?)[:/](\d+(?:\.\d+)?)$/), ratio = sm ? Number(sm[1]) / Number(sm[2]) : NaN;
+  if (knownCloses && lastDate && knownCloses[from] != null && prev?.prevClose != null && Math.abs(prev.prevClose - knownCloses[from]) > 0.005) {
+    const bySplit = Number.isFinite(ratio) && ratio > 0 && Math.abs(prev.prevClose * ratio - knownCloses[from]) <= 0.005 * Math.max(1, ratio);
+    if (!bySplit) return { ok: false, alert: true, reason: `Yahoo now gives ${prev.prevClose} for the ${from} close, but ${knownCloses[from]} was recorded when that day settled, and no split on ${date} explains it: holding until Yahoo agrees again (a human who has checked the right close can write it into closes.json in this pool's data folder on both hosts)` };
+  }
+  // `confirmPrevClose` (Solana): a close this host has no record of — a day the admin rescued (settled at once, never
+  // proposed with its close nor verified), the verifier's first day, a lost data folder — must be official itself
+  // before a value is chained from it: the same rule as any close (officialClose: Yahoo on one cent with Alpaca's SIP
+  // close, Nasdaq a third check), on Yahoo's close as it stood that day (a split on `date` restated it: undone first).
+  // Nasdaq on another cent is a conflict: a verifier rejects a proposal chained from that close.
+  if (confirmPrevClose && lastDate && from && prev?.prevClose != null && knownCloses?.[from] == null) {
+    let nd; try { nd = { value: await nasdaqClose(symbol, from) }; } catch (e) { nd = { error: e }; }
+    const asThen = Number.isFinite(ratio) && ratio > 0 ? prev.prevClose * ratio : prev.prevClose;
+    const o = await officialClose(symbol, from, asThen, now, nd);
+    if (!o.ok) return { ok: false, reason: `the ${from} close the move starts from (${r4(asThen)}) has no record on this host and is not confirmed: ${o.reason}`, alert: !!o.alert, wait: o.wait ?? null, conflict: !!o.conflict, dispute: false };
+    details[0] = { ...details[0], prevOfficial: o.official, prevCrossCheck: o.crossCheck };
+    evidence.push(...o.evidence);
   }
   // The dividend each session of the move adds back: Yahoo's once confirmed, or a human's where an override stands
   const divs = steps ? await confirmDividends(symbol, steps, { now, overrides: dividendOverrides }) : { ok: true, checks: [], evidence: [], amounts: {} };
@@ -185,6 +203,15 @@ export function recordCloseIn(dir, date, doc) {
   let m = {}; try { m = JSON.parse(fs.readFileSync(f, "utf8")); } catch {}
   m[date] = last.close;
   writeAtomic(f, JSON.stringify(Object.fromEntries(Object.keys(m).sort().slice(-90).map((k) => [k, m[k]]))));
+}
+/** Drops `date` from closes.json in `dir` (a verifier that rejects a proposal it once matched must not keep its close
+ *  as the record a later value is chained from: audit 2026-12-04 M2). */
+export function forgetCloseIn(dir, date) {
+  const f = path.join(dir, "closes.json");
+  let m; try { m = JSON.parse(fs.readFileSync(f, "utf8")); } catch { return; }
+  if (!m || typeof m !== "object" || !(date in m)) return;
+  delete m[date];
+  writeAtomic(f, JSON.stringify(m));
 }
 /** A human's dividend decisions for a pool: dividends.json in `dir`, { "<date>": { amount, reason, at } }, read by the
  *  job, the verifier and the admin alike (chainValue uses them instead of the sources for that day and says so in the

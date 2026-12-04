@@ -22,7 +22,8 @@
 // sources cannot settle (they disagree, or Yahoo never posts it) holds the day for a human: the same command with
 // PERP_DIVIDEND=<dollars> PERP_DIVIDEND_REASON="<why>" proposes it with that dividend (the admin's dividend override,
 // as on Base: written into dividends.json in its data folder and in PERP_DIVIDEND_ALSO_DATA_DIRS — the verifier's — and
-// into the evidence; the move must stay within the daily cap).
+// into the evidence; the move must stay within the daily cap); PERP_DIVIDEND_DATE=<date> when the disputed dividend
+// goes ex on a skipped day the move spans (the held Telegram names it).
 // A day that cannot be priced must be skipped before the next day's cutoff (the contract refuses later); past that,
 // `PERP_SYMBOL=SPY PERP_ADMIN_KEY_FILE=<admin key> perp.mjs admin-rescue <day>` (by hand, Tokyo: the wrapper
 // /root/stocklana/solana-perp-admin-propose.sh rescue SPY <day>) carries the last settled value over and settles at once;
@@ -34,7 +35,7 @@
 //   env: SOLANA_PERP_NET (devnet), CLUSTER_RPC, SOLANA_PERP_OPERATOR_KEY_FILE (the operator key), DATA_DIR,
 //        PERP_SYMBOL, PERP_AHEAD_DAYS (14), PERP_PROPOSE_DELAY_SECS (1800), PERP_HOLD_ALERT_SECS (8 h),
 //        PERP_MAX_DIVIDEND_PCT (2: a dividend above it waits for a human), PERP_DIVIDEND + PERP_DIVIDEND_REASON +
-//        PERP_DIVIDEND_ALSO_DATA_DIRS (admin-propose only: the dividend override),
+//        PERP_DIVIDEND_ALSO_DATA_DIRS, PERP_DIVIDEND_DATE (admin-propose only: the dividend override),
 //        PERP_RUN_DEADLINE_SECS (480; the crontab's `timeout` is a minute longer),
 //        SECOND_SOURCE_GRACE_SECS (prices.mjs; the crontab sets 6 h), ALPACA_ENV_FILE (the Alpaca paper data key's file:
 //        without it the close waits for Nasdaq, the rule before Alpaca), SOLANA_PERP_FAKE_FILE (localnet only: fake sessions and closes, see sources.mjs)
@@ -43,7 +44,7 @@ import path from "node:path";
 import { CHAIN_KEY, POOLS, State, chainNow, dataDir, ix, keypairFrom, readDay, readDays, readPool, selectedPools, send } from "./chain.mjs";
 import { sourcesFor } from "./sources.mjs";
 import { evidenceBytes, overCap, valueFor } from "./value.mjs";
-import { knownClosesIn, recordCloseIn, dividendOverridesIn, writeDividendOverrideIn, dividendOverrideFromEnv } from "../total-return.mjs";
+import { knownClosesIn, recordCloseIn, forgetCloseIn, dividendOverridesIn, writeDividendOverrideIn, dividendOverrideFromEnv } from "../total-return.mjs";
 import { guardProcess, firstLine } from "../retry.mjs";
 import { assertPaperKey } from "../prices.mjs";
 import { verifyAction } from "../perp-verify.mjs";
@@ -96,7 +97,8 @@ export async function realSession(src, date, cutoff, lastDate) {
  *  data folder. `ctx` = settledContext(). */
 export const chainInputs = (pool, st, ctx, dataRoot) => {
   const dir = dataDir(pool, dataRoot);
-  return { lastValue: st.lastValue, lastDate: ctx.lastDate, closedSessions: ctx.skipped, knownCloses: knownClosesIn(dir), dividendOverrides: dividendOverridesIn(dir) };
+  // the last settled day too: if it never traded (a rescued closure), the next move starts from the bar before it
+  return { lastValue: st.lastValue, lastDate: ctx.lastDate, closedSessions: ctx.lastDate ? [...ctx.skipped, ctx.lastDate] : ctx.skipped, knownCloses: knownClosesIn(dir), dividendOverrides: dividendOverridesIn(dir) };
 };
 
 /** Consecutive failed ticks of one pool in one mode: after FAIL_ALERT_SECS in a row one Telegram every 6 h. */
@@ -194,13 +196,14 @@ export async function scheduleAhead(pool, operator, st, now, src, days = null) {
  *  HOLD_ALERT_SECS, or at once for an alert-worthy reason) now names the skip deadline — the contract refuses to skip a
  *  day once the next day's cutoff has passed — and what to run before and after it; a second one comes in the last 4 h
  *  before that deadline; past it, a third says the pool is stuck until the admin rescues the day. */
-export function holdAlerts({ label, symbol, chainTitle, day, date, reason, alert, dispute = false, cutoff, next, now, holdAlertSecs = HOLD_ALERT_SECS }) {
+export function holdAlerts({ label, symbol, chainTitle, day, date, reason, alert, dispute = false, disputeDate = null, cutoff, next, now, holdAlertSecs = HOLD_ALERT_SECS }) {
   const out = [];
   const skipCmd = `PERP_SYMBOL=${symbol} node server/solana-perp/perp.mjs skip ${day}(或東京:/root/stocklana/solana-perp-admin-propose.sh skip ${symbol} ${day})`;
   const rescueCmd = `/root/stocklana/solana-perp-admin-propose.sh rescue ${symbol} ${day}`;
   // a dividend only a human can settle (`dispute`): the admin's dividend override, not a skip (the next day would span
   // this one and ask for the same dividend)
-  const overrideCmd = `PERP_DIVIDEND=<amount> PERP_DIVIDEND_REASON="<why>" /root/stocklana/solana-perp-admin-propose.sh ${symbol} ${day}`;
+  // the disputed dividend may go ex on a skipped day the move spans, not on this day's own date (audit 2026-12-04 L1)
+  const overrideCmd = `PERP_DIVIDEND=<amount> PERP_DIVIDEND_REASON="<why>" ${disputeDate && disputeDate !== date ? `PERP_DIVIDEND_DATE=${disputeDate} ` : ""}/root/stocklana/solana-perp-admin-propose.sh ${symbol} ${day}`;
   const fix = dispute ? `\n這天的股利只能由人決定。查清楚正確金額後在東京跑:${overrideCmd}(金額和理由寫進證據、東京核對器也照用;不能超過每日上限)。跳過沒用:下一天會跨過這天,一樣要這筆股利。` : "";
   const deadline = next == null ? `${fix}\n後面沒有排好的日子:先排程,才能跳過這天。`
     : now < next ? (dispute ? `${fix}\n期限:${iso(next)}(下一個收盤;之後合約拒絕跳過,後面所有進場、出場都等這天)。` : `\n跳過期限:${iso(next)}(下一個收盤;合約之後拒絕跳過)。休市或價格確定拿不到就在期限前跳過:${skipCmd}\n過了期限只能由管理員救援(沿用上次結算值、立即結算):${rescueCmd}`)
@@ -232,7 +235,7 @@ export async function advance(pool, operator, st, now, dataRoot, src) {
     catch (err) { r = { ok: false, reason: `the price sources failed: ${noUrl(err)}` }; }
     if (!r.ok) {
       const nx = day + 1 <= st.lastScheduled ? await readDay(pool, day + 1) : null;
-      for (const a of holdAlerts({ label: pool.label, symbol: pool.symbol, chainTitle: title(pool), day, date, reason: r.reason, alert: r.alert, dispute: r.dispute, cutoff: e.cutoff, next: nx?.cutoff ?? null, now })) notify(a.title, a.body, a.key, a.minutes);
+      for (const a of holdAlerts({ label: pool.label, symbol: pool.symbol, chainTitle: title(pool), day, date, reason: r.reason, alert: r.alert, dispute: r.dispute, disputeDate: r.disputeDate, cutoff: e.cutoff, next: nx?.cutoff ?? null, now })) notify(a.title, a.body, a.key, a.minutes);
       return `day ${day} (${date}) held: ${r.reason}`;
     }
     const mv = overCap(st.lastValue, r.value, st.maxMoveBps);
@@ -281,6 +284,8 @@ async function verifyProposal(pool, dataRoot, src, st, now) {
   const key = `perp-verify-${pool.label}-${day}`, keyFile = process.env.PERP_GUARDIAN_KEY_FILE;
   const reject = async (why) => {
     let sig;
+    // a close this host recorded when the proposal matched must not stay the record a later value chains from (M2)
+    forgetCloseIn(dataDir(pool, dataRoot), date);
     try { const g = keypairFrom(keyFile); sig = await send([await ix.reject(pool, day, g.publicKey)], [g]); }
     catch (err) {
       notify(`${title(pool)}: day ${day} (${date}) could NOT be rejected`, `${why}; the reject failed: ${noUrl(err)}. Reject it by hand before ${deadline}.`, `perp-rejectfail-${pool.label}-${day}`, 30);
@@ -303,6 +308,7 @@ async function verifyProposal(pool, dataRoot, src, st, now) {
   const act = verifyAction({ r, proposed: e.value, matched, now, windowEnd: e.proposedAt + st.disputeWindowSecs, canReject: !!keyFile, rejectUnverifiedSecs: REJECT_UNVERIFIED_SECS });
   if (act.act === "reject") return reject(`proposed ${Number(e.value) / 1e8}: ${act.why}`);
   if (act.act === "wrong") {
+    forgetCloseIn(dataDir(pool, dataRoot), date);
     notify(`${title(pool)}: day ${day} (${date}) WRONG — reject it`, `proposed ${e.value}: ${act.why}; reject before ${deadline}`, key, 30);
     return `day ${day} WRONG: ${act.why}`;
   }
@@ -314,6 +320,16 @@ async function verifyProposal(pool, dataRoot, src, st, now) {
   recordCloseIn(dataDir(pool, dataRoot), date, r.doc);   // the next day's previous close is checked against it
   writeAtomic(verifiedFile(pool, dataRoot), JSON.stringify({ day, proposedAt: e.proposedAt, value: e.value.toString(), at: new Date().toISOString() }));
   return `day ${day} (${date}) verified ${Number(e.value) / 1e8}`;
+}
+
+/** The date a dividend override is for: PERP_DIVIDEND_DATE when set (a dividend going ex on a skipped day the move to
+ *  `date` spans: after the last settled `lastDate`, up to `date`), else `date` itself. Throws on anything else. */
+export function overrideDate(env, date, lastDate) {
+  const d = String(env.PERP_DIVIDEND_DATE ?? "").trim();
+  if (!d) return date;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(d)) throw new Error(`PERP_DIVIDEND_DATE=${d} is not a date (YYYY-MM-DD)`);
+  if (d > date || (lastDate && d <= lastDate)) throw new Error(`PERP_DIVIDEND_DATE=${d} is not inside this day's move (after ${lastDate ?? "the start"}, up to ${date})`);
+  return d;
 }
 
 /** By hand, with the admin key: proposes a day the operator cannot because its move is past the daily cap, recomputed
@@ -332,18 +348,19 @@ async function adminPropose(pool, day, dataRoot, src) {
   if (e?.state !== State.Scheduled) throw new Error(`day ${day} is not waiting for a proposal (state ${e?.state})`);
   const date = src.dateOf(e.cutoff);
   if (now < e.cutoff + PROPOSE_DELAY) throw new Error(`day ${day} (${date}): too soon after the bell`);
-  const ov = dividendOverrideFromEnv();
-  const inputs = chainInputs(pool, st, await settledContext(pool, st, src), dataRoot);
-  inputs.knownCloses = null;   // this host proposes only by hand: it has no record of its own to check against
-  if (ov) inputs.dividendOverrides = { ...inputs.dividendOverrides, [date]: { ...ov, at: new Date().toISOString() } };
+  const ov = dividendOverrideFromEnv(), ctx = await settledContext(pool, st, src);
+  const odate = ov ? overrideDate(process.env, date, ctx.lastDate) : date;
+  const inputs = chainInputs(pool, st, ctx, dataRoot);
+  inputs.knownCloses = null;   // no record of its own here: the close the move starts from is confirmed instead (M2)
+  if (ov) inputs.dividendOverrides = { ...inputs.dividendOverrides, [odate]: { ...ov, at: new Date().toISOString() } };
   const r = await valueFor(pool, date, e.cutoff, now, src, inputs);
   if (!r.ok) throw new Error(`day ${day} (${date}) has no value on this host: ${r.reason}`);
   const mv = overCap(st.lastValue, r.value, st.maxMoveBps);
   if (ov) {
-    if (!r.doc.dividends?.some((d) => d.date === date && d.source === "human")) throw new Error(`day ${day} (${date}): the dividend override was not used (the day's move does not span ${date})`);
+    if (!r.doc.dividends?.some((d) => d.date === odate && d.source === "human")) throw new Error(`day ${day} (${date}): the dividend override was not used (the day's move does not span ${odate})`);
     if (mv !== null) throw new Error(`day ${day} (${date}): with the dividend override the move is ${pct(mv)}, past the ${st.maxMoveBps / 100} % daily cap: the override does not lift the cap`);
     const dirs = [dataRoot, ...String(process.env.PERP_DIVIDEND_ALSO_DATA_DIRS ?? "").split(",").map((d) => d.trim()).filter(Boolean)];
-    for (const d of dirs) log(pool, `dividend override for ${date} ($${ov.amount}) written to ${writeDividendOverrideIn(dataDir(pool, d), date, inputs.dividendOverrides[date])}`);
+    for (const d of dirs) log(pool, `dividend override for ${odate} ($${ov.amount}) written to ${writeDividendOverrideIn(dataDir(pool, d), odate, inputs.dividendOverrides[odate])}`);
   } else if (mv === null) throw new Error(`day ${day} (${date}) moved within the operator's ${st.maxMoveBps / 100} % cap: the VPS job proposes it, not the admin (a dividend the sources cannot settle: PERP_DIVIDEND + PERP_DIVIDEND_REASON)`);
   const { text, hash } = evidenceBytes(r.doc), file = path.join(dataDir(pool, dataRoot), `evidence-${day}.json`);
   writeAtomic(file, text);

@@ -115,7 +115,8 @@ function fakeSources(file) {
       const path = dates.filter((d) => d > from && d <= date);
       const steps = path.map((d, k) => ({ date: d, prevClose: closes[k ? path[k - 1] : from], close: closes[d], dividend: div(d) }));
       const value = steps.reduce(gapStep, lastValue), s = steps[steps.length - 1];
-      return { ok: true, value, details: [{ symbol, source: "fake", date, close, prevDate: from, prevClose: steps[0].prevClose, dividend: s.dividend, ...(steps.length > 1 ? { gapSteps: steps } : {}), crossCheck, official }],
+      // always as gapSteps: the fake uses the gap arithmetic even for one session, and the evidence's formula says so
+      return { ok: true, value, details: [{ symbol, source: "fake", date, close, prevDate: from, prevClose: steps[0].prevClose, dividend: s.dividend, gapSteps: steps, crossCheck, official }],
         dividends: steps.map((x) => ({ date: x.date, source: dividendOverrides[x.date] ? "human" : "fake", amount: x.dividend, agreed: true })), evidence };
     },
     // the vault desk's live price at chain time `now`: during session i the price is the last close (session i − 1)
