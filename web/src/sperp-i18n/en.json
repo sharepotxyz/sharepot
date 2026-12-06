@@ -16,6 +16,7 @@
  "wait.noPrice": "Closed; waiting for the closing price to go on-chain: it is sent once a second source matches Yahoo's close to the cent and two sources agree on the day's dividend (or that there is none). Yahoo confirms that only in its end-of-day update, so this is usually about 7 hours after the bell; the value then settles 6 hours later, before the next open.",
  "foot": "Devnet build for a Solana hackathon: tokens have no value, not investment advice.",
  "foot.base": "SharePot Perp on Base",
+ "foot.affil": "Not affiliated with or endorsed by the Solana Foundation, xStocks or any company whose stock is referenced; stock tokens give no shareholder rights.",
  "foot.issuer": "<b>Issuer controls.</b> The issuer can pause or freeze the token, this pool included. Not offered to US persons.",
  "h.waitingNote": "The bell has rung; the value goes on-chain once Yahoo's close is final, a second source matches it to the cent and two sources agree on the day's dividend or that there is none (usually about 7 hours after the bell).",
  "h.nasdaqNone": "Nasdaq had not published yet: Alpaca's closing price matched Yahoo's to the cent (both are in the evidence)",

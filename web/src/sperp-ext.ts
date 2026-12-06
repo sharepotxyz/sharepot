@@ -83,6 +83,8 @@ const demoMargin = (st: St) => Math.min(MARGIN, Math.floor((st.pool.demo?.daySec
 const demoIdle = (d: { daySecs: number }, cutoff: number) => cutoff - chainNow() > d.daySecs + 60;
 /** The close an entry or exit fills at, in the order card and the sent messages: on an idle demo day, "this demo day
  *  (about 5 min after its first request)" rather than the idle cutoff it will not reach. Null: the open day's time. */
+/** The order card starts on Hedge: the Solana entry's story is a SPYx holder locking its dollar value. */
+export const defaultTier: string | null = "tier.S1";
 export const closeTime = (st: St) => (st.pool.demo && st.open && demoIdle(st.pool.demo, st.open.cutoff) ? pt("demo.closeAt", { len: demoDay(st.pool.demo) }) : null);
 /** The pool card's next-close tile: on an idle demo day, "On demand" instead of a countdown to the idle cutoff. */
 export const nextCloseTile = (st: St, _now: number) =>
