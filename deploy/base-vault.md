@@ -129,6 +129,27 @@ $1,000 of test USDC in the stable vault and in each stock vault, never withdrawn
 keeps a NAV and a turnover cap; a fall before its exits fill is shared). Done where the seed already has shares or a
 deposit waiting.
 
+### 6a. More of the platform's money in one vault (`seed --top-up`; dry run first)
+
+A vault fills the thin side with V* ≈ half the lead, capped by its room: a stock vault puts at most its stock half into
+Long 2x (1x: its NAV ≈ 2 × what it fills), the stable vault its NAV less a 1 % reserve across all pools. The seed adds
+to ONE vault per call — USDC, and into a stock vault its stock too (the half/half at once, no desk trade before the
+next gap):
+
+```bash
+cd /root/stocklana/repo
+T=(seed --top-up --seed-key $E/base-vault-seed.key)
+EVM_CHAIN=base-sepolia EVM_RPC_FILE=/root/stocklana/secrets/base-sepolia-rpc node scripts/base-vault-init.mjs "${T[@]}" --vault NVDA --usdc 6250 --stock 45           # read it
+EVM_CHAIN=base-sepolia EVM_RPC_FILE=/root/stocklana/secrets/base-sepolia-rpc node scripts/base-vault-init.mjs "${T[@]}" --vault NVDA --usdc 6250 --stock 45 --yes
+# the same for --vault TSLA, --vault META, --vault stable (USDC only)
+```
+
+It prints the close the deposit is priced at (before the user deadline, 15:40 New York: that day's close; in the gap:
+the next one), the deadline, and the vault's NAV and room after that close. A second run before that close sends
+nothing (the seed's deposit already waits for it); one while an earlier deposit is unpriced fails (PendingOtherDay).
+The money is the keeper's to use from the gap after that close has settled (~6 h 40 min after the bell) and the
+vault has priced it (its next run). Like the first seed, its shares are the platform's, labelled as ours on the pages.
+
 ## 6b. The old pools' treasury leaves them (after their users; dry run first)
 
 The retired pools are settled while anyone but their old treasury holds more than dust (`PERP_RETIRED_DUST_RAW`); the

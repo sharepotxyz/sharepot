@@ -42,6 +42,16 @@
 //           vault, never withdrawn (a vault whose members all leave keeps a NAV, and a fall before its exits fill is
 //           shared, as on Solana: fix review R-9). Done where the seed already has shares or a deposit waiting. Needs a
 //           member window (not in a gap).
+//   seed    --top-up --vault stable|SYM --usdc N [--stock T] --seed-key F [--yes]
+//           the platform's seed adds to ONE vault (2026-12-06, proposal 3: room for the vaults to fill the thin side):
+//           N test USDC and, into a stock vault, T stock tokens too (its half/half without a desk trade), minted (public
+//           mints, in mintCap-sized calls), approved and deposited as any member's deposit: priced at the close its
+//           request joins (before the user deadline, 20 min before the bell: that day's close; in the gap: the next
+//           one), usable by the keeper from the gap after that close. Prints that close, the deadline, what the vault
+//           will have after it and the room that gives. Done (nothing sent) while a deposit of the seed's waits for that
+//           same close — a second run never adds twice; FAILED while an earlier one is not priced yet (the contract
+//           refuses a deposit for another close then: PendingOtherDay). The seed's wallet is in perpDemoWallets: the
+//           pages label its shares as the platform's.
 //   env: EVM_CHAIN (base-sepolia), EVM_RPC (or EVM_RPC_FILE), EVM_CHAINS (another chains.json; tests)
 import fs from "node:fs";
 import path from "node:path";
@@ -269,6 +279,67 @@ if (cmd === "setup") {
   say(`${which} vault ${vault}, pool ${sym} ${pool.address}: day ${ls} settled at ${Number(e[3]) / 1e8} (proposed ${new Date(Number(e[2]) * 1000).toISOString()}); the vault's reference ${Number(g.ref) / 1e8} (day ${g.refDay}), acked day ${g.acked}, rejected day ${g.rejected}`);
   await step(`${action === "ack" ? "ackClose: price" : "rejectClose: never price"} day ${ls}'s close in the ${which} vault`, async () => (action === "ack" ? g.acked === ls && g.rejected !== ls : g.rejected === ls),
     () => send(me, vault, abi, action === "ack" ? "ackClose" : "rejectClose", which === "stable" ? [pool.address] : []));
+} else if (cmd === "seed" && args.includes("--top-up")) {
+  // one vault, N more (see the header): the stable vault or a live pool's stock vault
+  const which = String(opt("vault") ?? ""), v = which === "stable" ? vaults[0] : vaults.find((x) => x.kind === "stock" && x.pool.symbol === which.toUpperCase());
+  const usage = `usage: seed --top-up --vault stable|${VAULT_POOLS.map((p) => p.symbol).join("|")} --usdc N [--stock T] --seed-key F [--yes]`;
+  if (!v) { say(`${which ? `no vault "${which}" on ${CHAIN_KEY}` : "--vault is required"}; ${usage}`); process.exit(2); }
+  const stockTok = v.kind === "stock" ? v.pool.token : null;
+  const sDec = stockTok ? Number(await read(stockTok, tokenAbi, "decimals")) : 8;
+  // a plain decimal with at most `dec` decimals → raw units (null when it is not one)
+  const rawOf = (x, dec) => { const m = String(x ?? "").match(/^(\d{1,15})(?:\.(\d+))?$/); if (!m || (m[2] ?? "").length > dec) return null; return BigInt(m[1]) * 10n ** BigInt(dec) + BigInt((m[2] ?? "").padEnd(dec, "0") || "0"); };
+  const usd = rawOf(opt("usdc", "0"), 6), stk = rawOf(opt("stock", "0"), sDec);
+  if (usd == null || stk == null || (usd === 0n && stk === 0n)) { say(`--usdc (whole dollars, up to 6 decimals) and/or --stock (tokens) must be a positive amount; ${usage}`); process.exit(2); }
+  if (stk > 0n && v.kind !== "stock") { say("--stock goes into a stock vault only (the stable vault takes USDC)"); process.exit(2); }
+  const seed = keyOf("seed-key");
+  const fmtU = (raw) => `$${(Number(raw) / 1e6).toLocaleString("en-US", { maximumFractionDigits: 2 })}`, fmtS = (raw) => `${(Number(raw) / 10 ** sDec).toLocaleString("en-US", { maximumFractionDigits: 4 })} ${v.pool?.tokenSymbol ?? ""}`;
+  const what = `${fmtU(usd)}${stk > 0n ? ` + ${fmtS(stk)}` : ""}`;
+  say(`${YES ? "seed top-up" : "dry run (nothing is sent; add --yes)"} on ${CHAIN_KEY}: ${what} from the seed ${seed.address} (the platform's, labelled ours) into the ${v.label} ${v.address}`);
+  // the close it is priced at: the request's key, or the latest open key when that is later (a request joins it)
+  const reqKey = v.kind === "stable" ? await read(STABLE_VAULT, stableVaultAbi, "requestSession") : await read(v.address, stockVaultAbi, "requestDay");
+  const open = await read(v.address, v.abi, "openKeys"), key = open.length && open[open.length - 1] > reqKey ? open[open.length - 1] : reqKey;
+  const pool = v.kind === "stock" ? v.pool : VAULT_POOLS[0];
+  const lead = Number(await read(pool.address, perpAbi, "userLeadSecs"));
+  const cutoff = v.kind === "stable" ? Number(key) : Number((await read(pool.address, perpAbi, "epochs", [key]))[0]);
+  const iso = (t) => new Date(t * 1000).toISOString().slice(0, 16).replace("T", " ") + " UTC";
+  say(`priced at the close of ${iso(cutoff)} (${v.kind === "stable" ? "session" : `${v.pool.symbol} day`} ${key}); a request after ${iso(cutoff - lead)} joins the next close; the keeper can use it from the gap after that close has settled and the vault has priced it`);
+  // what the vault has after it, and the room that gives (stock vault: half its NAV in Long 2x, 1x; stable: its NAV less
+  // the 1 % reserve, across every pool)
+  const [navNow, paused, capUsd, lastNav, pendU] = await Promise.all(["navNow", "paused", "capUsd", "lastNav", "pendingUsdc"].map((f) => read(v.address, v.abi, f)));
+  const value = await read(pool.address, perpAbi, "lastValue");
+  const addUsd = usd + (stk > 0n ? await read(v.address, stockVaultAbi, "usdOf", [stk, value, false]) : 0n), navAfter = navNow + addUsd;
+  if (v.kind === "stock") {
+    // half its NAV in stock, as many tokens at the pool's last close (USD per token = value / valueScale)
+    const scale = await read(v.address, stockVaultAbi, "valueScale"), room = value > 0n ? ((navAfter / 2n) * scale * 10n ** BigInt(sDec)) / (value * 10n ** 6n) : 0n;
+    say(`the vault: NAV ${fmtU(navNow)} now, ≈ ${fmtU(navAfter)} after that close: room for ≈ ${fmtS(room)} in Long 2x (its stock half, 1x) at the last close's ${fmtU((value * 10n ** 6n) / scale)} a token`);
+  } else say(`the vault: NAV ${fmtU(navNow)} now, ≈ ${fmtU(navAfter)} after that close: room for ≈ ${fmtU((navAfter * 99n) / 100n)} of hedges across the pools (its NAV less the 1 % reserve)`);
+  const checks = async () => {
+    if (paused) throw new Error("the vault is paused: it takes no deposit");
+    if (v.kind === "stable" && (await read(STABLE_VAULT, stableVaultAbi, "recoveryPending"))) throw new Error("a removed pool is being recovered: the stable vault takes no deposit until it is (RecoveryPending)");
+    if (capUsd !== 0n && lastNav + pendU + addUsd > capUsd) throw new Error(`over the vault's cap of ${fmtU(capUsd)} (CapReached)`);
+  };
+  await step(`${v.label} ${v.address}: the seed adds ${what} (priced at the close of ${iso(cutoff)})`, async () => {
+    await checks();
+    const m = await read(v.address, v.abi, "member", [seed.address]);
+    if (m.depKey === 0n || (await read(v.address, v.abi, "day", [m.depKey])).priced) return false;
+    if (m.depKey === key) { say(`the seed's deposit of ${fmtU(m.depUsdc)}${m.depStock > 0n ? ` + ${fmtS(m.depStock)}` : ""} already waits for that close: nothing more is sent (run it again after the close to add more)`); return true; }
+    throw new Error(`the seed's deposit for key ${m.depKey} is not priced yet: a deposit for another close is refused until it is (PendingOtherDay); run again after that close`);
+  }, async () => {
+    // the seed's own balances, topped up by the public mints (in mintCap-sized calls), then approved and deposited
+    const mintTo = async (token, need) => {
+      const have = await read(token, tokenAbi, "balanceOf", [seed.address]);
+      if (have >= need) return;
+      const cap = await read(token, tokenAbi, "mintCap").catch(() => 0n);
+      for (let left = need - have; left > 0n;) { const n = cap > 0n && left > cap ? cap : left; await send(seed, token, tokenAbi, "mint", [seed.address, n]); left -= n; }
+    };
+    const approve = async (token, amount) => { if ((await read(token, tokenAbi, "allowance", [seed.address, v.address])) < amount) await send(seed, token, tokenAbi, "approve", [v.address, amount]); };
+    if (usd > 0n) { await mintTo(USDC, usd); await approve(USDC, usd); }
+    if (stk > 0n) { await mintTo(stockTok, stk); await approve(stockTok, stk); }
+    const h = await send(seed, v.address, v.abi, "deposit", [usd, stk]);
+    const m = await read(v.address, v.abi, "member", [seed.address]);
+    say(`the seed's deposit waiting for key ${m.depKey}: ${fmtU(m.depUsdc)}${m.depStock > 0n ? ` + ${fmtS(m.depStock)}` : ""}`);
+    return h;
+  });
 } else if (cmd === "seed") {
   const seed = keyOf("seed-key"), usd = BigInt(opt("usdc", "1000")) * 10n ** 6n;
   say(`${YES ? "seed" : "dry run (nothing is sent; add --yes)"} on ${CHAIN_KEY}: ${usd / 10n ** 6n} test USDC from ${seed.address} into each vault`);
@@ -280,6 +351,6 @@ if (cmd === "setup") {
       return send(seed, v.address, v.abi, "deposit", [usd, 0n]);
     });
   }
-} else { say("usage: base-vault-init.mjs keys|keystore|config|setup|close|seed|retire-treasury … (see the header)"); process.exit(2); }
+} else { say("usage: base-vault-init.mjs keys|keystore|config|setup|close|seed [--top-up]|retire-treasury … (see the header)"); process.exit(2); }
 say(JSON.stringify({ result: failed ? "failed" : sent ? "sent" : would ? "dry-run" : "nothing-to-do", sent, would, failed }));
 process.exit(failed ? 1 : 0);
