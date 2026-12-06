@@ -6,7 +6,7 @@ import path from "node:path";
 import { createRequire } from "node:module";
 
 const REPO = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
-const puppeteer = createRequire(path.join(process.argv[2] ?? "/root/dota", "x.js"))("puppeteer");
+const puppeteer = createRequire(process.argv[2] ? path.join(process.argv[2], "x.js") : (process.env.PUPPETEER_FROM || path.join(process.cwd(), "x.js")))("puppeteer");
 const logo = fs.readFileSync(path.join(REPO, "web/public/favicon.svg"), "utf8");
 const tiers = [["Long 3x", "#34c38f"], ["Long 2x", "#34c38f"], ["Hedge", "#ffd166"], ["Short 1x", "#f2545b"], ["Short 2x", "#f2545b"]];
 const html = `<!doctype html><meta charset="utf-8"><style>

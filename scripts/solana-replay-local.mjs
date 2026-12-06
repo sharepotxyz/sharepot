@@ -204,7 +204,7 @@ async function main() {
   check("alice's activity on the site: her rows are the replay pool's, named by it", act.rows.length > 0 && act.rows.every((r) => r.sym === "REPLAY"), big(act.pools));
   // ---------------------------------------------------------------- the pages: the replay pool as its own, labelled tab
   if (BROWSER) {
-    const puppeteer = createRequire("/root/dota/x.js")("puppeteer");
+    const puppeteer = createRequire(process.env.PUPPETEER_FROM || new URL("../x.js", import.meta.url).pathname)("puppeteer");
     const browser = await puppeteer.launch({ headless: "new", args: ["--no-sandbox"] }), errors = [];
     const open = async (u, until) => {
       const page = await browser.newPage(); await page.setViewport({ width: 1280, height: 900 });
