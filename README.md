@@ -45,6 +45,12 @@ liquidation.
 liquidated either, but they are fixed 3x tokens that track daily-reset leveraged ETFs, with no Hedge that keeps your
 SPYx. (Read 2026-12-06.)
 
+Keeping the SPYx and shorting SPY on Phoenix hedges too, but it needs margin beside the SPYx and the short can be
+liquidated in a rally. An option can put a floor under a stock token ([Roster Finance](https://hackathons.solana.com/hackathons/stocklana/projects/a3436f56-dc4f-4454-9405-533b48823a52),
+the Stocklana winner, sells puts on tokenized stocks), but a put costs a premium up front and expires; Hedge has
+neither, and pays or earns funding only on its matched part. Leverage resets daily, like a 2x or 3x ETF: one
+settlement a day at the close, no intraday price, nothing to liquidate on.
+
 ## Why on Solana
 
 - **SPY is here.** The index fund trades on-chain as SPYx: about 95,900 SPYx (≈ $70M at SPY's 4 December close), 1,157
