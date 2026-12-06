@@ -30,7 +30,7 @@ and it pays the funding (read 2026-12-06). The site shows your matched share bef
 
 Seven wallets are our demo bots (six trade in the pool, one only uses the vaults), labelled as ours on the site and not
 counted as users; the two vaults and the platform's fee account hold positions too. Three other wallets have used it: two
-are test wallets of our own security review (both cancelled their entries), one entered 3 SPYx in Hedge and 1 in Long
+are test wallets of our own security review (labelled as ours on the site too; both cancelled their entries), one entered 3 SPYx in Hedge and 1 in Long
 3x on 2 December.
 
 ## Why not Phoenix or Hyperliquid
