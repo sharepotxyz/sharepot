@@ -29,7 +29,7 @@
 // A close more than the contract's daily cap (maxMoveBps, 50 %) from the last one is beyond the operator key: the job
 // holds the day and sends a Telegram instead of reverting every tick, and nothing in that pool settles until
 // `PERP_SYMBOL=<SYM> PERP_ADMIN_KEY_FILE=<admin key> perp.mjs admin-propose <day>` (by hand, on the host that holds the
-// admin key: /root/stocklana/perp-admin-propose.sh, which also puts the evidence file on the site) recomputes and
+// admin key: its wrapper perp-admin-propose.sh, which also puts the evidence file on the site) recomputes and
 // proposes it. A skip would not help: the next day is compared with the same last settled value.
 //
 //   env: EVM_CHAIN (a chains.json entry with `perps`: [{symbol, pool, token, deployBlock, feed, mainnetToken}]),
@@ -309,7 +309,7 @@ function failStreak(pool, dataDir, mode, err) {
   if (!st?.since) st = { since: now };
   st.last = firstLine(err).replace(/https?:\/\/\S+/g, "<url>");
   writeAtomic(f, JSON.stringify(st));
-  if (now - st.since >= FAIL_ALERT_SECS) notify(`${title(pool)}: ${mode} failing for ${Math.round((now - st.since) / 60)} min`, `${st.last}\n(看 log:VPS ~/logs/perp-base-sepolia.log 或東京 /root/stocklana/logs/verify-cron-perp.log)`, `perp-failing-${mode}-${pool.label}`, 360);
+  if (now - st.since >= FAIL_ALERT_SECS) notify(`${title(pool)}: ${mode} failing for ${Math.round((now - st.since) / 60)} min`, `${st.last}\n(看 log:VPS ~/logs/perp-base-sepolia.log 或東京 logs/verify-cron-perp.log)`, `perp-failing-${mode}-${pool.label}`, 360);
 }
 const title = (pool) => `Perp ${CHAIN_KEY} ${pool.label}`;
 

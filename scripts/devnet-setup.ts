@@ -25,7 +25,8 @@ import * as path from "path";
 import idl from "../idl/sharepot.json";
 import templates from "../server/stock-templates.json";
 
-const SECRETS = process.env.SHAREPOT_SECRETS ?? "/root/stocklana/secrets/devnet";
+const SECRETS = process.env.SHAREPOT_SECRETS ?? "";   // the devnet folder in the secrets folder (scripts/deploy-devnet.sh sets it)
+if (!SECRETS) { console.error("set SHAREPOT_SECRETS: the folder the devnet keys and state.json go to"); process.exit(1); }
 const STATE = path.join(SECRETS, "state.json");
 const SUPPLY_SHARES = 1_000_000n, FAUCET_SHARES = 100_000n;
 const tokens = templates.stocks.flatMap((s) => s.tokens.map((t) => ({ ...t, stock: s })));

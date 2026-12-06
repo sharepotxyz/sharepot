@@ -8,6 +8,7 @@
 //        DATA_DIR, DRY_RUN=1, STOCKS=path
 import fs from "node:fs";
 import path from "node:path";
+import os from "node:os";
 import { createHash } from "node:crypto";
 import anchor from "@coral-xyz/anchor";
 import { PublicKey, SystemProgram } from "@solana/web3.js";
@@ -27,7 +28,7 @@ const tplAll = JSON.parse(fs.readFileSync(process.env.STOCKS ?? new URL("./stock
 const tpl = { ...tplAll, stocks: tplAll.stocks.filter((s) => s.kind !== "day") };
 const preIpo = tplAll.stocks.filter((s) => s.kind === "day");
 const idl = JSON.parse(fs.readFileSync(new URL("../idl/sharepot.json", import.meta.url), "utf8"));
-const state = CLUSTER === "mainnet" ? null : JSON.parse(fs.readFileSync(process.env.STATE ?? "/root/stocklana/secrets/devnet/state.json", "utf8"));
+const state = CLUSTER === "mainnet" ? null : JSON.parse(fs.readFileSync(process.env.STATE ?? path.join(os.homedir(), "secrets", "devnet", "state.json"), "utf8"));
 const mintOf = (t) => new PublicKey(CLUSTER === "mainnet" ? t.mainnetMint : state.mints[t.token]);
 const provider = anchor.AnchorProvider.env(); anchor.setProvider(provider);
 const program = new anchor.Program(idl, provider);

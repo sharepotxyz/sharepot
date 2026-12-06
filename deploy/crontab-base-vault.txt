@@ -3,11 +3,13 @@
 # `vaultkeeper-base` (the Solana keeper runs as `vaultkeeper`: neither can read the other's keys, audit 2026-12-03
 # whitebox-app #1). Install it once the vaults are deployed, chains.json has their addresses and
 # scripts/base-vault-keeper-setup.sh has run (deploy/base-vault.md; without `usdc` + `stableVault` in chains.json the
-# keeper logs "no vaults" and exits 0). The wrapper (scripts/base-vault-keeper-cron.sh, copied to /root/stocklana/ with
-# scripts/solana-vault-publish.py) takes its flock, runs the keeper as `vaultkeeper-base` from /srv/vault-keeper-base/app with an
+# keeper logs "no vaults" and exits 0). The wrapper (scripts/base-vault-keeper-cron.sh, copied to the operator folder with
+# scripts/solana-vault-publish.py) takes its flock, runs the keeper as `vaultkeeper-base` from the app copy in its home with an
 # empty environment, then as root tops the desk up, validates and copies the keeper's public files into the Base site's
-# data dir on the VPS and forwards the keeper's alerts; it logs to /root/stocklana/logs/vault-keeper-base-sepolia.log.
+# data dir on the VPS and forwards the keeper's alerts; it logs to logs/vault-keeper-base-sepolia.log in the operator folder.
+# This host's paths come from the operator's env file (deploy/ops-env.md); cron does not read it, so the line goes in with
+# $SHAREPOT_OPS_DIR written out (deploy/base-vault.md step 7).
 # Every 2 minutes: the gap in which the vaults act is the pools' user lead (20 min) less VAULT_GAP_MARGIN_SECS (2 min).
 # A run stops itself after VAULT_RUN_DEADLINE_SECS=100; `timeout` (125 s, as the keeper user) is the backstop. Failing
 # runs alert after 30 min (every 6 h at most); /api/health on base.sharepot.xyz says when the keeper is stale or failing.
-1-59/2 * * * * /root/stocklana/base-vault-keeper-cron.sh
+1-59/2 * * * * $SHAREPOT_OPS_DIR/base-vault-keeper-cron.sh

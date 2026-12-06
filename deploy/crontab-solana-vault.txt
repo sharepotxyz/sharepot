@@ -3,12 +3,14 @@
 # runs as the unprivileged user `vaultkeeper`, not as root (fix review FR-5). Install it once the vaults are set up and
 # scripts/solana-vault-keeper-setup.sh has run (deploy/solana-vault.md 5b; without `vaultProgramId` + `usdcMint` in
 # server/solana-perps.json the keeper logs "no vaults" and exits 0). The wrapper (scripts/solana-vault-keeper-cron.sh,
-# copied to /root/stocklana/ with scripts/solana-vault-publish.py) takes a flock, runs the keeper as `vaultkeeper` from
-# /srv/vault-keeper/app with an empty environment, then as root validates and copies the keeper's public files into
+# copied to the operator folder with scripts/solana-vault-publish.py) takes a flock, runs the keeper as `vaultkeeper` from
+# the app copy in its home with an empty environment, then as root validates and copies the keeper's public files into
 # the site's data dir on the VPS and forwards the keeper's alerts; it logs to
-# /root/stocklana/logs/vault-keeper-solana-devnet.log itself (trimmed past 20 MB).
+# logs/vault-keeper-solana-devnet.log in the operator folder itself (trimmed past 20 MB).
+# This host's paths come from the operator's env file (deploy/ops-env.md); cron does not read it, so the line goes in with
+# $SHAREPOT_OPS_DIR written out (deploy/solana-vault.md 5b).
 # Every 2 minutes: the gap in which the vaults act is the pool's user lead (20 min) less VAULT_GAP_MARGIN_SECS (2 min),
 # so about nine runs fall inside it. A run stops itself after VAULT_RUN_DEADLINE_SECS=100 (log + Telegram, exit 3,
 # counted as a failure); `timeout` (125 s, as the keeper user) is the backstop. Failing runs alert after 30 min (every
 # 6 h at most); the Tokyo dashboard also turns red when /api/health says the keeper is stale or failing.
-*/2 * * * * /root/stocklana/solana-vault-keeper-cron.sh
+*/2 * * * * $SHAREPOT_OPS_DIR/solana-vault-keeper-cron.sh

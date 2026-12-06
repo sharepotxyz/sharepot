@@ -3,7 +3,7 @@ pragma solidity ^0.8.24;
 
 import "./VaultAudit2.t.sol";
 
-/// The fix review's round 3 (/root/ops/audit/sharepot-base/20261203-1241/fix-review/round3.md): the close guard's
+/// The fix review's round 3 (audit archive sharepot-base/20261203-1241/fix-review/round3.md): the close guard's
 /// rejections. R3-1: a rejection never lapses because the next close is rejected too (the reviewer's PoC: the guardian
 /// rejected fake days 4 and 5 at once, day 4 became the reference and day 6's fake close was traded at as it settled).
 /// R3-2: a rejection of the close that already is the reference gives the reference back to the one before it.

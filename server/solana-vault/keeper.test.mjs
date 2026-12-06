@@ -1,5 +1,5 @@
 // node --test server/solana-vault/keeper.test.mjs — the keeper's run (run.mjs) and entry (keeper.mjs) against the
-// pre-launch audit of 2026-12-02 (/root/ops/audit/sharepot-solana/20261202-2137): stray accounts cannot stall it
+// pre-launch audit of 2026-12-02 (audit archive sharepot-solana/20261202-2137): stray accounts cannot stall it
 // (清單外 A), one vault's failure in the gap does not stop the other (reliability 清單外-4), a run stopped at its
 // deadline counts as a failure and bad settings alert (R7, 清單外-6/7), a gap that ends with a request unsent alerts,
 // every transaction has a compute-unit price (F028), and the public files reach the site's host through scp/ssh (here
@@ -62,7 +62,7 @@ test("settings: a wrong number, a misspelt name or another network's alert label
   assert.match(bad({ VAULT_EXIT_BPS: "3000" }), /must be below VAULT_ENTER_BPS/);
   assert.match(bad({ DESK_MIN_USDC: "lots" }), /DESK_MIN_USDC/);
   assert.match(bad({ SOLANA_PERP_NET: "mainnet", CLUSTER: "devnet" }), /wrong network/);
-  assert.match(bad({ VAULT_PUSH_HOST: "sharepot@207.180.222.242" }), /without VAULT_PUSH_KEY/);
+  assert.match(bad({ VAULT_PUSH_HOST: "sharepot@192.0.2.10" }), /without VAULT_PUSH_KEY/);
   assert.match(bad({ VAULT_PUSH_HOST: "x@h", VAULT_PUSH_KEY: "/k", VAULT_PUSH_DIR: "../etc" }), /VAULT_PUSH_DIR/);
   assert.deepEqual(parseConfig({ VAULT_P: "0.1", VAULT_KEEPER_STALE_SECS: "600", SOLANA_PERP_NET: "mainnet", CLUSTER: "mainnet" }).errors, [], "other processes' names and a matching CLUSTER are fine");
 });

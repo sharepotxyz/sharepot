@@ -8,7 +8,7 @@
 //   whose recorded pool is missing from DexScreener's answer gets no p that minute (a market short of quotes holds and,
 //   a day later, voids with refunds); only a token recorded before pools were written falls back to the deepest pair.
 //   env: DATA_DIR, EVM_CHAIN; or TOKENS_API=<site>/api/stocks for a host without the registry (the verifier's own
-//   sampler on Tokyo, see /root/stocklana/sample-cron.sh): the site's listed meme tokens, each with the pool it names.
+//   sampler on Tokyo, sample-cron.sh): the site's listed meme tokens, each with the pool it names.
 import fs from "node:fs";
 import path from "node:path";
 import { readRegistry } from "../chain-tokens.mjs";

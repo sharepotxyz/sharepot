@@ -14,7 +14,8 @@
 # stops at once with exit 3 and says so (judge review 2026-12-06: it used to fail half-way without a word); the offline
 # end-to-end run of the same job, on a fake calendar, is scripts/base-vault-e2e.sh.
 set -euo pipefail
-export PATH=/root/stocklana/tools/node22/bin:$HOME/.foundry/bin:$PATH
+. "$(dirname "$0")/ops-env.sh"; ops_env SHAREPOT_OPS_DIR   # this host's paths (deploy/ops-env.md)
+export PATH=$SHAREPOT_OPS_DIR/tools/node22/bin:$HOME/.foundry/bin:$PATH
 R=$(cd "$(dirname "$0")/.." && pwd)
 [ -d "$R/server/node_modules/viem" ] || { echo "perp-e2e: run (cd server && npm ci) first: the daily job needs its packages"; exit 2; }
 if ! (cd "$R" && node --input-type=module -e '

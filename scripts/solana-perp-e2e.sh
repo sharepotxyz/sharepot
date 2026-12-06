@@ -6,10 +6,12 @@
 # Own ports (19899, site 15045) and ledger; leaves nothing running. About 12 minutes.
 #   anchor build -p sharepot_perp && scripts/solana-perp-e2e.sh
 set -euo pipefail
-export PATH=/root/stocklana/tools/node22/bin:/root/.cargo/bin:/root/.local/share/solana/install/active_release/bin:$PATH
+. "$(dirname "$0")/ops-env.sh"; ops_env SHAREPOT_OPS_DIR SHAREPOT_SECRETS_DIR SHAREPOT_PUPPETEER_FROM   # this host's paths (deploy/ops-env.md)
+export SHAREPOT_PUPPETEER_FROM
+export PATH=$SHAREPOT_OPS_DIR/tools/node22/bin:$HOME/.cargo/bin:$HOME/.local/share/solana/install/active_release/bin:$PATH
 cd "$(dirname "$0")/.."
 PROGRAM_ID=HyjRRsY22B6WBYqUH44ztH2J77E7kMNQ4A24rYcVzQ7X
-WALLET=/root/stocklana/secrets/localnet-admin.json
+WALLET=$SHAREPOT_SECRETS_DIR/localnet-admin.json
 export E2E_DIR="${E2E_DIR:-/tmp/sperp-e2e}"
 rm -rf "$E2E_DIR"; mkdir -p "$E2E_DIR"
 LEDGER="$E2E_DIR/ledger"

@@ -2,8 +2,8 @@
 
 Status: implemented 2026-12-03 (`programs/sharepot-vault`); this text is updated to what was built — every change
 from the first version is listed, with its reason, under "Deviations" at the end (9–17: the pre-launch audit of
-2026-12-02, `/root/ops/audit/sharepot-solana/20261202-2137`). Program id `6ijx8wEhvUx9DymkaWMe77DH9o4UjDpeQD2RWymL9MGd`
-(keypair `/root/stocklana/secrets/sharepot-vault-program.json`, never print it).
+2026-12-02, audit archive `sharepot-solana/20261202-2137`). Program id `6ijx8wEhvUx9DymkaWMe77DH9o4UjDpeQD2RWymL9MGd`
+(keypair `sharepot-vault-program.json` in the operator's secrets folder, never print it).
 
 ## Why
 

@@ -12,7 +12,7 @@ import { spawn, spawnSync } from "node:child_process";
 
 const REPO = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../..");
 const S = fs.mkdtempSync(path.join(os.tmpdir(), "bvault-keeper-test-"));
-const PORT = 56547, RPC = `http://127.0.0.1:${PORT}`, ANVIL = "/root/.foundry/bin/anvil", CAST = "/root/.foundry/bin/cast";
+const PORT = 56547, RPC = `http://127.0.0.1:${PORT}`, ANVIL = path.join(os.homedir(), ".foundry/bin/anvil"), CAST = path.join(os.homedir(), ".foundry/bin/cast");
 const MN = "test test test test test test test test test test test junk";
 const chainsFile = path.join(S, "chains.json");
 fs.writeFileSync(chainsFile, JSON.stringify({ "k-local": { name: "local", chainId: 31337, rpc: RPC, test: true,
@@ -138,10 +138,10 @@ test("base-vault-init.mjs unstick: a dry run says what it would send; --yes canc
 
 test("a gap as /api/health shows it never carries the keeper's notes (its error text: paths, reasons) — fix review S2", async () => {
   const { publicGap } = await import("./status.mjs");
-  const g = { day: 20800, cutoff: 1796000000, at: 1, result: "missed", concluded: true, vaults: { stable: { action: "enter", amount: "5000000000", done: "0", left: true, note: "stable NVDA: gap action FAILED: perpEnter: the in-flight record cannot be written (EACCES: permission denied, open '/srv/vault-keeper-base/data/x.tmp')" }, stock: { action: "<b>x</b>", amount: "1e9", done: 7, left: "yes" } } };
+  const g = { day: 20800, cutoff: 1796000000, at: 1, result: "missed", concluded: true, vaults: { stable: { action: "enter", amount: "5000000000", done: "0", left: true, note: "stable NVDA: gap action FAILED: perpEnter: the in-flight record cannot be written (EACCES: permission denied, open '/tmp/keeper-home/data/x.tmp')" }, stock: { action: "<b>x</b>", amount: "1e9", done: 7, left: "yes" } } };
   const p = publicGap(g);
   assert.deepEqual(p, { day: 20800, cutoff: 1796000000, result: "missed", vaults: { stable: { action: "enter", amount: "5000000000", done: "0", left: true }, stock: { action: null, amount: null, done: null, left: false } } });
-  assert.ok(!JSON.stringify(p).includes("srv"), "no path");
+  assert.ok(!JSON.stringify(p).includes("keeper-home"), "no path");
   assert.equal(publicGap(null), null); assert.equal(publicGap("x"), null);
   const site = fs.readFileSync(path.join(REPO, "server/evm/perp-site.mjs"), "utf8");
   assert.match(site, /const gap = publicGap;/, "the site passes the gaps of a status file through the same filter (it may be an older keeper's)");

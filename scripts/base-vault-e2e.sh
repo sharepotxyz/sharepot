@@ -17,7 +17,8 @@
 #   bash scripts/base-vault-e2e.sh
 #   E2E_EVM_DIR=<another checkout's evm/> bash scripts/base-vault-e2e.sh   (the contracts of a given commit)
 set -euo pipefail
-export PATH=/root/stocklana/tools/node22/bin:/root/.foundry/bin:$PATH
+. "$(dirname "$0")/ops-env.sh"; ops_env SHAREPOT_OPS_DIR   # this host's paths (deploy/ops-env.md)
+export PATH=$SHAREPOT_OPS_DIR/tools/node22/bin:$HOME/.foundry/bin:$PATH
 cd "$(dirname "$0")/.."
 export E2E_DIR="${E2E_DIR:-/tmp/bvault-e2e}"
 rm -rf "$E2E_DIR"; mkdir -p "$E2E_DIR"

@@ -374,7 +374,7 @@ async function main() {
   check("/api/vault-history: the stock vault in Long 2x (filled at day 9) earns funding from the crowded shorts at day 10", hd(10)?.vaults.stock && BigInt(hd(10).vaults.stock.inPool) > 0n && BigInt(hd(10).vaults.stock.fundingTokens) > 0n && hd(10).vaults.stock.feeTokens === "0", JSON.stringify(hd(10)?.vaults.stock));
 
   // ---------------------------------------------------------------- the vault page in a browser, against the real keeper
-  const puppeteer = createRequire("/root/dota/x.js")("puppeteer");
+  const puppeteer = createRequire(process.env.SHAREPOT_PUPPETEER_FROM || import.meta.url)("puppeteer");
   const browser = await puppeteer.launch({ headless: "new", args: ["--no-sandbox"] });
   const errors = [];
   for (const [w, lang] of [[1280, "en"], [375, "zh-TW"]]) {

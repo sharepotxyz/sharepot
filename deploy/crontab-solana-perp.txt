@@ -18,4 +18,4 @@
 7,27,47 * * * * cd $S/apps/sharepot && SOLANA_PERP_NET=devnet CLUSTER_RPC=$(cat $S/secrets/devnet/rpc-url 2>/dev/null || echo https://api.devnet.solana.com) KEYS_DIR=$S/secrets/bots-solana-perp STATE_FILE=$S/bots/solana-perp-state.json FAUCET_KEYPAIR=$S/secrets/devnet/faucet.json flock -n $S/locks/solana-perp-bot.lock timeout -k 30 540 node server/solana-perp/bot.mjs >> $S/logs/solana-perp-bot.log 2>&1
 #
 # The independent check runs on the OTHER host (Tokyo, root crontab), with the pool's guardian key that lives only there:
-#   5,15,25,35,45,55 * * * * /root/stocklana/verify-cron-solana-perp.sh >> /root/stocklana/logs/verify-cron-solana-perp.log 2>&1
+#   5,15,25,35,45,55 * * * * $SHAREPOT_OPS_DIR/verify-cron-solana-perp.sh >> $SHAREPOT_OPS_DIR/logs/verify-cron-solana-perp.log 2>&1   (written out)

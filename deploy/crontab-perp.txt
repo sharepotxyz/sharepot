@@ -15,5 +15,5 @@
 # only this line, next to them).
 #
 # The independent check runs on the OTHER host (Tokyo, root crontab), with the pool admin's key that lives only there:
-#   3,13,23,33,43,53 * * * * /root/stocklana/verify-cron-perp.sh >> /root/stocklana/logs/verify-cron-perp.log 2>&1
+#   3,13,23,33,43,53 * * * * $SHAREPOT_OPS_DIR/verify-cron-perp.sh >> $SHAREPOT_OPS_DIR/logs/verify-cron-perp.log 2>&1   (written out)
 # It recomputes each proposed close and rejects one that differs (the operator above then proposes again).

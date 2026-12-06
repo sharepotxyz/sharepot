@@ -6,12 +6,13 @@
 # log (so a second checkout can run it at the same time). Leaves nothing running.
 # Build first: anchor build -p sharepot_perp (the old program is built by scripts/build-perp-v1.sh if missing)
 set -euo pipefail
-export PATH=/root/stocklana/tools/node22/bin:/root/.cargo/bin:/root/.local/share/solana/install/active_release/bin:$PATH
+. "$(dirname "$0")/ops-env.sh"; ops_env SHAREPOT_OPS_DIR SHAREPOT_SECRETS_DIR   # this host's paths (deploy/ops-env.md)
+export PATH=$SHAREPOT_OPS_DIR/tools/node22/bin:$HOME/.cargo/bin:$HOME/.local/share/solana/install/active_release/bin:$PATH
 cd "$(dirname "$0")/.."
 PROGRAM_ID=HyjRRsY22B6WBYqUH44ztH2J77E7kMNQ4A24rYcVzQ7X
-WALLET=/root/stocklana/secrets/localnet-admin.json
-LEDGER=${PERP_LEDGER:-/root/stocklana/ledger-perp-test}
-LOG=${PERP_LOG:-/root/stocklana/logs/validator-perp.log}
+WALLET=$SHAREPOT_SECRETS_DIR/localnet-admin.json
+LEDGER=${PERP_LEDGER:-$SHAREPOT_OPS_DIR/ledger-perp-test}
+LOG=${PERP_LOG:-$SHAREPOT_OPS_DIR/logs/validator-perp.log}
 BASE=${PERP_PORT_BASE:-18000}
 RPC_PORT=$((BASE + 899))
 RPC=http://127.0.0.1:$RPC_PORT

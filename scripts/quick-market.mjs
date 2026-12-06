@@ -14,7 +14,8 @@ if (!/^\d{4}-\d{2}-\d{2}$/.test(SESSION ?? "")) throw new Error("SESSION=YYYY-MM
 const tpl = JSON.parse(fs.readFileSync(new URL("../server/stock-templates.json", import.meta.url), "utf8"));
 const s = tpl.stocks.find((x) => x.tokens.some((t) => t.token === TOKEN)); if (!s) throw new Error("unknown token " + TOKEN);
 const t = s.tokens.find((x) => x.token === TOKEN);
-const state = JSON.parse(fs.readFileSync(process.env.STATE ?? "/root/stocklana/secrets/devnet/state.json", "utf8"));
+if (!process.env.STATE) { console.error("set STATE: the devnet state.json in the secrets folder"); process.exit(1); }
+const state = JSON.parse(fs.readFileSync(process.env.STATE, "utf8"));
 const idl = JSON.parse(fs.readFileSync(new URL("../idl/sharepot.json", import.meta.url), "utf8"));
 const provider = anchor.AnchorProvider.env(); anchor.setProvider(provider);
 const program = new anchor.Program(idl, provider);

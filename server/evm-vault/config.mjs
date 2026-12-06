@@ -11,7 +11,7 @@ import fs from "node:fs";
 // A network's own values (2026-12-06): network-settings.json, keyed by EVM_CHAIN, sits between the defaults and the
 // environment (environment > the network's file > default). On Tokyo the keeper runs under `env -i` with only its paths
 // (scripts/base-vault-keeper-cron.sh), so the file — in the reviewed app copy deploy-base.sh puts in
-// /srv/vault-keeper-base/app, root-owned, read-only to the keeper user — is how a network's thresholds reach it: Base
+// the keeper user's home (app/), root-owned, read-only to the keeper user — is how a network's thresholds reach it: Base
 // Sepolia fills the thin side sooner than the defaults (which stay the mainnet's). Only thresholds and limits may be
 // there: never a key file or the push target (the host's). A name or value it may not have stops the keeper like a bad
 // environment variable. The file is read by readNetworkSettings (fs only: no chain, no keys); parseConfig stays pure.

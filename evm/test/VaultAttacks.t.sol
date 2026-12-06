@@ -3,7 +3,7 @@ pragma solidity ^0.8.24;
 
 import "./VaultFixture.sol";
 
-/// Every attack of the three Solana audits (/root/ops/audit/sharepot-solana/20261202-2137: whitebox-chain.md,
+/// Every attack of the three Solana audits (audit archive sharepot-solana/20261202-2137: whitebox-chain.md,
 /// reliability.md, fix-review/{security,reliability,round3}.md), ported to the Base vaults with the same scenario,
 /// numbers and pass condition as the Solana regression tests (programs/sharepot-vault/src/engine/tests/audit.rs).
 /// Each one fails against the naive version of the defence it tests: the mutation runner (evm/mutation/run.sh,

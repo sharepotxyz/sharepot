@@ -13,7 +13,7 @@ import {
   createInitializePausableConfigInstruction, createInitializeTransferHookInstruction, getAssociatedTokenAddressSync, createAssociatedTokenAccountIdempotentInstruction, createMintToInstruction,
 } from "@solana/spl-token";
 
-const puppeteer = createRequire("/root/dota/x.js")("puppeteer");
+const puppeteer = createRequire(process.env.SHAREPOT_PUPPETEER_FROM || import.meta.url)("puppeteer");
 const { BN, AnchorProvider, Program, Wallet } = anchor;
 const DIR = process.env.E2E_DIR, RPC = process.env.E2E_RPC, PORT = Number(process.env.E2E_PORT), REPO = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
 const SITE = `http://127.0.0.1:${PORT}`;

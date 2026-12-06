@@ -30,11 +30,11 @@ fs.mkdirSync(path.join(S, "outside")); fs.writeFileSync(path.join(S, "outside", 
 const sh = (name, body) => fs.writeFileSync(path.join(BIN, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
 sh("systemd-run", `printf '%s\\n' "$@" > '${S}/sysrun-args'; while [ $# -gt 0 ] && [ "$1" != "--" ]; do shift; done; shift; exec "$@"`);
 sh("pkill", `echo "$@" > '${S}/pkill-args'; [ -e '${S}/pkill-hit' ]`);
-sh("scp", `while [ $# -gt 0 ]; do case "$1" in -q) shift;; -o|-i) shift 2;; *) break;; esac; done
+sh("scp", `printf '%s\\n' "$*" >> '${S}/remote-args'; while [ $# -gt 0 ]; do case "$1" in -q) shift;; -o|-i) shift 2;; *) break;; esac; done
 for a in "$@"; do last="$a"; done
 dir="$FAKE_REMOTE/\${last#*:}"; [ -d "$dir" ] || { echo "scp: $dir: No such file or directory" >&2; exit 1; }
 n=$#; i=1; for a in "$@"; do [ $i -lt $n ] && cp "$a" "$dir"; i=$((i+1)); done`);
-sh("ssh", `while [ $# -gt 0 ]; do case "$1" in -o|-i) shift 2;; *) break;; esac; done
+sh("ssh", `printf '%s\\n' "$*" >> '${S}/remote-args'; while [ $# -gt 0 ]; do case "$1" in -o|-i) shift 2;; *) break;; esac; done
 shift; cd "$FAKE_REMOTE" && sh -c "$*"`);
 sh("notify", `printf '%s\\0' "$1" "$2" "$3" >> '${S}/alerts.bin'`);
 const alerts = () => { try { const p = fs.readFileSync(path.join(S, "alerts.bin"), "utf8").split("\0"); const o = []; for (let i = 0; i + 2 < p.length; i += 3) o.push({ title: p[i], body: p[i + 1], key: p[i + 2] }); return o; } catch { return []; } };
@@ -74,7 +74,7 @@ const run = (extra = {}) => spawnSync("bash", [path.join(REPO, "scripts/solana-v
   PATH: process.env.PATH, SECRET_PARENT: "root-only", KEEPER_USER: "nobody", KEEPER_HOME: H, KEEPER_NODE: process.execPath, KEEPER_LOG: path.join(S, "wrapper.log"),
   KEEPER_LOCK: path.join(S, "wrapper.lock"), PUBLISH_DIR: OUT, PUBLISH_PY: path.join(REPO, "scripts/solana-vault-publish.py"), SYSTEMD_RUN_BIN: path.join(BIN, "systemd-run"),
   PKILL_BIN: path.join(BIN, "pkill"), NOTIFY_BIN: path.join(BIN, "notify"), SCP_BIN: path.join(BIN, "scp"), SSH_BIN: path.join(BIN, "ssh"), SITE_HOST: "sharepot@site.invalid",
-  SITE_KEY: path.join(S, "no-key"), ROOT_SECRETS: ROOTSEC, ROOT_RPC_FILE: `${ROOTSEC}/devnet-rpc`, FAKE_REMOTE: REMOTE, ...extra } });
+  SITE_KEY: path.join(S, "no-key"), ROOT_SECRETS: ROOTSEC, ROOT_RPC_FILE: `${ROOTSEC}/devnet-rpc`, FAKE_REMOTE: REMOTE, SHAREPOT_OPS_ENV: path.join(S, "no-ops.env"), ...extra } });
 const remote = (pool, f) => path.join(REMOTE, "data/perp/solana-devnet", pool, f);
 const logText = () => fs.readFileSync(path.join(S, "wrapper.log"), "utf8");
 
@@ -169,4 +169,38 @@ test("a wrapper that cannot run the keeper says so (exit 2): a missing key, a fa
   r = run();
   fs.rmSync(`${H}/keys/faucet.json`);
   assert.equal(r.status, 2); assert.match(logText(), /faucet\.json must not be there/);
+});
+
+test("this host's paths come from the operator's env file, none from the repo: the keeper's home, node, secrets folder, the site's login and key, the operator folder; without them it refuses and alerts", () => {
+  const OPS = path.join(S, "ops"), SEC = path.join(S, "secrets"), NODE_DIR = path.join(S, "node"), envFile = path.join(S, "ops.env");
+  for (const d of [OPS, `${SEC}/devnet`, `${NODE_DIR}/bin`]) fs.mkdirSync(d, { recursive: true });
+  fs.symlinkSync(process.execPath, `${NODE_DIR}/bin/node`);
+  fs.copyFileSync(path.join(BIN, "notify"), path.join(OPS, "tg-notify.sh")); fs.chmodSync(path.join(OPS, "tg-notify.sh"), 0o755);
+  for (const k of ["faucet.json", "vault-desk.json"]) fs.writeFileSync(`${SEC}/devnet/${k}`, "not a real key", { mode: 0o600 });
+  fs.writeFileSync(`${SEC}/devnet-rpc`, `${RPC}\n`, { mode: 0o600 });
+  fs.writeFileSync(envFile, [`SHAREPOT_OPS_DIR=${OPS}`, `SHAREPOT_SECRETS_DIR=${SEC}`, "SHAREPOT_SITE_HOST=sharepot@192.0.2.10", `SHAREPOT_SITE_KEY=${S}/ops-ssh-key`,
+    `SHAREPOT_KEEPER_NODE_DIR=${NODE_DIR}`, `SHAREPOT_SOLANA_KEEPER_HOME=${H}`, `SHAREPOT_BASE_KEEPER_HOME=${S}/not-this-one`, ""].join("\n"), { mode: 0o600 });
+  for (const f of ["alerts.bin", "remote-args", "restock-env.json"]) fs.rmSync(path.join(S, f), { force: true });
+  const host = { KEEPER_HOME: "", KEEPER_NODE: "", SITE_HOST: "", SITE_KEY: "", ROOT_SECRETS: "", ROOT_RPC_FILE: "" };
+  const r = run({ SHAREPOT_OPS_ENV: envFile, ...host, KEEPER_LOG: "", KEEPER_LOCK: "", PUBLISH_DIR: "", NOTIFY_BIN: "" });
+  const log = path.join(OPS, "logs/vault-keeper-solana-devnet.log");
+  assert.equal(r.status, 0, fs.existsSync(log) ? fs.readFileSync(log, "utf8") : r.stderr);
+  assert.match(fs.readFileSync(log, "utf8"), /\[vault wrapper\] keeper exit 0/);
+  assert.ok(fs.existsSync(path.join(OPS, "locks/vault-keeper-solana-devnet.lock")) && fs.existsSync(path.join(OPS, "vault-publish")));
+  const seen = JSON.parse(fs.readFileSync(path.join(S, "keeper-seen.json"), "utf8"));
+  assert.equal(seen.env.HOME, H); assert.equal(seen.env.VAULT_KEEPER_KEY_FILE, `${H}/keys/vault-keeper.json`);
+  const env = JSON.parse(fs.readFileSync(path.join(S, "restock-env.json"), "utf8"));
+  assert.equal(env.FAUCET_KEYPAIR, `${SEC}/devnet/faucet.json`); assert.equal(env.VAULT_DESK_KEY_FILE, `${SEC}/devnet/vault-desk.json`); assert.equal(env.CLUSTER_RPC_FILE, `${SEC}/devnet-rpc`);
+  const remoteArgs = fs.readFileSync(path.join(S, "remote-args"), "utf8");
+  assert.match(remoteArgs, /sharepot@192\.0\.2\.10:data\/perp\/solana-devnet\//); assert.ok(remoteArgs.includes(`-i ${S}/ops-ssh-key`), remoteArgs);
+  assert.ok(alerts().length > 0, "the keeper's alerts went through the notifier in the operator folder");
+  // no env file: nothing of this host is known, so it refuses (exit 2), names the first missing value and alerts
+  fs.rmSync(path.join(S, "alerts.bin"), { force: true });
+  let r2 = run({ ...host, SHAREPOT_OPS_ENV: path.join(S, "no-such.env") });
+  assert.equal(r2.status, 2); assert.match(logText(), /SHAREPOT_SOLANA_KEEPER_HOME is not set .*deploy\/ops-env\.md\); not running/);
+  assert.ok(alerts().some((x) => /the keeper cannot run/.test(x.title) && /SHAREPOT_SOLANA_KEEPER_HOME is not set/.test(x.body)));
+  // a file that someone else could write is never read (root sources it)
+  fs.chmodSync(envFile, 0o620);
+  r2 = run({ SHAREPOT_OPS_ENV: envFile });
+  assert.equal(r2.status, 2); assert.match(logText(), /ops\.env is not a file of root's own that only root can write: not read; not running/);
 });

@@ -74,7 +74,7 @@ const ok = (x) => !!x && !x.error;
 const wallNow = () => Math.floor(Date.now() / 1000);
 const low = (a) => String(a).toLowerCase();
 const strs = (o) => Object.fromEntries(Object.entries(o).map(([k, v]) => [k, typeof v === "bigint" ? v.toString() : v]));
-const LOG_HINT = `(log: /root/stocklana/logs/vault-keeper-${CHAIN_KEY}.log on the keeper host)`;
+const LOG_HINT = `(log: logs/vault-keeper-${CHAIN_KEY}.log in the operator folder on the keeper host)`;
 const chainNow = async () => Number((await withRetry(() => publicClient.getBlock({ blockTag: "latest" }), 4, "getBlock")).timestamp);
 export const dataDir = (dataRoot) => { const d = path.join(dataRoot, "perp", CHAIN_KEY, low(STABLE_VAULT)); fs.mkdirSync(d, { recursive: true }); return d; };
 
@@ -148,7 +148,7 @@ export async function inflightCheck(dataRoot, wallets = []) {
     if (since >= CFG.inflightSecs) stuck.push({ from: x0.from, nonce: x0.nonce, ageSecs: since, label: root });
     if (!known || age < CFG.inflightSecs) continue;
     const w = mine.get(from), what = `${root} from ${x0.from} (nonce ${x0.nonce})`;
-    const human = (why) => notify(`${title()}: a stuck transaction needs a human`, `${what} has been unmined for ${Math.round(age / 60)} min and the keeper will not outbid it further: ${why}. Nothing more is sent from that key until that nonce is used. Steps: (1) if the key's ETH is low, send Base ETH to ${x0.from}; the keeper's cap then rises with it (${CFG.maxFeeBalanceBps / 100} % of the balance, at most VAULT_MAX_FEE_GWEI ${CFG.maxFeeGwei}) and it tries again by itself. (2) Or, on Tokyo as root, cancel it at a fee you choose: cd /root/stocklana/repo && EVM_CHAIN=${CHAIN_KEY} EVM_RPC_FILE=/root/stocklana/secrets/${CHAIN_KEY}-rpc node scripts/base-vault-init.mjs unstick --key /root/stocklana/secrets/evm/base-vault-${roleOf.get(from) ?? "<keeper|desk>"}.key --nonce ${x0.nonce} --max-fee-gwei <gwei> (prints what it would send; add --yes to send). ${LOG_HINT}`, `vault-stuck-human-${CHAIN_KEY}-${from.slice(0, 10)}-${x0.nonce}`, 360);
+    const human = (why) => notify(`${title()}: a stuck transaction needs a human`, `${what} has been unmined for ${Math.round(age / 60)} min and the keeper will not outbid it further: ${why}. Nothing more is sent from that key until that nonce is used. Steps: (1) if the key's ETH is low, send Base ETH to ${x0.from}; the keeper's cap then rises with it (${CFG.maxFeeBalanceBps / 100} % of the balance, at most VAULT_MAX_FEE_GWEI ${CFG.maxFeeGwei}) and it tries again by itself. (2) Or, on Tokyo as root, cancel it at a fee you choose ($OPS, $SECRETS: the operator env, deploy/ops-env.md): cd $OPS/repo && EVM_CHAIN=${CHAIN_KEY} EVM_RPC_FILE=$SECRETS/${CHAIN_KEY}-rpc node scripts/base-vault-init.mjs unstick --key $SECRETS/evm/base-vault-${roleOf.get(from) ?? "<keeper|desk>"}.key --nonce ${x0.nonce} --max-fee-gwei <gwei> (prints what it would send; add --yes to send). ${LOG_HINT}`, `vault-stuck-human-${CHAIN_KEY}-${from.slice(0, 10)}-${x0.nonce}`, 360);
     if (!w) { notify(`${title()}: a transaction of an unknown sender has been unmined for ${Math.round(age / 60)} min`, `${what}: not the keeper's or the desk's key now, so it is not replaced. ${LOG_HINT}`, `vault-stuck-${CHAIN_KEY}-${x0.from.slice(0, 10)}-${x0.nonce}`, 360); continue; }
     let n = null;
     try {

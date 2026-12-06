@@ -12,6 +12,7 @@
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
+import os from "node:os";
 import { Connection, Keypair, PublicKey, SystemProgram, Transaction, sendAndConfirmTransaction, LAMPORTS_PER_SOL } from "@solana/web3.js";
 import { getAssociatedTokenAddressSync, createAssociatedTokenAccountIdempotentInstruction, createTransferCheckedInstruction } from "@solana/spl-token";
 import nacl from "tweetnacl";
@@ -29,7 +30,7 @@ const PORT = Number(process.env.PORT ?? 5041);
 const CLUSTER = process.env.CLUSTER ?? "devnet";
 const RPC = process.env.CLUSTER_RPC ?? "https://api.devnet.solana.com";
 const DATA = process.env.DATA_DIR ?? path.join(process.cwd(), "data");
-const SECRETS = process.env.SHAREPOT_SECRETS ?? path.join("/root/stocklana/secrets", CLUSTER);
+const SECRETS = process.env.SHAREPOT_SECRETS ?? path.join(os.homedir(), "secrets", CLUSTER);   // the VPS: ~/secrets/<cluster>
 const STATIC = path.resolve(process.env.STATIC_DIR ?? new URL("../web/dist", import.meta.url).pathname);
 const tpl = JSON.parse(fs.readFileSync(new URL("./stock-templates.json", import.meta.url), "utf8"));
 const state = CLUSTER === "mainnet" ? { mints: {} } : JSON.parse(fs.readFileSync(path.join(SECRETS, "state.json"), "utf8"));

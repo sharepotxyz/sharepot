@@ -24,7 +24,7 @@ import { statusDirFrom, failStreak, writeStatus, readStatus, startRun, endRun, e
 const CHAIN = process.env.EVM_CHAIN ?? "base-sepolia";
 const log = (...a) => console.log(new Date().toISOString(), `[vault ${CHAIN}]`, ...a);
 const noUrl = (e) => firstLine(e).replace(/https?:\/\/\S+/g, "<url>");
-const LOG_HINT = `(log: /root/stocklana/logs/vault-keeper-${CHAIN}.log on the keeper host)`;
+const LOG_HINT = `(log: logs/vault-keeper-${CHAIN}.log in the operator folder on the keeper host)`;
 class StartupError extends Error {}
 const mode = process.argv[2] ?? "run";
 const T = mode === "run" ? statusDirFrom(process.env) : null;   // where this keeper records itself (null: no vaults)
