@@ -1,25 +1,18 @@
 // SharePot Perp: the frame every page shares, in the same look as the other SharePot sites — the top bar (brand, the
-// four pages, the chain switch, language, network badge, wallet), the ☰ menu on narrow screens, the footer (contracts,
+// pages, the chain switch (this site or SharePot Perp on Solana), language, network badge, wallet), the ☰ menu on narrow screens, the footer (contracts,
 // source verification, links) and the feedback button. Pages call mountShell(<their name>) and listen with onSession.
 import { connectWallet, devWallet, listWallets, type Session } from "./wallet-evm";
 import { setLang } from "./i18n";
 import { PLANGS, POOLS, PL, TESTNET, addrLink, applyPoolLists, erc20, errText, esc, geo, hex, noSend, pc, pt, tok, txLink } from "./perp-core";
-import { ICON_BASE, ICON_GLOBE, ICON_ROBINHOOD, iconSolana } from "./perp-icons";
+import { ICON_GLOBE, PERP_SITES, siteSwitch } from "./perp-icons";
 
 const LOGO = `<svg viewBox="0 0 64 64" aria-hidden="true"><rect width="64" height="64" rx="16" fill="#5b4bdb"/><g fill="none" stroke="#fff" stroke-width="4.5" stroke-linecap="round"><path d="M24 23c-4-4 4-7 0-11"/><path d="M40 23c-4-4 4-7 0-11"/></g><rect x="6" y="30" width="52" height="8" rx="4" fill="#fff"/><path d="M12 30h40v8a16 16 0 0 1-16 16h-8a16 16 0 0 1-16-16z" fill="#fff"/><path d="M17 36h13v13.5a11 11 0 0 1-13-11z" fill="#ffd166"/><path d="M47 36H34v13.5a11 11 0 0 0 13-11z" fill="#f2545b"/></svg>`;
 export type PageName = "pool" | "vault" | "history" | "me" | "faucet" | "docs";
 // the faucet only on a test network: a mainnet build has no link to it
 const PAGES: [PageName, string, string][] = ([["pool", "/", "nav.pool"], ["vault", "/vault", "nav.vault"], ["history", "/history", "nav.history"], ["me", "/me", "nav.me"], ["faucet", "/faucet", "nav.faucet"], ["docs", "/docs", "nav.docs"]] as [PageName, string, string][]).filter(([k]) => k !== "faucet" || TESTNET);
-// The same product family on the other chains (the four-range daily pools): one-way links, see the docs.
-// Every chain the product family runs on, as marks: this one (no link) and the others (the four-range daily pools,
-// one-way links, see the docs). A new chain is one more entry here.
-type Chain = { key: string; name: string; href: string | null; icon: () => string };
-const CHAINS: Chain[] = [
-  { key: "base", name: "Base", href: null, icon: () => ICON_BASE },
-  { key: "rh", name: "Robinhood", href: "https://robinhood.sharepot.xyz", icon: () => ICON_ROBINHOOD },
-  { key: "sol", name: "Solana", href: "https://devnet.sharepot.xyz", icon: iconSolana },
-];
-const HERE = CHAINS.find((c) => !c.href)!;
+// The chain switch: the two SharePot Perp sites, this one (Base) selected, Solana a link to the same page there
+// (perp-icons.ts PERP_SITES).
+const HERE = PERP_SITES.find((c) => c.key === "base")!;
 
 // ---------------------------------------------------------------- site API flags
 /** /api/health: whether this site hands out test ETH for fees, and which wallets are ours (demo bots, the treasury);
@@ -137,10 +130,8 @@ function renderWallet() {
 
 // ---------------------------------------------------------------- top bar
 const langOptions = () => PLANGS.map(([k, n]) => `<option value="${k}"${k === PL ? " selected" : ""}>${esc(n)}</option>`).join("");
-// the chains as their marks only (name on hover and for screen readers), this one ringed; wraps as the list grows
-const chainGrid = () => `<div class="pchaingrid" role="group" title="${esc(pt("nav.chainsTitle"))}">${CHAINS.map((c) => c.href
-  ? `<a class="pchain ${esc(c.key)}" href="${esc(c.href)}" aria-label="${esc(c.name)}" title="${esc(c.name)}">${c.icon()}</a>`
-  : `<span class="pchain on ${esc(c.key)}" aria-label="${esc(c.name)}" title="${esc(c.name)}" aria-current="page">${c.icon()}</span>`).join("")}</div>`;
+// the two sites, each with its mark and name, this one selected
+const chainGrid = () => siteSwitch(HERE.key, PL, pt("nav.chainsTitle"), esc);
 /** The chain picker behind the current chain's mark (narrow screens have the marks in ☰ instead). */
 function renderChainMenu() {
   const box = document.getElementById("pchainbox"); if (!box) return;
@@ -189,6 +180,7 @@ function renderFoot() {
   const wasOpen = !!foot.querySelector<HTMLDetailsElement>("details.pfootd")?.open;
   foot.innerHTML = `<p>${esc(pt("foot"))}</p>
     <p>${pt("foot.issuer")}</p>
+    <p>${esc(pt("foot.affil"))}</p>
     <details class="pdecay pfootd"${wasOpen ? " open" : ""}><summary>${esc(pt("foot.contracts"))}</summary>${POOLS.map((p) => `<p class="pfootc"><b>${esc(p.symbol)}</b> ${esc(pt("foot.pool"))} ${addrLink(p.address)} · ${esc(pt("foot.token", { tok: p.tokenSymbol }))} ${addrLink(p.token)}${sv(p.symbol) ? ` · ${esc(pt("foot.stockVault"))} ${addrLink(sv(p.symbol)!)}` : ""}${src(p.address)}</p>`).join("")}
     ${V.stable ? `<p class="pfootc"><b>${esc(pt("va.name.stable"))}</b> ${addrLink(V.stable)}${health.usdc ? ` · ${esc(pt("foot.usdc"))} ${addrLink(health.usdc)}` : ""}${src(V.stable)}</p>` : ""}</details>
     <p class="social"><a href="https://x.com/sharepotxyz" target="_blank" rel="noopener">X @sharepotxyz</a> · <a href="https://github.com/sharepotxyz/sharepot/tree/base-perp" target="_blank" rel="noopener">GitHub</a> · <a href="mailto:hello@sharepot.xyz">hello@sharepot.xyz</a> · <a href="#" id="pfootfb">${esc(pt("fb.button"))}</a></p>`;
