@@ -12,10 +12,11 @@ dollar value is locked on the part someone takes the other side of. The same poo
 nobody is liquidated, because nobody borrows.
 
 Try it in two minutes, no wallet extension needed: pick *Test wallet (browser)*, get test tokens on the Faucet page and
-enter a tier (or connect Phantom, Solflare or Backpack). To see a whole cycle without waiting for a close, open
-[one of our demo bots](https://solana.sharepot.xyz/me?address=4Mxota9YUgSCADx7Wr4a5kksPTLrYYaqeyh2JiF6AqyR) (entry,
-settled closes, exit, withdrawal, each with its transaction) or the [daily closes](https://solana.sharepot.xyz/history),
-where *Check* re-hashes each day's price evidence in your browser.
+enter a tier (or connect Phantom, Solflare or Backpack). To see a whole cycle without waiting for SPY's close, use the
+[demo replay pool](#a-whole-cycle-in-about-ten-minutes-the-demo-replay-pool) (about ten minutes from entry to
+withdrawal), or open [one of our demo bots](https://solana.sharepot.xyz/me?address=4Mxota9YUgSCADx7Wr4a5kksPTLrYYaqeyh2JiF6AqyR)
+(entry, settled closes, exit, withdrawal, each with its transaction) or the
+[daily closes](https://solana.sharepot.xyz/history), where *Check* re-hashes each day's price evidence in your browser.
 
 ## Who is on the other side
 
@@ -55,6 +56,38 @@ SPYx. (Read 2026-12-06.)
   A day settles in one transaction that anyone can send after the dispute window, with the sha256 of its price
   evidence on-chain.
 
+## Hedge from a post: a Solana Action (blink)
+
+Every tier is also a [Solana Action](https://solana.com/docs/advanced/actions): a link that a blink client (dial.to, or a
+wallet extension that unfurls blinks on X) shows as a card with buttons. The card says in plain words what the tier
+does and which close it fills at; *Hedge 1 SPYx*, *Hedge 5 SPYx* or any amount sends one transaction, signed in your
+own wallet: the pool's `request_deposit` from your own SPYx account, nothing else.
+
+The site only builds and simulates that transaction, with no key of its own, and turns a request down with the reason
+before your wallet asks you to sign: in the 20 minutes before the bell, with no SPYx, or without enough SOL (the last
+two point to the faucet).
+
+Try it on devnet: <https://dial.to/?action=solana-action:https://solana.sharepot.xyz/api/actions/enter/hedge&cluster=devnet>
+(other tiers: `long2x`, `long3x`, `short1x`, `short2x`), or in the demo pool:
+<https://dial.to/?action=solana-action%3Ahttps%3A%2F%2Fsolana.sharepot.xyz%2Fapi%2Factions%2Fenter%2Fhedge%3Fs%3DREPLAY&cluster=devnet>.
+A post can carry <https://solana.sharepot.xyz/enter/hedge>: [`actions.json`](https://solana.sharepot.xyz/actions.json)
+maps it to the action. Code: [`server/solana-perp/actions.mjs`](server/solana-perp/actions.mjs); tests:
+[`actions.test.mjs`](server/solana-perp/actions.test.mjs), [`scripts/solana-action-local.sh`](scripts/solana-action-local.sh).
+
+## A whole cycle in about ten minutes: the demo replay pool
+
+"SPY replay (demo)" is a second pool on the same program and the same test SPYx, with a clock that runs on demand: a
+day stays open until someone uses it, closes about 5 minutes after its first entry or exit, and moves by one of SPY's
+real daily total returns, replayed in order: the 60 sessions from 11 September to 4 December 2026, close plus
+dividend, recorded once from Yahoo in [`server/fixtures/spy-replay.json`](server/fixtures/spy-replay.json) with the raw
+response beside it. Each close is proposed at once and settled after a 30-second dispute window, then the next day
+opens; the first day settled on 2026-12-06 at 20:39 UTC.
+
+It has its own tab on the site and never counts in the SPY pool. It has no vaults, our demo bots trade it three times a
+day, and no second server checks it (each day's evidence names the session it replayed). Code:
+[`server/solana-perp/replay.mjs`](server/solana-perp/replay.mjs); end to end:
+[`scripts/solana-replay-local.sh`](scripts/solana-replay-local.sh).
+
 ## Built during the hackathon (Dec 1–8, 2026)
 
 The mechanism was first built in Solidity on Base Sepolia for another hackathon (first commit 2026-11-17, the
@@ -82,11 +115,15 @@ generated IDL).
 - **12-02 · A user deadline** 20 minutes before the bell; in those minutes only the vaults act, on the final queue.
 - **12-04 · Value by SPY's total return** (from the 4 December close; see *How a day works*), and **fees to the
   platform**: the 0.1 % fee goes to the platform's fee account, and the vaults, listed in the pool, pay none.
+- **12-06 · A blink for every tier** — the five tiers as Solana Actions
+  ([above](#hedge-from-a-post-a-solana-action-blink)).
+- **12-06 · The demo replay pool** — a second pool whose day closes about 5 minutes after its first request
+  ([above](#a-whole-cycle-in-about-ten-minutes-the-demo-replay-pool)).
 - **End-to-end runs** — [`scripts/solana-perp-e2e.sh`](scripts/solana-perp-e2e.sh) and
   [`scripts/solana-vault-e2e.sh`](scripts/solana-vault-e2e.sh): a local validator, a fake fast calendar, the real job,
   verifier, keeper, site and a browser wallet.
-- **Security reviews before each launch** — the pool (12-01), the vaults (12-02/03), then each change to prices and
-  fees: white-box, reliability and black-box passes. What they found, what was fixed and what is still open:
+- **Security reviews** — the pool (12-01), the vaults (12-02/03), then each change to prices and fees (the 12-06
+  blink and demo pool not yet): white-box, reliability and black-box passes. What they found, what was fixed and what is still open:
   [SECURITY.md](SECURITY.md).
 
 **Not part of this entry.** The repo also holds SharePot's earlier daily pools on Solana (September 2026, the
@@ -101,6 +138,7 @@ pipeline (`server/prices.mjs`, `server/total-return.mjs`) and page layout (`web/
 | Pool program | [`HyjRRsY22B6WBYqUH44ztH2J77E7kMNQ4A24rYcVzQ7X`](https://explorer.solana.com/address/HyjRRsY22B6WBYqUH44ztH2J77E7kMNQ4A24rYcVzQ7X?cluster=devnet) |
 | Vault program | [`6ijx8wEhvUx9DymkaWMe77DH9o4UjDpeQD2RWymL9MGd`](https://explorer.solana.com/address/6ijx8wEhvUx9DymkaWMe77DH9o4UjDpeQD2RWymL9MGd?cluster=devnet) |
 | SPY pool | [`7EfW9acZvE9NQWLYop2dcgdDLxp8um7QdRPXuTd9Vc7A`](https://explorer.solana.com/address/7EfW9acZvE9NQWLYop2dcgdDLxp8um7QdRPXuTd9Vc7A?cluster=devnet) |
+| Demo replay pool | [`8JNvThbqkPj4KeS7FdMrm4zwMRyAm1hNBbTtKpFpN3ay`](https://explorer.solana.com/address/8JNvThbqkPj4KeS7FdMrm4zwMRyAm1hNBbTtKpFpN3ay?cluster=devnet) |
 | Stable vault | [`BAC2YbXwYysPWTSA7uDpSiZ6VMwDKpQCvGY2tvyNRwTx`](https://explorer.solana.com/address/BAC2YbXwYysPWTSA7uDpSiZ6VMwDKpQCvGY2tvyNRwTx?cluster=devnet) |
 | Stock vault | [`ECz1peQ3P28yD5aPsmvbgTSP1nvkwFjtDMT48S2AEC3A`](https://explorer.solana.com/address/ECz1peQ3P28yD5aPsmvbgTSP1nvkwFjtDMT48S2AEC3A?cluster=devnet) |
 | Platform fee account | [`Ak3jhQYWcLa61EiuzhxLXTGBckF1Tdb1cTYiTW6pS9jN`](https://explorer.solana.com/address/Ak3jhQYWcLa61EiuzhxLXTGBckF1Tdb1cTYiTW6pS9jN?cluster=devnet) |
@@ -158,7 +196,7 @@ local validator (see [`scripts/local-wallet.sh`](scripts/local-wallet.sh)).
 ```bash
 npm ci && (cd server && npm ci) && (cd web && npm ci)
 anchor build -p sharepot_perp && anchor build -p sharepot_vault   # a "Program ID mismatch" notice is expected: no keypair
-(cd server && node --test solana-perp/*.test.mjs solana-vault/*.test.mjs)   # the job, site, prices, keeper (97 tests)
+(cd server && node --test solana-perp/*.test.mjs solana-vault/*.test.mjs)   # job, site, prices, keeper, blink, replay (121 tests)
 bash scripts/test-perp-local.sh     # 62 native tests, then the program on a fresh local validator
 bash scripts/test-vault-local.sh    # 77 vault + 62 perp native tests, then both programs on a local validator
 npm i --no-save puppeteer           # the end-to-end runs drive a browser wallet (puppeteer downloads a Chrome)

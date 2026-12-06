@@ -16,6 +16,8 @@ published.
 | 2026-12-04 | The value by SPY's total return | 1 / 3 / 4 | The high one (SPY's "no dividend today" rested on one source) and 2 medium fixed in `d33820a`; the third medium was the switch-over timing. |
 | 2026-12-04 | Fees to the platform (both chains) | 0 / 2 / 4 | The 2 medium ones (both about the order of the switch-over) and 3 low fixed in `a56182a`. |
 
+Not yet reviewed: the blink endpoints and the demo replay pool, both added on 2026-12-06.
+
 Before each commit, a check runs the server tests, the contract tests when the programs change, a secret scan and the
 web type check.
 
