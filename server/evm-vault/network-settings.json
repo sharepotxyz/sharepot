@@ -1,0 +1,4 @@
+{
+  "_doc": "The Base vault keeper's own values per network (EVM_CHAIN), between config.mjs's defaults and the environment: the environment wins, a network without an entry keeps the defaults (20 % ahead for 3 closes in a row to enter, below 5 % to exit: mainnet's). Thresholds and limits only, never a key file or the push target. Base Sepolia (2026-12-06, proposal 3 of the judging review): a vault fills the thin side once others' side is 3 % ahead after a settled close AND after the final queue in the gap that follows (a streak of 1, the least the keeper allows: the close after the lead first shows), and leaves once that lead is below 1 % (2 points of hysteresis, measured on the others' positions only, so its own entry never moves it). Its size is still V* = T(sqrt(1+r)-1), about half the lead.",
+  "base-sepolia": { "VAULT_ENTER_BPS": 300, "VAULT_EXIT_BPS": 100, "VAULT_STREAK": 1 }
+}

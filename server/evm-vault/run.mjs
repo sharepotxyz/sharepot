@@ -545,7 +545,9 @@ export function loadStreaks(dataRoot) {
 async function updateStreaks(S, all, dataRoot) {
   for (const P of S.pools) {
     if (P.error) continue;
-    const k = low(P.pool.address), prev = all.pools[k] ?? { day: 0, long: 0, short: 0 };
+    // counted at another entry threshold (a network's settings changed, or a record from before they were kept): from
+    // the latest settled close again (strategy.streakFrom)
+    const k = low(P.pool.address), stored = all.pools[k], prev = K.streakFrom(stored, CFG) ?? { day: 0, long: 0, short: 0 };
     if (P.st.lastSettled <= prev.day) continue;
     const slots = slotsOf(S, P);
     if (slots.some((x) => x?.error)) continue;   // others need both vaults' holdings: next run
@@ -554,9 +556,10 @@ async function updateStreaks(S, all, dataRoot) {
     const settledDays = eps.filter((e) => e?.state === State.Settled).map((e) => e.day);
     const hs = await Promise.all(slots.map((x) => (x ? holdingsOf(x, null) : null)));
     const { long, short } = K.othersSettled(P.st, slots.map((x, i) => x && { tier: x.tierIdx, now: hs[i].now }).filter(Boolean));
-    const next = { ...K.updateStreaks(prev, { lastSettled: P.st.lastSettled, settledDays, L: long, S: short }, CFG), r: K.ratio(long, short), at: S.now };
+    const next = { ...K.updateStreaks(prev, { lastSettled: P.st.lastSettled, settledDays, L: long, S: short }, CFG), enterBps: Number(CFG.enterBps), r: K.ratio(long, short), at: S.now };
     all.pools[k] = next;
-    log(P.pool.symbol, `streaks after day ${P.st.lastSettled}: longs ahead ${next.long}, shorts ahead ${next.short} (r ${(next.r * 100).toFixed(1)}%)`);
+    const again = stored && prev !== stored ? ` — counted again from this close at ${Number(CFG.enterBps) / 100}% (the record was counted at ${stored.enterBps != null ? `${stored.enterBps / 100}%` : "an earlier threshold"})` : "";
+    log(P.pool.symbol, `streaks after day ${P.st.lastSettled}: longs ahead ${next.long}, shorts ahead ${next.short} (r ${(next.r * 100).toFixed(1)}%)${again}`);
   }
   writeAtomic(streakFile(dataRoot), JSON.stringify(all));
   return all;
@@ -687,7 +690,8 @@ export async function planAll(S, streaks, exits, { prices = null } = {}) {
     const queue = K.queueOfEvm(st.tiers, triples.map(([d, i, b]) => ({ i, depIn: bs.get(`${d}:${i}:${b}`).depIn })), exits.get(low(P.pool.address)) ?? []);
     const hs = await Promise.all(slots.map((x) => (ok(x) ? holdingsOf(x, cur) : null)));
     const others = K.othersAfterQueue(st, queue, slots.map((x, i) => ok(x) && { tier: x.tierIdx, after: hs[i].after }).filter(Boolean));
-    rows.push({ P, cur, slots, hs, others, L: others.long, S: others.short, value: st.lastValue, streak: streaks.pools[low(P.pool.address)] ?? { long: 0, short: 0 }, queue, dec: [null, null], fin: [null, null] });
+    // (a record counted at another entry threshold drives nothing: `plan` reads the streaks without counting them)
+    rows.push({ P, cur, slots, hs, others, L: others.long, S: others.short, value: st.lastValue, streak: K.streakFrom(streaks.pools[low(P.pool.address)], CFG) ?? { long: 0, short: 0 }, queue, dec: [null, null], fin: [null, null] });
   }
   // the stable vault's shared NAV, the leavers at this session and its room
   let shared = null;

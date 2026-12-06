@@ -87,6 +87,21 @@ test("the Base keeper gets nothing of root's: its own keys and spool, no lock fd
   assert.ok(sysrun.includes("--scope") && sysrun.includes("--uid=nobody") && sysrun.includes("MemoryMax=768M"));
 });
 
+test("Base Sepolia's thresholds reach the keeper under the wrapper's empty environment: from network-settings.json in its own app copy, not from cron or a shell (blind review of proposal 3, trap 1)", () => {
+  // exactly what the wrapper gave the keeper (`env -i` + its own list), the real keeper, `plan` (sends and writes
+  // nothing); an RPC that answers nothing: only its settings line is looked at
+  const seen = JSON.parse(fs.readFileSync(path.join(S, "keeper-seen.json"), "utf8")).env;
+  assert.ok(!Object.keys(seen).some((k) => /^VAULT_(ENTER|EXIT)_BPS$|^VAULT_STREAK$/.test(k)), "the wrapper sets no threshold");
+  const rpcFile = path.join(S, "dead-rpc"); fs.writeFileSync(rpcFile, "http://127.0.0.1:1\n");
+  const r = spawnSync(process.execPath, [path.join(REPO, "server/evm-vault/keeper.mjs"), "plan"], { cwd: S, encoding: "utf8", timeout: 90_000,
+    env: { ...seen, PATH: process.env.PATH, EVM_RPC_FILE: rpcFile, DATA_DIR: path.join(S, "plan-data"), NOTIFY_SPOOL: path.join(S, "plan-spool.jsonl"), NOTIFY_STATE: path.join(S, "plan-ns.json"), VAULT_RUN_DEADLINE_SECS: "10" } });
+  assert.match(r.stdout, /settings: a vault enters once its side is 3% ahead for 1 close in a row and leaves below 1% \(VAULT_ENTER_BPS, VAULT_EXIT_BPS, VAULT_STREAK from network-settings\.json base-sepolia\)/, r.stdout + r.stderr);
+  // a variable set by hand still wins (and a typo in one still stops it)
+  const r2 = spawnSync(process.execPath, [path.join(REPO, "server/evm-vault/keeper.mjs"), "plan"], { cwd: S, encoding: "utf8", timeout: 90_000,
+    env: { ...seen, PATH: process.env.PATH, EVM_RPC_FILE: rpcFile, DATA_DIR: path.join(S, "plan-data"), NOTIFY_SPOOL: path.join(S, "plan-spool.jsonl"), NOTIFY_STATE: path.join(S, "plan-ns.json"), VAULT_RUN_DEADLINE_SECS: "10", VAULT_ENTER_BPS: "2000", VAULT_EXIT_BPS: "500", VAULT_STREAK: "3" } });
+  assert.match(r2.stdout, /settings: a vault enters once its side is 20% ahead for 3 closes in a row and leaves below 5%\n/, r2.stdout + r2.stderr);
+});
+
 test("root restocks the desk with the seed key the keeper never sees", () => {
   const env = JSON.parse(fs.readFileSync(path.join(S, "restock-env.json"), "utf8"));
   assert.equal(env.RESTOCK_KEY_FILE, `${ROOTSEC}/base-vault-seed.key`); assert.equal(env.VAULT_DESK_KEY_FILE, `${ROOTSEC}/base-vault-desk.key`);

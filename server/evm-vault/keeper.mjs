@@ -12,12 +12,13 @@
 //   node server/evm-vault/keeper.mjs plan     computes and prints the plan; sends nothing, writes nothing
 //   env: EVM_CHAIN (base-sepolia), CLUSTER (= EVM_CHAIN: the alerts' network), EVM_RPC or EVM_RPC_FILE (a file whose
 //        first https URL is the RPC: a private URL never sits on a command line), DATA_DIR, ALPACA_ENV_FILE (the desk's
-//        second live price), NOTIFY_SPOOL / NOTIFY_STATE (alerts) and every VAULT_* / DESK_* setting of config.mjs
+//        second live price), NOTIFY_SPOOL / NOTIFY_STATE (alerts) and every VAULT_* / DESK_* setting of config.mjs —
+//        over the network's own values in network-settings.json (EVM_VAULT_SETTINGS: another file, for the tests)
 import fs from "node:fs";
 import path from "node:path";
 import { firstLine } from "../retry.mjs";
 import { notify, notifyFlush } from "../notify.mjs";
-import { parseConfig } from "./config.mjs";
+import { parseConfig, readNetworkSettings } from "./config.mjs";
 import { statusDirFrom, failStreak, writeStatus, readStatus, startRun, endRun, errorKind } from "./status.mjs";
 
 const CHAIN = process.env.EVM_CHAIN ?? "base-sepolia";
@@ -60,8 +61,9 @@ async function main() {
     // (fix review K5: one cause, one alert)
     if (prev) recordFailure(`the previous keeper run (started ${new Date(prev.at * 1000).toISOString()}) did not finish: killed at its timeout or crashed past every handler`);
   }
-  const { cfg, errors } = parseConfig(process.env);
+  const { cfg, errors } = parseConfig(process.env, readNetworkSettings(CHAIN));
   if (errors.length) throw new StartupError(`bad settings: ${errors.join("; ")}`);
+  log(`settings: a vault enters once its side is ${Number(cfg.enterBps) / 100}% ahead for ${cfg.streakCloses} close${cfg.streakCloses === 1 ? "" : "s"} in a row and leaves below ${Number(cfg.exitBps) / 100}%${cfg.networkSource ? ` (${cfg.fromNetwork.join(", ")} from ${cfg.networkSource})` : ""}`);
   if (mode === "run" && (!cfg.keeperKeyFile || !cfg.deskKeyFile)) throw new StartupError("VAULT_KEEPER_KEY_FILE and VAULT_DESK_KEY_FILE must be set");
   // the RPC from a file (chain.mjs reads EVM_RPC when the module loads)
   if (!process.env.EVM_RPC && process.env.EVM_RPC_FILE) {

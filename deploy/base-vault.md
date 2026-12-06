@@ -182,6 +182,26 @@ ssh -o BatchMode=yes -i /root/.ssh/sharepot_ops sharepot@207.180.222.242 "test -
 crontab -l > /tmp/cron.bak && { crontab -l | grep -qF '/root/stocklana/base-vault-keeper-cron.sh' || (crontab -l; grep -v '^#' /root/stocklana/repo/deploy/crontab-base-vault.txt | grep -v '^\s*$') | crontab -; }
 ```
 
+### 7b. The keeper's thresholds per network (server/evm-vault/network-settings.json)
+
+The wrapper runs the keeper under `env -i` with its paths only, so a `VAULT_ENTER_BPS=…` in a crontab or a shell never
+reaches it. A network's own thresholds live in `server/evm-vault/network-settings.json`, keyed by `EVM_CHAIN`, and
+travel with the reviewed code: deploy-base.sh's rsync of `server/` into `/srv/vault-keeper-base/app` (root-owned,
+read-only to `vaultkeeper-base`: the keeper cannot change its own thresholds). Order: environment > the network's
+entry > config.mjs's defaults (20 % ahead for 3 closes in a row, out below 5 %: a network without an entry, mainnet's).
+Base Sepolia since 2026-12-06: `VAULT_ENTER_BPS 300`, `VAULT_EXIT_BPS 100`, `VAULT_STREAK 1` — a vault fills the thin
+side at the gap after the first settled close that shows its side 3 % ahead (and the final queue still does), and
+leaves once that lead is below 1 %. Each run logs what is in force:
+`settings: a vault enters once its side is 3% ahead for 1 close in a row and leaves below 1% (… from network-settings.json base-sepolia)`.
+The streaks are kept with the threshold they were counted at: after a change, the next run counts each pool again from
+its latest settled close (the log adds "counted again from this close at 3%"). Nothing else changes on the host: no
+wrapper, setup or crontab edit. Check after the deploy:
+
+```bash
+(cd /srv/vault-keeper-base/app && runuser -u vaultkeeper-base -- env -i HOME=/srv/vault-keeper-base EVM_CHAIN=base-sepolia CLUSTER=base-sepolia DATA_DIR=/srv/vault-keeper-base/data ALPACA_ENV_FILE=/srv/vault-keeper-base/keys/alpaca-data.env /opt/node22/bin/node server/evm-vault/keeper.mjs plan | grep -E 'settings:|enters only|ahead')
+grep -E 'settings:|counted again' /root/stocklana/logs/vault-keeper-base-sepolia.log | tail -5
+```
+
 The root crontab is watched by the sentinel (`/root/ops/crontab/`): one added line is taken into its baseline. The
 Tokyo dashboard (`/root/stocklana/dash/perp.py`) reads `/api/health`'s `vaultKeeper` on its own, as `sperp.py` does for
 Solana: a stale or failing keeper, a missed gap, low or unknown ETH, an insolvent vault, the stable vault's sessions
@@ -199,7 +219,8 @@ blocked by a late pool or a stuck transaction turns red and goes to Telegram.
 - `ps -o user= -C node` while it runs shows `vaultkeeper-base` (the Solana keeper: `vaultkeeper`); `/srv/vault-keeper-base/keys/`
   has no `base-vault-seed.key`, `/srv/vault-keeper/keys/` no Base key.
 - After the first close of the new pools (the evening after the deploy): the vaults' days priced (`/api/vault-events?v=stable`:
-  `Closed`), the stock vaults half/half (`Traded`). After three closes with a side 20 % ahead the vaults act in the gap
+  `Closed`), the stock vaults half/half (`Traded`). Once a side is ahead by the network's threshold for its streak of
+  settled closes (Base Sepolia: 3 % after one close, 7b; the defaults: 20 % for three) the vaults act in the gap
   (20 min before the bell): the log shows the decisions and `desk +x.xx%`; after the cutoff `vaultKeeper[*].lastGap.result`
   is `done` or `none` (`missed` also sends a Telegram).
 - The old pools: `/api/days?pool=0x8344…` still answers; the job's log says `retired and empty …` once one holds nothing.

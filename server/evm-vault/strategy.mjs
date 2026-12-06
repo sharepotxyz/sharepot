@@ -53,6 +53,16 @@ export function queueOfEvm(tiers, batches, exits) {
   return { depIn, redShares };
 }
 
+// ---------------------------------------------------------------- streaks across a change of threshold
+/**
+ * The record a pool's streaks go on from (run.mjs, once per settled close): the stored one when it was counted at the
+ * entry threshold in force, else none — a count made at another threshold is no count at this one (at 20 % a pool 3 %
+ * ahead counts 0; at 3 % it counts). Without one the keeper counts again from the latest settled close, as after a close
+ * it missed: 1 if the side is ahead there (at the new threshold), else 0 — never more than the closes it has seen at it.
+ * A record from before 2026-12-06 carries no threshold: it is counted again once, at the first run with this code.
+ */
+export const streakFrom = (stored, cfg) => (stored && stored.enterBps != null && String(stored.enterBps) === String(cfg.enterBps) ? stored : null);
+
 // ---------------------------------------------------------------- the NAV of a close (the contracts' formula)
 /** VaultMath.navOf: { nav, navHi } from assets/liabilities rounded both ways, or { insolvent: why }. */
 export function navOf(aLo, aHi, lLo, lHi, ts) {
