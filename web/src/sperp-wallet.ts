@@ -10,7 +10,7 @@ import { getWallets } from "@wallet-standard/app";
 import type { Wallet, WalletAccount } from "@wallet-standard/base";
 import { Keypair, PublicKey, SystemProgram, Transaction, type TransactionInstruction } from "@solana/web3.js";
 import { createAssociatedTokenAccountIdempotentInstruction } from "@solana/spl-token";
-import { BN, CLUSTER, SPOOLS, SYSVAR_CLOCK_PUBKEY, clockOf, connection, dayPda, decodeDay, decodePool, decodePos, fillingDay, getMany, posPda, program, vaultPda, type RDay } from "./sperp-chain";
+import { BN, CLUSTER, SPOOLS, SREPLAYS, SYSVAR_CLOCK_PUBKEY, clockOf, connection, dayPda, decodeDay, decodePool, decodePos, fillingDay, getMany, posPda, program, vaultPda, type RDay } from "./sperp-chain";
 import { ataOf } from "./sperp-core";
 
 export type WalletChoice = { name: string; icon?: string; handle: unknown };
@@ -65,7 +65,7 @@ async function context(poolAddr: string, user: PublicKey, tier: number) {
 }
 
 async function buildIxs(user: PublicKey, call: { address: string; functionName: string; args: readonly unknown[] }): Promise<TransactionInstruction[]> {
-  const pool = SPOOLS.find((x) => x.address === call.address);
+  const pool = [...SPOOLS, ...SREPLAYS].find((x) => x.address === call.address);   // the demo replay pools too (2026-12-06)
   if (!pool) throw new Error("not one of this site's pools");
   const P = new PublicKey(pool.address), mint = new PublicKey(pool.token);
   const tokenProgram = (await connection.getAccountInfo(mint))!.owner;
