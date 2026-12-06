@@ -11,10 +11,13 @@
 // refuses users then (UserWindowClosed) while the vaults decide, and a bot never sends a transaction bound to fail.
 //   node server/solana-perp/bot.mjs          one run (cron)
 //   node server/solana-perp/bot.mjs status   addresses, SOL, tokens, positions
+//   node server/solana-perp/bot.mjs balance  the demo pools' balance step alone (DRY_RUN=1: the plan only)
 //   node server/solana-perp/bot.mjs keys     creates the missing bot keys (test networks only) and prints the addresses
 //                                            to put in solana-perps.json demoWallets
 // BOT_REPLAY=1 lets them trade the demo replay pools too (chain.mjs REPLAY_POOLS: minutes-long days), with a margin
 // of at most a quarter of such a day and no vaults; BOT_REPLAY=only acts on those pools alone (with FORCE=1: seed one).
+// Standing in for the vaults those pools lack, each such run ends with balanceDemo: the bull3x bot tops the long side
+// up so a visitor's Hedge there is fully matched (BOT_DEMO_HEADROOM, default 5 SPYx of exposure).
 // env: SOLANA_PERP_NET (devnet), CLUSTER_RPC, KEYS_DIR (~/secrets/bots-solana-perp), FAUCET_KEYPAIR,
 //      STATE_FILE (~/bots/solana-perp-state.json), BOTS (6), ACT_P (0.2), VAULT_P (0.1), DRY_RUN=1, FORCE=1 (act now),
 //      BOT_REPLAY (off)
@@ -162,6 +165,41 @@ async function act(b, pool, day, st) {
   log(b.tag, `${pool.symbol}: asked to enter tier ${tier} with ${Number(amount) / 1e8} ${pool.tokenSymbol} at day ${day}'s close (${await tx([await u.deposit(day, tier, amount)], [b.kp])})`);
 }
 
+/** How much more exposure the long side of a demo replay pool keeps than the short side (tokens × the tier's c, so 5
+ *  SPYx of Hedge): a visitor's Hedge of up to that much is fully matched there. */
+const DEMO_HEADROOM = BigInt(Math.round(Number(process.env.BOT_DEMO_HEADROOM ?? 5) * 1e8));
+const fmt = (x) => (Number(x) / 1e8).toFixed(3);
+/** A demo replay pool has no vaults, so after their turns the bots stand in for the stock vault (2026-12-07): when the
+ *  short side's exposure at the coming close (held, plus the entries waiting for it, less the long side's waiting exits)
+ *  plus DEMO_HEADROOM is more than the long side's, the bull3x bot enters Long 3x with its own SPYx for the gap. Its
+ *  wallet is labelled as ours like every bot; the live pools are never touched (their vaults do this). */
+async function balanceDemo(list) {
+  const b = list.find((x) => x.persona.name === "bull3x");
+  if (!b) return;
+  for (const pool of TRADED.filter((p) => p.replay)) {
+    try {
+      const now = await chainNow(), ps = await readPool(pool), open = await currentDay(pool, ps, now);
+      if (!(open && open.cutoff - ps.userLeadSecs > now + marginOf(pool))) { log(b.tag, `${pool.symbol}: demo balance: no open day to enter`); continue; }
+      let L = 0n, S = 0n;
+      for (const t of ps.tiers) {
+        const bs = open.batches[t.i] ?? [], dep = bs.reduce((a, x) => a + x.depIn, 0n);
+        const red = t.isLong && t.shares > 0n ? (bs.reduce((a, x) => a + x.redIn, 0n) * t.held) / t.shares : 0n;
+        const e = (t.held + dep - red) * BigInt(t.c);
+        if (t.isLong) L += e; else S += e;
+      }
+      const gap = S + DEMO_HEADROOM - L, long3 = ps.tiers.find((t) => t.isLong && t.c === 2);
+      if (gap <= 0n) { log(b.tag, `${pool.symbol}: demo balance: long ${fmt(L)} covers short ${fmt(S)} + ${fmt(DEMO_HEADROOM)}`); continue; }
+      if (!long3) { log(b.tag, `${pool.symbol}: demo balance: no Long 3x tier`); continue; }
+      let amount = (gap + BigInt(long3.c) - 1n) / BigInt(long3.c);
+      const bal = await tokenBalance(pool, b.addr);
+      if (amount > bal) amount = bal;
+      if (amount < ONE / 100n) { log(b.tag, `${pool.symbol}: demo balance: not enough ${pool.tokenSymbol} (short ${fmt(S)}, long ${fmt(L)})`); continue; }
+      const u = await userIxs(pool, b.addr, ps);
+      log(b.tag, `${pool.symbol}: demo balance: long ${fmt(L)} < short ${fmt(S)} + ${fmt(DEMO_HEADROOM)}: asked to enter Long 3x with ${fmt(amount)} ${pool.tokenSymbol} at day ${open.day}'s close (${await tx([await u.deposit(open.day, long3.i, amount)], [b.kp])})`);
+    } catch (e) { log(b.tag, `${pool.symbol}: demo balance FAILED: ${msg(e)}`); }
+  }
+}
+
 async function main() {
   const mode = process.argv[2] ?? "run";
   if (mode === "keys") {
@@ -180,6 +218,7 @@ async function main() {
     }
     return;
   }
+  if (mode === "balance") { await balanceDemo(list); return; }   // the demo pools' balance step alone (DRY_RUN=1: the plan only)
   const faucet = process.env.FAUCET_KEYPAIR && fs.existsSync(process.env.FAUCET_KEYPAIR) ? loadKey(process.env.FAUCET_KEYPAIR) : null;
   const st = loadState();
   for (const b of list) {
@@ -206,5 +245,6 @@ async function main() {
     } catch (e) { log(b.tag, "FAILED:", msg(e)); }
   }
   saveState(st);
+  await balanceDemo(list);
 }
 main().then(() => process.exit(0), (e) => { log("FAILED:", msg(e)); process.exit(1); });
