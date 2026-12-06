@@ -38,7 +38,7 @@ const check = (name, ok, extra = "") => { console.log(`  ${ok ? "ok  " : "FAIL"}
 await pool(admin, "setRates", 10, 100);   // 0.1 % entry/exit fee, funding up to 1 % a day: big enough to see
 for (const u of [treasury, alice, bob, carol, dave, eve]) { await send(u, TOKEN, erc20, "mint", [u.address, T(1000)]); await send(u, TOKEN, erc20, "approve", [POOL, 2n ** 255n]); }
 const t0 = Number((await pub.getBlock()).timestamp);
-const cut = [0, ...[1, 2, 3, 4, 5, 6, 7].map((k) => t0 + 3600 * k)];
+const cut = [0, ...[1, 2, 3, 4, 5, 6, 7].map((k) => t0 + 6 * 3600 * k)];   // the pool keeps days at least 6 h apart (MIN_DAY_GAP, version 2)
 await pool(admin, "schedule", cut.slice(1).map(BigInt));
 const close = async (day, value) => { await warp(cut[day] + 60); await pool(admin, "propose", BigInt(day), T(value), "0x" + "00".repeat(32)); await pool(admin, "settle", BigInt(day)); };
 const LONG2 = 0, HEDGE = 1, SHORT1 = 2, SHORT2 = 3;   // DeployPerp's tiers: c 1 1 2 3, long only the first
