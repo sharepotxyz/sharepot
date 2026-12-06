@@ -4,12 +4,16 @@
 # site with its event index and faucet, the demo bots, and a browser (puppeteer) that claims from the faucet, enters,
 # watches the closes settle, exits and withdraws — checking the numbers on screen against the program's own arithmetic.
 # Own ports (19899, site 15045) and ledger; leaves nothing running. About 12 minutes.
+# Needs puppeteer, which is not a dependency of the repo (it downloads a Chrome): `npm i --no-save puppeteer` in the
+# repo root, or PUPPETEER_FROM=<any file inside a project that has it>. WALLET sets the local key (default: a
+# throwaway one, see scripts/local-wallet.sh); E2E_DIR the results (default /tmp/sperp-e2e).
 #   anchor build -p sharepot_perp && scripts/solana-perp-e2e.sh
 set -euo pipefail
+# our host's tool directories; on any other machine they do not exist and PATH is as you have it
 export PATH=/root/stocklana/tools/node22/bin:/root/.cargo/bin:/root/.local/share/solana/install/active_release/bin:$PATH
 cd "$(dirname "$0")/.."
 PROGRAM_ID=HyjRRsY22B6WBYqUH44ztH2J77E7kMNQ4A24rYcVzQ7X
-WALLET=/root/stocklana/secrets/localnet-admin.json
+. scripts/local-wallet.sh
 export E2E_DIR="${E2E_DIR:-/tmp/sperp-e2e}"
 rm -rf "$E2E_DIR"; mkdir -p "$E2E_DIR"
 LEDGER="$E2E_DIR/ledger"

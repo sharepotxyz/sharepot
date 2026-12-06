@@ -11,5 +11,5 @@ trap 'rm -rf "$SRC"' EXIT
 git archive 79e8200 Cargo.toml Cargo.lock programs/sharepot-perp | tar -x -C "$SRC"
 mkdir -p "$OUT"
 CARGO_TARGET_DIR="$PWD/target/v1-build" nice -n 10 cargo build-sbf --manifest-path "$SRC/programs/sharepot-perp/Cargo.toml" \
-  --sbf-out-dir "$OUT" -- --offline
+  --sbf-out-dir "$OUT"
 rm -f "$OUT/sharepot_perp-keypair.json"
