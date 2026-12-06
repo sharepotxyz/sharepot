@@ -52,7 +52,25 @@ export const POOLS = (cfg.pools ?? []).filter((p) => isB58(p.mint) && isB58(p.po
   if (derived !== p.pool) throw new Error(`${CFG_FILE} ${NET}: ${p.symbol} pool ${p.pool} is not the PDA of mint ${p.mint} id ${p.id ?? 1} (${derived})`);
   return { symbol: p.symbol, tokenSymbol: p.tokenSymbol ?? `${p.symbol}x`, id: Number(p.id ?? 1), mint: p.mint, mainnetMint: isB58(p.mainnetMint) ? p.mainnetMint : null, address: p.pool, label: `sol-${p.symbol}` };
 });
+/** The demo replay pools (`replayPools` in the entry, same fields as `pools` plus `name`, the label every page shows,
+ *  and `replay`: { fixture (the recorded sessions, relative to the repo), daySecs (how long after the first request a
+ *  day closes: 300), idleSecs (the cutoff of a day nobody has used yet: 86400) }): a pool on the same program whose
+ *  value moves by SPY's real past total return, replayed in order, on a clock that runs on demand (replay.mjs). Never in POOLS: the daily job, its verifier, the
+ *  vaults and their keeper, the faucet and the bots only see POOLS; the site and `perp.mjs replay` see these too. */
+export const REPLAY_POOLS = (cfg.replayPools ?? []).filter((p) => isB58(p.mint) && isB58(p.pool) && /^[A-Z]{1,6}$/.test(p.symbol ?? "")).map((p) => {
+  const derived = poolPda(p.mint, p.id).toBase58();
+  if (!Number.isSafeInteger(p.id) || derived !== p.pool) throw new Error(`${CFG_FILE} ${NET}: replay pool ${p.symbol} ${p.pool} is not the PDA of mint ${p.mint} id ${p.id} (${derived})`);
+  if (POOLS.some((q) => q.symbol === p.symbol || q.address === p.pool)) throw new Error(`${CFG_FILE} ${NET}: replay pool ${p.symbol} has a live pool's symbol or address`);
+  const daySecs = Number(p.replay?.daySecs ?? 300), idleSecs = Number(p.replay?.idleSecs ?? 86_400), fixture = String(p.replay?.fixture ?? "server/fixtures/spy-replay.json");
+  if (!Number.isSafeInteger(daySecs) || daySecs < 10 || !Number.isSafeInteger(idleSecs) || idleSecs < 2 * daySecs || idleSecs > 29 * 86_400 || !/^[\w./-]+\.json$/.test(fixture) || fixture.includes("..")) throw new Error(`${CFG_FILE} ${NET}: replay pool ${p.symbol}: bad replay settings`);
+  return { symbol: p.symbol, tokenSymbol: p.tokenSymbol ?? "SPYx", id: p.id, mint: p.mint, mainnetMint: null, address: p.pool, label: `sol-${p.symbol}`, name: String(p.name ?? `${p.symbol} (demo)`).slice(0, 40), replay: { fixture, daySecs, idleSecs } };
+});
 /** The pools this run works on: all, or only PERP_SYMBOL's symbols (comma-separated). */
+/** The replay pools `perp.mjs replay` works on: all, or only PERP_SYMBOL's. */
+export function selectedReplayPools() {
+  const only = (process.env.PERP_SYMBOL ?? "").split(",").map((s) => s.trim().toUpperCase()).filter(Boolean);
+  return only.length ? REPLAY_POOLS.filter((p) => only.includes(p.symbol)) : REPLAY_POOLS;
+}
 export function selectedPools() {
   const only = (process.env.PERP_SYMBOL ?? "").split(",").map((s) => s.trim().toUpperCase()).filter(Boolean);
   const ps = only.length ? POOLS.filter((p) => only.includes(p.symbol)) : POOLS;
@@ -164,6 +182,9 @@ export const ix = {
   /** Books `owner`'s filled entries in `tier` (anyone; `payer` funds the position account if it does not exist yet). */
   credit: (pool, owner, tier, payer, days = []) => program.methods.credit(tier).accountsPartial({ pool: new PublicKey(pool.address), position: posPda(pool.address, owner, tier), owner: new PublicKey(owner), payer, systemProgram: SystemProgram.programId })
     .remainingAccounts(days.map((d) => ({ pubkey: dayPda(pool.address, d), isSigner: false, isWritable: false }))).instruction(),
+  /** Admin: moves scheduled day `day`'s cutoff (`next`: the following day, when `day` is not the last scheduled). */
+  reschedule: (pool, day, signer, cutoff, next = null) => program.methods.reschedule(new BN(cutoff)).accountsPartial({ pool: new PublicKey(pool.address), day: dayPda(pool.address, day), signer })
+    .remainingAccounts(next ? [{ pubkey: dayPda(pool.address, next), isSigner: false, isWritable: true }] : []).instruction(),
   schedule: (pool, day, signer, cutoff) => program.methods.schedule(new BN(cutoff)).accountsPartial({ pool: new PublicKey(pool.address), day: dayPda(pool.address, day), signer, systemProgram: SystemProgram.programId }).instruction(),
   propose: (pool, day, signer, value, evidence32) => program.methods.propose(new BN(value.toString()), [...evidence32]).accountsPartial({ pool: new PublicKey(pool.address), day: dayPda(pool.address, day), signer }).instruction(),
   reject: (pool, day, signer) => program.methods.reject().accountsPartial({ pool: new PublicKey(pool.address), day: dayPda(pool.address, day), signer }).instruction(),

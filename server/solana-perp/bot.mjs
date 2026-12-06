@@ -13,14 +13,17 @@
 //   node server/solana-perp/bot.mjs status   addresses, SOL, tokens, positions
 //   node server/solana-perp/bot.mjs keys     creates the missing bot keys (test networks only) and prints the addresses
 //                                            to put in solana-perps.json demoWallets
+// BOT_REPLAY=1 lets them trade the demo replay pools too (chain.mjs REPLAY_POOLS: minutes-long days), with a margin
+// of at most a quarter of such a day and no vaults; BOT_REPLAY=only acts on those pools alone (with FORCE=1: seed one).
 // env: SOLANA_PERP_NET (devnet), CLUSTER_RPC, KEYS_DIR (~/secrets/bots-solana-perp), FAUCET_KEYPAIR,
-//      STATE_FILE (~/bots/solana-perp-state.json), BOTS (6), ACT_P (0.2), VAULT_P (0.1), DRY_RUN=1, FORCE=1 (act now)
+//      STATE_FILE (~/bots/solana-perp-state.json), BOTS (6), ACT_P (0.2), VAULT_P (0.1), DRY_RUN=1, FORCE=1 (act now),
+//      BOT_REPLAY (off)
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { Keypair, LAMPORTS_PER_SOL, PublicKey, SystemProgram } from "@solana/web3.js";
 import { getAssociatedTokenAddressSync, createAssociatedTokenAccountIdempotentInstruction, createTransferCheckedInstruction, createMintToInstruction } from "@solana/spl-token";
-import { NET, POOLS, cfg, chainNow, conn, currentDay, fillingDay, normPos, posPda, program, readPool, send, tokenProgramOf, userIxs } from "./chain.mjs";
+import { NET, POOLS, REPLAY_POOLS, cfg, chainNow, conn, currentDay, fillingDay, normPos, posPda, program, readPool, send, tokenProgramOf, userIxs } from "./chain.mjs";
 import { STABLE, STOCK, USDC_MINT, VAULTS_ON, memberBookDays, memberShares, readMember, readVault, vaultIxs } from "../solana-vault/vchain.mjs";
 
 const HOME = process.env.HOME ?? os.homedir();
@@ -33,6 +36,10 @@ const ONE = 100_000_000n, SOL_MIN = 0.02 * LAMPORTS_PER_SOL, SOL_TOPUP = 0.05 * 
 const TOK_MIN = 2n * ONE, TOK_TOPUP = 10n * ONE;
 // no request in the last minutes before the user cutoff (it could land after it); a local test with minute-long days shortens it
 const MARGIN = Number(process.env.BOT_MARGIN_SECS ?? 300);
+const REPLAY = process.env.BOT_REPLAY ?? "";
+/** The pools the bots trade this run: the live ones, plus (BOT_REPLAY=1) or only (=only) the demo replay pools. */
+const TRADED = REPLAY === "only" ? REPLAY_POOLS : REPLAY === "1" ? [...POOLS, ...REPLAY_POOLS] : POOLS;
+const marginOf = (pool) => (pool.replay ? Math.min(MARGIN, Math.floor(pool.replay.daySecs / 4)) : MARGIN);
 const log = (...a) => console.log(new Date().toISOString(), ...a);
 const rand = (a, b) => a + Math.random() * (b - a);
 const msg = (e) => String(e?.message ?? e).split("\n")[0].replace(/https?:\/\/\S+/g, "<url>").slice(0, 140);
@@ -179,19 +186,19 @@ async function main() {
     try {
       const now = await chainNow();   // per bot: six bots' top-ups and requests can outlast the margin
       if (!(await topUp(b, faucet))) continue;
-      for (const pool of POOLS) {
-        const ps = await readPool(pool);
+      for (const pool of TRADED) {
+        const ps = await readPool(pool), vaultsHere = VAULTS_ON && !pool.replay;   // a replay pool has no vaults
         await withdraw(b, pool, ps);
-        if (VAULTS_ON && b.persona.vaults.length) await vaultClaims(b, pool);
+        if (vaultsHere && b.persona.vaults.length) await vaultClaims(b, pool);
         // users (and vault members) stop at the user cutoff: no request after it minus the margin
         const open = await currentDay(pool, ps, now), key = `${pool.address}:${b.addr.toBase58()}`;
-        const userOpen = open && open.cutoff - ps.userLeadSecs > now + MARGIN;
+        const userOpen = open && open.cutoff - ps.userLeadSecs > now + marginOf(pool);
         if (userOpen && st.acted[key] !== open.day && (FORCE || Math.random() < ACT_P)) {
           await act(b, pool, open.day, ps);
           st.acted[key] = open.day; saveState(st);
         }
         const vkey = `${key}:vault`;
-        if (VAULTS_ON && b.persona.vaults.length && userOpen && st.acted[vkey] !== open.day && (FORCE || Math.random() < VAULT_P)) {
+        if (vaultsHere && b.persona.vaults.length && userOpen && st.acted[vkey] !== open.day && (FORCE || Math.random() < VAULT_P)) {
           await vaultAct(b, pool, open.day);
           st.acted[vkey] = open.day; saveState(st);
         }

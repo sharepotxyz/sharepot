@@ -1,6 +1,7 @@
 // SharePot Perp on Solana (solana.sharepot.xyz): the network, the program and the reads every page shares. Decided at
 // build time (scripts/build-solana-perp.sh): VITE_SPERP_CLUSTER (devnet / localnet / mainnet), VITE_SPERP_RPC,
-// VITE_SPERP_PROGRAM_ID, VITE_SPERPS (the pools as JSON, from server/solana-perps.json). The pages are the Base
+// VITE_SPERP_PROGRAM_ID, VITE_SPERPS (the pools as JSON, from server/solana-perps.json), VITE_SPERP_REPLAYS (the demo
+// replay pools: minutes-long days replaying SPY's recorded moves, server/solana-perp/replay.mjs). The pages are the Base
 // site's (perp.ts, perp-me.ts, perp-history.ts); vite.sperp.config.ts swaps in the Solana versions of the modules
 // they import (sperp-core for perp-core, sperp-wallet for wallet-evm, sperp-shell for perp-shell).
 import { AnchorProvider, BN, Program, type Idl } from "@coral-xyz/anchor";
@@ -23,8 +24,11 @@ const suffix = CLUSTER === "mainnet" ? "" : CLUSTER === "devnet" ? "?cluster=dev
 export const explorerTx = (sig: string) => (isSig(sig) ? `https://explorer.solana.com/tx/${sig}${suffix}` : "");
 export const explorerAddr = (a: string) => (isB58(a) ? `https://explorer.solana.com/address/${a}${suffix}` : "");
 
-/** One pool: the stock, its token (the mint the pool takes) and the pool account. */
-export type SPool = { symbol: string; tokenSymbol: string; address: string; token: string; retired: boolean };
+/** A demo replay pool: its name on every page, its day length, and the recorded sessions it replays. */
+/** `daySecs`: how long after a day's first request it closes; `idleSecs`: when a day nobody uses closes. */
+export type Demo = { name: string; daySecs: number; idleSecs: number; from: string | null; to: string | null; sessions: number | null; file: string };
+/** One pool: the stock, its token (the mint the pool takes) and the pool account; `demo` on a replay pool. */
+export type SPool = { symbol: string; tokenSymbol: string; address: string; token: string; retired: boolean; demo?: Demo };
 function pools(): SPool[] {
   try {
     const raw = JSON.parse((import.meta.env.VITE_SPERPS as string | undefined) ?? "[]");
@@ -33,6 +37,18 @@ function pools(): SPool[] {
   } catch { return []; }
 }
 export const SPOOLS = pools();
+const ymd = (s: unknown) => (typeof s === "string" && /^\d{4}-\d{2}-\d{2}$/.test(s) ? s : null);
+function replays(): SPool[] {
+  try {
+    const raw = JSON.parse((import.meta.env.VITE_SPERP_REPLAYS as string | undefined) ?? "[]");
+    return (Array.isArray(raw) ? raw : []).filter((p: any) => p && isB58(p.pool) && isB58(p.mint) && /^[A-Z]{1,6}$/.test(p.symbol ?? "") && /^[A-Za-z]{1,8}$/.test(p.tokenSymbol ?? "") && Number.isSafeInteger(p.daySecs) && p.daySecs >= 10
+        && !SPOOLS.some((q) => q.symbol === p.symbol || q.address === p.pool))
+      .map((p: any) => ({ symbol: p.symbol, tokenSymbol: p.tokenSymbol, address: p.pool, token: p.mint, retired: false,
+        demo: { name: String(p.name ?? `${p.symbol} (demo)`).slice(0, 40), daySecs: p.daySecs, idleSecs: Number.isSafeInteger(p.idleSecs) ? p.idleSecs : 86_400, from: ymd(p.from), to: ymd(p.to), sessions: Number.isSafeInteger(p.sessions) ? p.sessions : null, file: String(p.file ?? "") } }));
+  } catch { return []; }
+}
+/** The demo replay pools: shown as their own tab, never among SPOOLS (texts, the wallet's balances, the faucet). */
+export const SREPLAYS = replays();
 
 export const dayPda = (pool: string, d: number) => PublicKey.findProgramAddressSync([Buffer.from("day"), new PublicKey(pool).toBuffer(), new BN(d).toArrayLike(Buffer, "le", 8)], PROGRAM_ID)[0];
 export const posPda = (pool: string, owner: string, tier: number) => PublicKey.findProgramAddressSync([Buffer.from("pos"), new PublicKey(pool).toBuffer(), new PublicKey(owner).toBuffer(), Buffer.from([tier])], PROGRAM_ID)[0];

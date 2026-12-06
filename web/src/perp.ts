@@ -91,7 +91,7 @@ function marketCard(s: St) {
   // three tiles (they wrap, never squeeze): the next close, the last settled close, the funding rate
   const tile = (label: string, value: string, sub: string, sub2 = "") => `<div class="ptile"><span>${esc(label)}</span><b>${esc(value)}</b>${sub ? `<small>${esc(sub)}</small>` : ""}${sub2 ? `<small>${esc(sub2)}</small>` : ""}</div>`;
   const tiles = `<div class="ptiles">
-    ${!s.open ? tile(pt("mk.nextClose"), pt("mk.noneScheduled"), "") : tile(pt("mk.nextClose"), s.open.cutoff > now ? left(s.open.cutoff, now) : fmtTime(s.open.cutoff), s.open.cutoff > now ? fmtTime(s.open.cutoff) : "", s.open.cutoff > now ? ext.deadlineNote(s.open.cutoff, now, s.pool) : "")}
+    ${!s.open ? tile(pt("mk.nextClose"), pt("mk.noneScheduled"), "") : ((nc) => nc ? tile(pt("mk.nextClose"), nc.value, nc.sub, nc.sub2) : tile(pt("mk.nextClose"), s.open!.cutoff > now ? left(s.open!.cutoff, now) : fmtTime(s.open!.cutoff), s.open!.cutoff > now ? fmtTime(s.open!.cutoff) : "", s.open!.cutoff > now ? ext.deadlineNote(s.open!.cutoff, now, s.pool) : ""))(ext.nextCloseTile(s, now))}
     ${s.settled ? ((lc) => tile(lc?.label ?? pt("mk.lastClose"), usd(px), lc?.sub ?? fmtDate(s.settled!.cutoff), lc?.sub2 ?? ""))(ext.lastCloseTile(s)) : tile(pt("mk.lastClose"), "—", pt("mk.noCloseYet"))}
     ${tile(pt("mk.funding"), pt("mk.fundDay", { pct: pct(Math.abs(f), 3) }), pt("mk.fundYear", { who, pct: pct(Math.abs(f) * 252, 1) }))}
   </div>`;
@@ -215,7 +215,7 @@ function render() {
     return;
   }
   // one flat list in reading order (phones); on wide screens the order panel takes the right column (perp.css)
-  const problem = (st.problem ? `<div class="card pwarn">${esc(pt("ord.problem", { why: st.problem }))}</div>` : "")
+  const problem = ext.poolNote(st.pool) + (st.problem ? `<div class="card pwarn">${esc(pt("ord.problem", { why: st.problem }))}</div>` : "")
     + (st.pool.retired ? `<div class="card pwarn">${esc(pt("ret.banner", { sym: st.pool.symbol }))}</div>` : "")
     // a later read failed: what is shown is the last good one, and says from when
     + (loadErr && lastOkAt ? `<div class="card pwarn perr" title="${esc(loadErr)}"><p>${esc(pt("err.stale", { time: new Date(lastOkAt).toLocaleTimeString(LOCALE, { hour: "2-digit", minute: "2-digit" }) }))}</p>${retryBtn}</div>` : "");

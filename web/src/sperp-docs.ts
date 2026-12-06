@@ -1,6 +1,6 @@
 // SharePot Perp on Solana — how it works (/docs): perp-docs.ts with the Solana text (sperp-i18n/docs.<lang>.json over
 // the Base page's perp-i18n/docs.<lang>.json) and the program and pool accounts in place of the Base contracts.
-import { ALL_POOLS, POOLS, PL, addrLink, esc, symbolList, tokenList } from "./sperp-core";
+import { ALL_POOLS, DEMO_POOLS, POOLS, PL, addrLink, demoDay, esc, poolLabel, pt, symbolList, tokenList } from "./sperp-core";
 import { PROGRAM_ID, explorerAddr } from "./sperp-chain";
 const RETIRED = ALL_POOLS.filter((p) => p.retired);
 import { health, mountShell, onHealth } from "./sperp-shell";
@@ -22,6 +22,8 @@ function render() {
   const prog = PROGRAM_ID.toBase58();
   const contracts = `<dl class="pkv"><dt>${esc(dt("d.contracts.program"))}</dt><dd>${addrLink(prog, prog)}</dd></dl><p><a href="${esc(explorerAddr(prog))}" target="_blank" rel="noopener">${esc(dt("d.contracts.verified"))}</a></p>`
     + POOLS.map((p) => `<h3>${esc(p.symbol)}</h3><dl class="pkv"><dt>${esc(dt("d.contracts.pool"))}</dt><dd>${addrLink(p.address, p.address)}</dd><dt>${tokLabel(p.tokenSymbol)}</dt><dd>${addrLink(p.token, p.token)}</dd></dl>`).join("")
+    // the demo replay pools: the same program and token, their own pool account
+    + DEMO_POOLS.map((p) => `<h3>${esc(poolLabel(p))}</h3><p class="note">${esc(pt("demo.chip", { len: p.demo ? demoDay(p.demo) : "" }))}</p><dl class="pkv"><dt>${esc(dt("d.contracts.pool"))}</dt><dd>${addrLink(p.address, p.address)}</dd><dt>${tokLabel(p.tokenSymbol)}</dt><dd>${addrLink(p.token, p.token)}</dd></dl>`).join("")
     + (RETIRED.length ? `<p class="note">${esc(dt("d.contracts.old"))}</p><ul class="pours">${RETIRED.map((p) => `<li>${esc(p.symbol)} · ${addrLink(p.address, p.address)}</li>`).join("")}</ul>` : "") + `${dt("d.contracts.api")}
     ${health.demoWallets.length || health.treasury ? `<h3>${esc(dt("d.ours.h"))}</h3><p>${dt("d.ours.b")}</p><ul class="pours">${health.treasury ? `<li>${addrLink(health.treasury, health.treasury)} · ${esc(dt("d.ours.treasury"))}</li>` : ""}${health.demoWallets.map((a) => `<li>${addrLink(a, a)} · ${esc(dt("d.ours.bot"))}</li>`).join("")}</ul>` : ""}`;
   const body = (s: string) => (s === "contracts" ? contracts : dt(`d.${s}.b`));
