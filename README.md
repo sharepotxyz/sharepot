@@ -158,7 +158,7 @@ local validator (see [`scripts/local-wallet.sh`](scripts/local-wallet.sh)).
 ```bash
 npm ci && (cd server && npm ci) && (cd web && npm ci)
 anchor build -p sharepot_perp && anchor build -p sharepot_vault   # a "Program ID mismatch" notice is expected: no keypair
-(cd server && node --test solana-perp/*.test.mjs solana-vault/*.test.mjs)   # the job, site, prices, keeper (95 tests)
+(cd server && node --test solana-perp/*.test.mjs solana-vault/*.test.mjs)   # the job, site, prices, keeper (97 tests)
 bash scripts/test-perp-local.sh     # 62 native tests, then the program on a fresh local validator
 bash scripts/test-vault-local.sh    # 77 vault + 62 perp native tests, then both programs on a local validator
 npm i --no-save puppeteer           # the end-to-end runs drive a browser wallet (puppeteer downloads a Chrome)
