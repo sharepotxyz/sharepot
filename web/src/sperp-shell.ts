@@ -21,13 +21,13 @@ const HERE = PERP_SITES.find((c) => c.key === "sol")!;
 // ---------------------------------------------------------------- site API flags
 /** /api/health: whether this site has a faucet, and which wallets are ours (demo bots, the treasury); the vaults' test
  *  USDC mint and the pool's user lead (seconds before each bell when ordinary requests stop), null until known. */
-export const health: { faucet: boolean; demoWallets: string[]; treasury: string | null; usdcMint: string | null; userLeadSecs: number | null; vaults: { kind: number; vault: string; authority: string }[] } =
-  { faucet: false, demoWallets: [], treasury: null, usdcMint: null, userLeadSecs: null, vaults: [] };
-/** "bot" / "treasury" when `addr` is one of ours, else null (base58 keys compare exactly). */
+export const health: { faucet: boolean; demoWallets: string[]; testWallets: string[]; treasury: string | null; usdcMint: string | null; userLeadSecs: number | null; vaults: { kind: number; vault: string; authority: string }[] } =
+  { faucet: false, demoWallets: [], testWallets: [], treasury: null, usdcMint: null, userLeadSecs: null, vaults: [] };
+/** "bot" / "test" / "treasury" when `addr` is one of ours, else null (base58 keys compare exactly). */
 /** "stable" / "stock" when `addr` is one of the vaults (its account or its Authority, the perp position's owner), else
  *  null: the same export as perp-shell's (the shared /me page asks it; the vaults are fee-free, 2026-12-04). */
 export const vaultKind = (addr: string) => { const v = health.vaults.find((x) => x.vault === addr || x.authority === addr); return v ? (v.kind === 0 ? "stable" : "stock") : null; };
-export const oursKind = (addr: string) => (health.demoWallets.includes(addr) ? "bot" : health.treasury && health.treasury === addr ? "treasury" : null);
+export const oursKind = (addr: string) => (health.demoWallets.includes(addr) ? "bot" : health.testWallets.includes(addr) ? "test" : health.treasury && health.treasury === addr ? "treasury" : null);
 const healthListeners: (() => void)[] = [];
 export const onHealth = (fn: () => void) => { healthListeners.push(fn); };
 // A few tries: until it answers, nothing can be sent (geo.known stays false).
@@ -43,6 +43,7 @@ loadHealth().then((h) => {
   geo.known = true; geo.blocked = h.blocked === true;
   health.faucet = !!h?.faucet;
   health.demoWallets = Array.isArray(h?.demoWallets) ? h.demoWallets.filter(isB58) : [];
+  health.testWallets = Array.isArray(h?.testWallets) ? h.testWallets.filter(isB58) : [];
   health.treasury = isB58(h?.treasury) ? h.treasury : null;
   health.usdcMint = isB58(h?.usdcMint) ? h.usdcMint : null;
   health.userLeadSecs = Number.isSafeInteger(h?.userLeadSecs) && h.userLeadSecs >= 0 ? h.userLeadSecs : null;

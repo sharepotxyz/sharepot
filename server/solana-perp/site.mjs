@@ -80,6 +80,8 @@ if (!POOLS.length) throw new Error(`solana-perps ${NET}: no pools`);
 const src = sourcesFor();
 const isB58 = (s) => typeof s === "string" && /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(s);
 const DEMO = (cfg.demoWallets ?? []).filter(isB58);
+/** Our own throwaway wallets (browser checks, audits, the demo video), labelled as ours like the demo bots. */
+const TEST_WALLETS = (cfg.testWallets ?? []).filter(isB58);
 let TREASURY = null, USER_LEAD = null, POOL_VAULTS = [];
 // the treasury and the user lead can change (perp configure): re-read every minute
 const readFirstPool = () => readPool(POOLS[0]).then((p) => { TREASURY = p.treasury; USER_LEAD = p.userLeadSecs; POOL_VAULTS = (p.vaults ?? []).filter((v) => v && v !== "11111111111111111111111111111111"); }).catch(() => {});
@@ -557,7 +559,7 @@ const server = http.createServer(async (req, res) => {
     if (/^\/enter\/[a-z0-9]{1,12}\/?$/.test(p) && (req.method === "GET" || req.method === "HEAD")) { res.writeHead(302, { location: "/", "cache-control": "no-store", ...SEC }); return res.end(); }
     if (p === "/api/health") {
       const keeper = VAULTS.length ? SITES.filter((S) => !S.pool.replay).map(keeperHealth) : [];   // a demo replay pool has no vaults
-      return json(res, 200, { ok: !keeper.some((k) => k.stale || k.failing), chain: CHAIN_KEY, cluster: cfg.cluster ?? NET, programId: programId.toBase58(), perp: POOLS[0].address, pools: POOL_LIST, faucet: !!faucet, demoWallets: DEMO, treasury: TREASURY, country: country(req) || null, blocked: isBlocked(req), indexedAt: indexedAt(), indexBehind: SITES.some((S) => !!S.syncError),
+      return json(res, 200, { ok: !keeper.some((k) => k.stale || k.failing), chain: CHAIN_KEY, cluster: cfg.cluster ?? NET, programId: programId.toBase58(), perp: POOLS[0].address, pools: POOL_LIST, faucet: !!faucet, demoWallets: DEMO, testWallets: TEST_WALLETS, treasury: TREASURY, country: country(req) || null, blocked: isBlocked(req), indexedAt: indexedAt(), indexBehind: SITES.some((S) => !!S.syncError),
         vaults: VAULTS, usdcMint: USDC_MINT?.toBase58() ?? null, userLeadSecs: USER_LEAD, vaultKeeper: keeper, replayPools: REPLAY_LIST });
     }
     if (p === "/api/vault-plan") {

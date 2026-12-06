@@ -63,6 +63,8 @@ if (!POOLS.length) throw new Error(`chains.json ${CHAIN_KEY}: no perp pools`);
 // perpDemoWallets) and the treasury (read from the first live pool; every live pool has the same: the platform's fee
 // account since 2026-12-04; the vaults are fee-free as listed vaults). The contest's rules disqualify presenting them as users.
 const DEMO = (chainCfg.perpDemoWallets ?? []).filter((a) => /^0x[0-9a-fA-F]{40}$/.test(a));
+/** Our own throwaway wallets (browser checks, audits, the demo video), labelled as ours like the demo bots. */
+const TEST_WALLETS = (chainCfg.perpTestWallets ?? []).filter((a) => /^0x[0-9a-fA-F]{40}$/.test(a));
 let TREASURY = null, USER_LEAD = null;
 const FIRST_LIVE = POOLS.find((p) => !p.retired) ?? POOLS[0];
 // the treasury and the user lead can change (setTreasury, setUserLead): re-read every minute
@@ -506,7 +508,7 @@ const server = http.createServer(async (req, res) => {
     // `country` is what Cloudflare says about the caller (null = no CF-IPCountry header arrived: the US block would be off)
     if (p === "/api/health") {
       const keeper = VAULTS ? keeperHealth() : [];
-      return json(res, 200, { ok: !keeper.some((k) => k.bad), chain: CHAIN_KEY, chainId: chainCfg.chainId, perp: LIVE[0].pool.address, pools: POOL_LIST, retiredPools: RETIRED_LIST, faucet: !!faucet, demoWallets: DEMO, treasury: TREASURY, country: country(req) || null, blocked: isBlocked(req), indexedAt: indexedAt(), indexBehind: [...SITES, ...VSTORES].some((S) => !!S.syncError),
+      return json(res, 200, { ok: !keeper.some((k) => k.bad), chain: CHAIN_KEY, chainId: chainCfg.chainId, perp: LIVE[0].pool.address, pools: POOL_LIST, retiredPools: RETIRED_LIST, faucet: !!faucet, demoWallets: DEMO, testWallets: TEST_WALLETS, treasury: TREASURY, country: country(req) || null, blocked: isBlocked(req), indexedAt: indexedAt(), indexBehind: [...SITES, ...VSTORES].some((S) => !!S.syncError),
         vaults: VAULTS, usdc: USDC, userLeadSecs: USER_LEAD, vaultKeeper: keeper });
     }
     if (p === "/api/vault-plan") {

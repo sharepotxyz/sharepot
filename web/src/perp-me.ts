@@ -113,7 +113,7 @@ function render() {
   const kind = who ? oursKind(who) : null;
   const other = !!who && hex(fromUrl, 40) && who.toLowerCase() !== (getSession()?.address ?? "").toLowerCase();
   const bad = fromUrl != null && !hex(fromUrl, 40) ? `<div class="card pwarn">${esc(pt(who ? "me.badAddr" : "me.badAddrNone", { a: fromUrl.slice(0, 60) }))}</div>` : "";
-  const head = `<section class="phero" id="pmehead"><h1>${esc(pt(other ? "me.titleOther" : "me.title"))}</h1>${bad}${who ? `<p>${esc(pt(hex(fromUrl, 40) ? "me.viewing" : "me.yours", { addr: short(who) }))}</p>` : ""}${kind ? `<div class="card pwarn">${esc(pt(kind === "bot" ? "me.isBot" : "me.isTreasury"))}</div>` : ""}</section>`;
+  const head = `<section class="phero" id="pmehead"><h1>${esc(pt(other ? "me.titleOther" : "me.title"))}</h1>${bad}${who ? `<p>${esc(pt(hex(fromUrl, 40) ? "me.viewing" : "me.yours", { addr: short(who) }))}</p>` : ""}${kind ? `<div class="card pwarn">${esc(pt(kind === "bot" ? "me.isBot" : kind === "test" ? "me.isTest" : "me.isTreasury"))}</div>` : ""}</section>`;
   if (!who) { root.innerHTML = head + `<div class="card"><p class="note">${esc(pt("me.connect"))}</p></div>`; return; }
   if (!act || !views) {
     root.innerHTML = head + (err ? `<div class="card pwarn perr" title="${esc(err)}"><p>${esc(pt("me.posErr"))}</p><button class="ghost" id="pretry">${esc(pt("err.retry"))}</button></div>` : `<div class="note">${esc(pt("loading"))}</div>`);
