@@ -22,7 +22,7 @@ let st: St | null = null, mine: Mine | null = null, loadErr = "";
 let lastOkAt = 0, retryTimer = 0;
 /** Each pool's last settled close, for the tabs (null = none yet; missing = not read yet). */
 const closes: Record<string, number | null> = {};
-let pick = 0, amountStr = "", busy = false, decayOpen = false;
+let pick = 0, picked = false, amountStr = "", busy = false, decayOpen = false;   // picked: the visitor chose a tier (else ext.defaultTier)
 const msgs: Record<string, string> = {};   // per action: the last result line (ok / error), HTML
 const exitStr: Record<number, string> = {};
 
@@ -214,6 +214,7 @@ function render() {
     bindPoolTabs(switchPool); const rb = document.getElementById("pretry"); if (rb) rb.onclick = () => { loadErr = ""; render(); refresh(); };
     return;
   }
+  if (!picked && ext.defaultTier) { const i = st.tiers.findIndex((t) => tierKey(t) === ext.defaultTier); if (i >= 0) pick = i; }
   // one flat list in reading order (phones); on wide screens the order panel takes the right column (perp.css)
   const problem = ext.poolNote(st.pool) + (st.problem ? `<div class="card pwarn">${esc(pt("ord.problem", { why: st.problem }))}</div>` : "")
     + (st.pool.retired ? `<div class="card pwarn">${esc(pt("ret.banner", { sym: st.pool.symbol }))}</div>` : "")
@@ -239,7 +240,7 @@ async function run(key: string, fn: () => Promise<string>) {
 function bind() {
   bindPoolTabs(switchPool);
   const rb = document.getElementById("pretry"); if (rb) rb.onclick = () => refresh();
-  document.querySelectorAll<HTMLButtonElement>("button[data-tier]").forEach((b) => (b.onclick = () => { pick = Number(b.dataset.tier); render(); }));
+  document.querySelectorAll<HTMLButtonElement>("button[data-tier]").forEach((b) => (b.onclick = () => { pick = Number(b.dataset.tier); picked = true; render(); }));
   const dec = document.querySelector<HTMLDetailsElement>(".pdecay"); if (dec) dec.ontoggle = () => { decayOpen = dec.open; };
   const amt = document.getElementById("pamount") as HTMLInputElement | null;
   if (amt) amt.oninput = () => { amountStr = amt.value; render(); };
