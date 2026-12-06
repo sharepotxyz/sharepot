@@ -98,3 +98,8 @@
 .pkeybox textarea{width:100%;font-size:12.5px;word-break:break-all;resize:none}
 .pkeybox button{min-height:44px}
 .pkeybox p{margin:0}
+
+/* the demo replay pool: its banner, its tab and its chip are marked, so it is never taken for the SPY pool */
+.card.pdemo{border-left:4px solid var(--warn-fg);background:var(--warn-bg);margin-bottom:16px}.card.pdemo p{margin:0}.card.pdemo p+p{margin-top:8px}
+.pstock.pdemotab b{color:var(--warn-fg)}
+.pchip.pdemochip{background:var(--warn-bg);color:var(--warn-fg)}

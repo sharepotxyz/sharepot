@@ -10,7 +10,7 @@ import en from "./perp-i18n/en.json";
 import zhTW from "./perp-i18n/zh-TW.json";
 import solEn from "./sperp-i18n/en.json";
 import solZhTW from "./sperp-i18n/zh-TW.json";
-import { IS_TEST, SPOOLS, SYSVAR_CLOCK_PUBKEY, clockOf, connection, dayPda, decodeDay, decodePool, decodePos, explorerAddr, explorerTx, fillingDay, getMany, isB58, posPda, type RDay, type SPool } from "./sperp-chain";
+import { IS_TEST, SPOOLS, SREPLAYS, SYSVAR_CLOCK_PUBKEY, clockOf, connection, dayPda, decodeDay, decodePool, decodePos, explorerAddr, explorerTx, fillingDay, getMany, isB58, posPda, type RDay, type SPool } from "./sperp-chain";
 
 // ---------------------------------------------------------------- language
 const DICTS: Record<string, Record<string, string>> = { en: { ...en, ...solEn }, "zh-TW": { ...zhTW, ...solZhTW } };
@@ -73,18 +73,26 @@ export async function api<T = any>(path: string): Promise<T> {
 
 // ---------------------------------------------------------------- pools
 export type Pool = SPool;
+/** The live pools (what the texts, the wallet's balances and the faucet name). */
 export const POOLS: Pool[] = SPOOLS;
-export const ALL_POOLS: Pool[] = POOLS;
-export const poolLabel = (p: Pool) => (p.retired ? pt("pool.old", { sym: p.symbol }) : p.symbol);
+/** The demo replay pools (sperp-chain.ts SREPLAYS): a tab of their own, labelled as a demo everywhere. */
+export const DEMO_POOLS: Pool[] = SREPLAYS;
+export const ALL_POOLS: Pool[] = [...POOLS, ...DEMO_POOLS];
+const TAB_POOLS = ALL_POOLS.filter((p) => !p.retired);
+export const poolLabel = (p: Pool) => (p.demo ? p.demo.name : p.retired ? pt("pool.old", { sym: p.symbol }) : p.symbol);
 const NAMES: Record<string, string> = { SPY: "S&P 500 ETF", QQQ: "Nasdaq-100 ETF", NVDA: "NVIDIA", TSLA: "Tesla" };
-export const poolName = (p: Pool) => NAMES[p.symbol] ?? p.symbol;
+/** "5 min" / "30 s" / "24 h": a duration as the demo pool's texts give it. */
+export const durText = (secs: number) => (secs % 3600 === 0 ? pt("demo.hrs", { n: secs / 3600 }) : secs % 60 ? pt("demo.secs", { n: secs }) : pt("demo.mins", { n: secs / 60 }));
+/** How long after its first request a demo day closes. */
+export const demoDay = (d: { daySecs: number }) => durText(d.daySecs);
+export const poolName = (p: Pool) => (p.demo ? pt("demo.tabSub", { len: demoDay(p.demo) }) : NAMES[p.symbol] ?? p.symbol);
 const PICK_KEY = "sharepot.sperp.pool";
 export function pickedPool(): Pool | null {
   const q = new URLSearchParams(location.search), addr = q.get("pool") ?? "";
   if (addr) { const p = ALL_POOLS.find((x) => x.address === addr); if (p) return p; }
   let want = (q.get("s") ?? "").toUpperCase();
   if (!want) try { want = localStorage.getItem(PICK_KEY) ?? ""; } catch {}
-  return POOLS.find((p) => p.symbol === want) ?? POOLS[0] ?? null;
+  return TAB_POOLS.find((p) => p.symbol === want) ?? POOLS[0] ?? TAB_POOLS[0] ?? null;
 }
 export function setPickedPool(p: Pool) {
   try { localStorage.setItem(PICK_KEY, p.symbol); } catch {}
@@ -94,9 +102,10 @@ const cjkSpace = (s: string) => s.replace(/([A-Za-z0-9])([一-鿿])/g, "$1 $2").
 const listOf = (items: string[], type: "conjunction" | "disjunction") => { try { return cjkSpace(new (Intl as any).ListFormat(LOCALE, { style: "long", type }).format(items) as string); } catch { return items.join(", "); } };
 export const symbolList = (type: "conjunction" | "disjunction" = "conjunction") => listOf(POOLS.map((p) => p.symbol), type);
 export const tokenList = (type: "conjunction" | "disjunction" = "conjunction") => listOf(POOLS.map((p) => p.tokenSymbol), type);
-export const poolTabs = (cur: Pool, extra: (p: Pool) => string = () => "") => POOLS.length < 2 ? "" : `<div class="pstocks" role="tablist">${POOLS.map((p) =>
-  `<button role="tab" aria-selected="${p === cur}" class="pstock${p === cur ? " on" : ""}" data-pool="${esc(p.symbol)}"><b>${esc(p.symbol)}</b><small>${esc(poolName(p))}</small>${extra(p)}</button>`).join("")}</div>`;
-export const bindPoolTabs = (go: (p: Pool) => void) => document.querySelectorAll<HTMLButtonElement>("button[data-pool]").forEach((b) => (b.onclick = () => { const p = POOLS.find((x) => x.symbol === b.dataset.pool); if (p) { setPickedPool(p); go(p); } }));
+// a demo pool's tab says "Demo" and its day length, never a price (the page's `extra` is the live pools' last close)
+export const poolTabs = (cur: Pool, extra: (p: Pool) => string = () => "") => TAB_POOLS.length < 2 ? "" : `<div class="pstocks" role="tablist">${TAB_POOLS.map((p) =>
+  `<button role="tab" aria-selected="${p === cur}" class="pstock${p === cur ? " on" : ""}${p.demo ? " pdemotab" : ""}" data-pool="${esc(p.symbol)}"><b>${esc(p.demo ? pt("demo.tab") : p.symbol)}</b><small>${esc(poolName(p))}</small>${p.demo ? "" : extra(p)}</button>`).join("")}</div>`;
+export const bindPoolTabs = (go: (p: Pool) => void) => document.querySelectorAll<HTMLButtonElement>("button[data-pool]").forEach((b) => (b.onclick = () => { const p = TAB_POOLS.find((x) => x.symbol === b.dataset.pool); if (p) { setPickedPool(p); go(p); } }));
 
 // ---------------------------------------------------------------- chain
 /** The shared pages hand these to session.write(); on Solana the call names the instruction and these are unused. */
@@ -188,7 +197,10 @@ export async function loadState(pool: Pool): Promise<St> {
   let last: RDay | null = days.get(ls) ?? null;
   for (let d = ls; last && last.state !== SETTLED && d > 1; ) { const [b] = await getMany([dayPda(pool.address, --d)]); last = b ? decodeDay(b) : null; }
   const eps = ahead.map((d) => days.get(d)).filter(Boolean).map((d) => toEp(d!));
-  return { pool, now, problem, lastScheduled: sched, lastSettled: ls, lastValue: p.lastValue, dispute: p.disputeWindowSecs, feeBps: p.feeBps, fundingBps: p.fundingBps, paused: p.paused, tiers: p.tiers, hedge, treasuryTok, waiting,
+  // a demo replay pool moves by SPY's recorded closes: the page's sentences name SPY ("if SPY falls 10 %"), while its
+  // links and requests keep the pool's own symbol and address (the Pool object itself is unchanged)
+  const shown = pool.demo ? { ...pool, symbol: "SPY" } : pool;
+  return { pool: shown, now, problem, lastScheduled: sched, lastSettled: ls, lastValue: p.lastValue, dispute: p.disputeWindowSecs, feeBps: p.feeBps, fundingBps: p.fundingBps, paused: p.paused, tiers: p.tiers, hedge, treasuryTok, waiting,
     open: eps.find((e) => e.cutoff > now) ?? null, next: eps.find((e) => e.day === ls + 1) ?? null, settled: last && last.state === SETTLED ? toEp(last) : null, daysRead: days, treasury: p.treasury, userLead: p.userLeadSecs, vaults: p.vaults, readAt: Date.now() / 1000 };
 }
 

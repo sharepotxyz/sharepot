@@ -298,3 +298,11 @@ export async function meExtra(who: string): Promise<{ card: string; rows: MeRow[
   const card = lines.length ? `<section class="card pmevault" id="pmex"><h2>${esc(pt("me.v.title"))}</h2><div class="pvrows">${lines.join("")}</div></section>` : "";
   return { card, rows };
 }
+
+// ---------------------------------------------------------------- Solana's demo replay pool (sperp-ext.ts); none on Base
+/** Under the pool tabs: what a demo pool is. Base has none. */
+export const poolNote = (_pool: unknown) => "";
+/** The history page's second-source row, replaced on a demo pool. Base: never. */
+export const sourceRow = (_pool: unknown, _s: { date: string; close: number }): { label: string; html: string } | null => null;
+/** The pool card's next-close tile, replaced on an idle demo day ("On demand"). Base: never. */
+export const nextCloseTile = (_st: unknown, _now: number): { value: string; sub: string; sub2: string } | null => null;

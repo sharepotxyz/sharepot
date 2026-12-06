@@ -134,7 +134,7 @@ function render() {
       const p = v.mine.pos[t.i], ex = v.mine.exits.filter((x) => x.tier === t.i);
       if (!p.shares && !p.pending.length && !ex.length) return "";
       const lines = [
-        p.shares ? `<b>${esc(pt("me.hold"))}</b> ${money(p.tokens)}${effBlock(t, fillOf(t, e), p.tokens, px, v.pool.symbol, v.pool.tokenSymbol)}` : "",
+        p.shares ? `<b>${esc(pt("me.hold"))}</b> ${money(p.tokens)}${effBlock(t, fillOf(t, e), p.tokens, px, v.st.pool.symbol, v.pool.tokenSymbol)}` : "",
         ...p.pending.map((q) => `<b>${esc(pt("me.waitIn"))}</b> ${tok(q.amount)} ${T} <span class="note">· ${esc(fmtTime(q.cutoff))}</span>${!other && v.st.open && q.day === v.st.open.day && ext.requestEnd(q.cutoff, v.pool) > v.st.now ? ` <a href="${href(v.pool)}">${esc(pt("me.cancelLink"))}</a>${ext.deadlineNote(q.cutoff, v.st.now, v.pool) ? ` <span class="note">${esc(ext.deadlineNote(q.cutoff, v.st.now, v.pool))}</span>` : ""}` : ""}${why(waitWhy(q.ep, "in", v.st.now, v.st.dispute))}`),
         ...ex.map((x) => x.ready ? `<b>${esc(pt("me.ready"))}</b> ${tok(x.tokens)} ${T} <a href="${href(v.pool)}">${esc(pt("me.withdraw"))}</a>`
           : `<b>${esc(pt("me.waitOut"))}</b> ${esc(pt("me.about"))} ${tok(x.tokens)} ${T} <span class="note">· ${esc(fmtTime(x.cutoff))}</span>${why(waitWhy(x.ep, "out", v.st.now, v.st.dispute))}`)].filter(Boolean);
@@ -165,7 +165,7 @@ function render() {
     const T = esc(v.pool.tokenSymbol);
     // at one close: its moves first, then the exits, then the entries (newest first lists them the other way round)
     if (x.kind === "settle") add({ ts: x.ts, order: 1, v, tier: x.tier, what: esc(pt("me.ev.settle")),
-      detail: `${pt("me.d.close", { sym: esc(v.pool.symbol), move: `<b class="${x.move > 0 ? "gain" : x.move < 0 ? "drop" : ""}">${esc(spct(x.move))}</b>` })} · ${pt("me.d.parts", { p: signedTok(x.price), f: signedTok(x.funding) })} ${T}`, tx: x.tx, cat: "close" });
+      detail: `${pt("me.d.close", { sym: esc(v.st.pool.symbol), move: `<b class="${x.move > 0 ? "gain" : x.move < 0 ? "drop" : ""}">${esc(spct(x.move))}</b>` })} · ${pt("me.d.parts", { p: signedTok(x.price), f: signedTok(x.funding) })} ${T}`, tx: x.tx, cat: "close" });
     else add({ ts: x.ts, order: x.kind === "exited" ? 2 : 3, v, tier: x.tier, what: esc(pt(`me.ev.${x.kind}`)),
       detail: pt(x.kind === "entered" ? "me.d.entered" : "me.d.exited", { n: `${plainTok(x.tokens)} ${T}`, fee: plainTok(x.fee) }), tx: x.tx, cat: "fill" });
   }

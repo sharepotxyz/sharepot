@@ -40,6 +40,8 @@ const PROGRAM = "HyjRRsY22B6WBYqUH44ztH2J77E7kMNQ4A24rYcVzQ7X", VAULT_PROGRAM = 
 const usdcMint = Keypair.generate().publicKey;
 const mint = Keypair.generate().publicKey, id = Buffer.alloc(8); id.writeBigUInt64LE(1n);
 const poolAddr = PublicKey.findProgramAddressSync([Buffer.from("pool"), mint.toBuffer(), id], new PublicKey(PROGRAM))[0];
+const id2 = Buffer.alloc(8); id2.writeBigUInt64LE(2n);
+const replayAddr = PublicKey.findProgramAddressSync([Buffer.from("pool"), mint.toBuffer(), id2], new PublicKey(PROGRAM))[0];   // the demo replay pool
 const freePort = () => new Promise((r) => { const s = net.createServer().listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => r(p)); }); });
 let site, hang, base;
 const inFlight = new AbortController();
@@ -52,6 +54,7 @@ test.before(async () => {
   await new Promise((r) => hang.listen(0, "127.0.0.1", r));
   const rpc = `http://127.0.0.1:${hang.address().port}`, port = await freePort();
   fs.writeFileSync(path.join(tmp, "perps.json"), JSON.stringify({ localnet: { rpc, programId: PROGRAM, test: true, pools: [{ symbol: "SPY", tokenSymbol: "SPYx", id: 1, mint: mint.toBase58(), pool: poolAddr.toBase58() }],
+    replayPools: [{ symbol: "REPLAY", name: "SPY replay (demo)", tokenSymbol: "SPYx", id: 2, mint: mint.toBase58(), pool: replayAddr.toBase58(), replay: { fixture: "server/fixtures/spy-replay.json", daySecs: 300 } }],
     vaultProgramId: VAULT_PROGRAM, usdcMint: usdcMint.toBase58() } }));
   fs.writeFileSync(path.join(tmp, "faucet.json"), JSON.stringify([...Keypair.generate().secretKey]));
   fs.mkdirSync(path.join(tmp, "static"));
@@ -70,6 +73,7 @@ test.before(async () => {
   site = spawn(process.execPath, [new URL("./site.mjs", import.meta.url).pathname], { env: { ...process.env, SOLANA_PERPS_FILE: path.join(tmp, "perps.json"), SOLANA_PERP_NET: "localnet", CLUSTER_RPC: rpc, PORT: String(port),
     DATA_DIR: path.join(tmp, "data"), STATIC_DIR: path.join(tmp, "static"), FAUCET_KEYPAIR: path.join(tmp, "faucet.json"), FAUCET_DAILY: "12", SYNC_SECS: "3600",
     VAULT_EVENTS_MAX: "40", VAULT_ROWS_PER_ADDRESS: "30", VAULT_MEMBER_ROWS_MAX: "1000", VAULT_ROWS_FLOOR: "10",   // the floor itself: server/vault-index.test.mjs
+    SITE_BLOCKED_COUNTRIES: "ZZ",   // a test country: production sets none (the action and the pages share the rule)
     TELEGRAM_CONFIG: "/nonexistent/telegram.json", NOTIFY_EXEC: "", NOTIFY_STATE: path.join(tmp, "notify.json") }, stdio: ["ignore", "pipe", "pipe"] });
   let out = ""; site.stderr.on("data", (b) => { out += b; });
   await new Promise((ok, fail) => {
@@ -314,6 +318,87 @@ test("health: the vault keeper's last run (it publishes vault-status.json from i
   assert.equal((await health()).ok, false);
 });
 
+// ---------------------------------------------------------------- the Solana Action (actions.mjs; actions.test.mjs builds the transaction)
+test("action: actions.json and the action routes answer any origin (CORS *, preflight) with the spec's two headers; nothing else does", async () => {
+  const aj = await fetch(base + "/actions.json", { signal: inFlight.signal });
+  assert.equal(aj.status, 200); assert.equal(aj.headers.get("access-control-allow-origin"), "*");
+  assert.deepEqual((await aj.json()).rules.map((r) => r.pathPattern), ["/enter/*", "/api/actions/**"]);
+  const pre = await fetch(base + "/api/actions/enter/hedge", { method: "OPTIONS", headers: { origin: "https://dial.to", "access-control-request-method": "POST" }, signal: inFlight.signal });
+  assert.equal(pre.status, 204); assert.equal(pre.headers.get("access-control-allow-origin"), "*");
+  assert.match(pre.headers.get("access-control-allow-methods"), /POST/); assert.match(pre.headers.get("access-control-allow-headers"), /Content-Type/);
+  assert.equal((await fetch(base + "/actions.json", { method: "OPTIONS", signal: inFlight.signal })).headers.get("access-control-allow-origin"), "*");
+  // the pages and the rest of the API keep their policy: no CORS at all
+  for (const u of ["/api/health", "/api/vault-history", "/", "/no-such-page"]) {
+    const r = await fetch(base + u, { signal: inFlight.signal }); await r.arrayBuffer();
+    assert.equal(r.headers.get("access-control-allow-origin"), null, `${u} answers other origins`);
+  }
+});
+
+test("action GET: the action for a tier (also ?tier=), the version and chain headers; without the chain (RPC down) it is still shown, without times", async () => {
+  const r = await fetch(base + "/api/actions/enter?tier=hedge", { signal: inFlight.signal }), g = await r.json();
+  assert.equal(r.status, 200);
+  assert.equal(r.headers.get("x-action-version"), "2.2"); assert.equal(r.headers.get("x-blockchain-ids"), "solana:localnet");
+  assert.equal(r.headers.get("content-security-policy"), "default-src 'none'; frame-ancestors 'none'");
+  assert.equal(g.type, "action"); assert.equal(g.label, "Hedge"); assert.match(g.icon, /^https:\/\/solana\.sharepot\.xyz\/blink-spy\.png$/);
+  assert.ok(!g.disabled, "an RPC that does not answer does not turn the action off"); assert.doesNotMatch(g.description, /request it by/);
+  assert.equal(g.links.actions.length, 3);
+  const l3 = await (await fetch(base + "/api/actions/enter/long3x", { signal: inFlight.signal })).json();
+  assert.equal(l3.label, "Long 3x");
+  const bad = await fetch(base + "/api/actions/enter/long9x", { signal: inFlight.signal });
+  assert.equal(bad.status, 400); assert.match((await bad.json()).message, /tier must be one of/);
+  assert.equal(bad.headers.get("access-control-allow-origin"), "*", "errors carry CORS too, so the blink can show them");
+  assert.equal((await fetch(base + "/api/actions/enter/hedge?s=QQQ", { signal: inFlight.signal })).status, 404);
+  assert.equal((await fetch(base + "/api/actions/other", { signal: inFlight.signal })).status, 404);
+});
+
+test("action POST: words for a bad body, amount, address or country — before any chain read", async () => {
+  const post = (u, body, headers = {}) => fetch(base + u, { method: "POST", headers: { "content-type": "application/json", ...headers }, body: typeof body === "string" ? body : JSON.stringify(body), signal: inFlight.signal })
+    .then(async (r) => ({ status: r.status, cors: r.headers.get("access-control-allow-origin"), message: (await r.json()).message }));
+  const me = Keypair.generate().publicKey.toBase58();
+  let r = await post("/api/actions/enter/hedge?amount=1", "not json");
+  assert.equal(r.status, 400); assert.match(r.message, /account/); assert.equal(r.cors, "*");
+  assert.match((await post("/api/actions/enter/hedge?amount=0.001", { account: me })).message, /minimum is 0\.01 SPYx/);
+  assert.match((await post("/api/actions/enter/hedge?amount=-2", { account: me })).message, /negative/);
+  assert.match((await post("/api/actions/enter/hedge", { account: me })).message, /Enter an amount/);
+  assert.match((await post("/api/actions/enter/hedge?amount=1", { account: "0x1234" })).message, /Solana wallet address/);
+  r = await post("/api/actions/enter/hedge?amount=1", { account: poolAddr.toBase58() });
+  assert.equal(r.status, 400); assert.match(r.message, /program account, not a wallet/);
+  // the amount may also come in the body's data (spec 2.x)
+  assert.match((await post("/api/actions/enter/hedge", { account: poolAddr.toBase58(), data: { amount: "2" } })).message, /program account/);
+  r = await post("/api/actions/enter/hedge?amount=1", { account: me }, { "cf-ipcountry": "ZZ" });
+  assert.equal(r.status, 403); assert.match(r.message, /not available in your country/);
+  // the pages follow the same rule
+  const h = await (await fetch(base + "/api/health", { headers: { "cf-ipcountry": "ZZ" }, signal: inFlight.signal })).json();
+  assert.equal(h.blocked, true);
+  assert.equal((await (await fetch(base + "/api/health", { headers: { "cf-ipcountry": "US" }, signal: inFlight.signal })).json()).blocked, false);
+});
+
+test("action link: /enter/<tier> (what a post carries) sends a browser without a blink client to the pool page", async () => {
+  const r = await fetch(base + "/enter/hedge", { redirect: "manual", signal: inFlight.signal });
+  assert.equal(r.status, 302); assert.equal(r.headers.get("location"), "/");
+});
+
+// ---------------------------------------------------------------- the demo replay pool (replay.mjs): shown apart, never a live pool
+test("replay pool: listed apart in /api/health (its file, day length, unverified), no vaults, its file served byte for byte; its action says demo", async () => {
+  const h = JSON.parse((await get("/api/health")).text);
+  assert.deepEqual(h.pools.map((p) => p.symbol), ["SPY"], "the live pools only");
+  assert.equal(h.perp, poolAddr.toBase58());
+  const r = h.replayPools?.[0];
+  assert.deepEqual([r?.symbol, r?.name, r?.pool, r?.daySecs, r?.idleSecs, r?.sessions, r?.from, r?.to, r?.verified], ["REPLAY", "SPY replay (demo)", replayAddr.toBase58(), 300, 86_400, 60, "2026-09-11", "2026-12-04", false]);
+  assert.ok(h.vaults.length === 2 && h.vaults.every((v) => v.pool === poolAddr.toBase58()), "the vaults are the SPY pool's only");
+  const file = fs.readFileSync(new URL("../fixtures/spy-replay.json", import.meta.url));
+  const f = await fetch(base + "/api/replay-file?s=REPLAY", { signal: inFlight.signal }), bytes = Buffer.from(await f.arrayBuffer());
+  assert.equal(f.status, 200); assert.ok(bytes.equals(file));
+  assert.equal(crypto.createHash("sha256").update(bytes).digest("hex"), r.fileSha256);
+  assert.ok(Buffer.from(await (await fetch(base + `/api/replay-file?pool=${replayAddr.toBase58()}`, { signal: inFlight.signal })).arrayBuffer()).equals(file), "by its address too");
+  assert.equal((await fetch(base + "/api/replay-file?s=SPY", { signal: inFlight.signal })).status, 404, "only a replay pool's file");
+  assert.equal((await fetch(base + "/api/replay-file", { signal: inFlight.signal })).status, 404, "no pool named: the first pool, not a replay pool");
+  const a = await (await fetch(base + "/api/actions/enter/hedge?s=REPLAY", { signal: inFlight.signal })).json();
+  assert.match(a.title, /, see the close in 5 minutes · SharePot Perp demo$/); assert.match(a.description, /^Demo pool "SPY replay \(demo\)": a day closes about 5 minutes after its first entry or exit/);
+  assert.ok(a.links.actions.every((x) => x.href.includes("s=REPLAY")));
+  assert.equal(JSON.parse((await get("/api/vault-plan?s=REPLAY")).text), null);
+});
+
 test("evidence: by the pool's address (what the history page asks) and by its symbol, the same bytes; another address 404", async () => {
   const doc = '{"symbol":"SPY","date":"2026-12-04","note":"bytes as hashed"}';   // served as written, never re-encoded
   fs.writeFileSync(path.join(dataPool(), "evidence-1.json"), doc);
@@ -324,4 +409,11 @@ test("evidence: by the pool's address (what the history page asks) and by its sy
   assert.equal((await get(`/api/evidence/${poolAddr.toBase58()}/2`)).status, 404, "a day without a file");
   assert.equal((await get(`/api/evidence/${Keypair.generate().publicKey.toBase58()}/1`)).status, 404, "an address that is not one of the pools");
   assert.equal((await get("/api/evidence/QQQ/1")).status, 404);
+  // the demo replay pool's days are asked for by its address too (its history page's Check)
+  fs.mkdirSync(path.join(tmp, "data", "perp", "solana-localnet", replayAddr.toBase58()), { recursive: true });
+  const rdoc = '{"symbol":"SPY","replay":{"day":1},"note":"a replayed day"}';
+  fs.writeFileSync(path.join(tmp, "data", "perp", "solana-localnet", replayAddr.toBase58(), "evidence-1.json"), rdoc);
+  assert.equal((await get(`/api/evidence/${replayAddr.toBase58()}/1`)).body, rdoc);
+  assert.equal((await get("/api/evidence/REPLAY/1")).body, rdoc);
+  assert.equal((await get(`/api/evidence/${poolAddr.toBase58()}/1`)).body, doc, "each pool its own file");
 });

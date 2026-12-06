@@ -19,3 +19,15 @@
 #
 # The independent check runs on the OTHER host (Tokyo, root crontab), with the pool's guardian key that lives only there:
 #   5,15,25,35,45,55 * * * * $SHAREPOT_OPS_DIR/verify-cron-solana-perp.sh >> $SHAREPOT_OPS_DIR/logs/verify-cron-solana-perp.log 2>&1   (written out)
+#
+# --- demo replay pool ("SPY replay (demo)", server/solana-perp/replay.mjs) — added by scripts/solana-replay-deploy.sh
+# start, not by deploy-solana-perp.sh (its lines start with "#R " so they stay out of the block above; @VPS_SECRETS@ is
+# the web host's secrets folder, filled in from the operator env file when they are installed). The replay job
+# every minute: each run polls every 10 s for 50 s and runs the pool's clock on demand (a day stays open, its cutoff
+# 24 h out, until a request lands in it; then its close is moved to 5 minutes later; each day settles 30 s after its
+# close) with its own key, the replay pool's operator and admin, never the SPY pool's; it opens no new day once today's
+# spend passes PERP_REPLAY_DAILY_SOL (one Telegram a day). The demo bots trade the replay pool three times a day
+# (BOT_REPLAY=only, their own state file), so a visitor finds both sides there without the bots keeping it busy.
+#R * * * * * cd $S/apps/sharepot && SOLANA_PERP_NET=devnet CLUSTER_RPC=$(cat @VPS_SECRETS@/devnet/rpc-url 2>/dev/null || echo https://api.devnet.solana.com) DATA_DIR=$S/data PERP_REPLAY_OPERATOR_KEY_FILE=@VPS_SECRETS@/devnet/replay-operator.json PERP_REPLAY_DAILY_SOL=0.4 flock -n $S/locks/perp-replay-devnet.lock timeout -k 10 110 node server/solana-perp/perp.mjs replay >> $S/logs/perp-replay-devnet.log 2>&1
+#R 23 2,10,18 * * * cd $S/apps/sharepot && SOLANA_PERP_NET=devnet CLUSTER_RPC=$(cat @VPS_SECRETS@/devnet/rpc-url 2>/dev/null || echo https://api.devnet.solana.com) KEYS_DIR=@VPS_SECRETS@/bots-solana-perp STATE_FILE=$S/bots/solana-perp-replay-state.json FAUCET_KEYPAIR=@VPS_SECRETS@/devnet/faucet.json BOT_REPLAY=only ACT_P=0.5 BOT_MARGIN_SECS=60 flock -n $S/locks/solana-perp-bot-replay.lock timeout -k 30 240 node server/solana-perp/bot.mjs >> $S/logs/solana-perp-bot-replay.log 2>&1
+# --- end demo replay pool

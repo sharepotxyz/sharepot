@@ -22,6 +22,13 @@
 //   /api/faucet (POST)        {address}: devnet SOL for fees and test stock tokens; {address, token: "usdc"}: SOL and
 //                             test USDC (minted: the faucet key is the mock USDC's mint authority). Test networks only.
 //   /api/feedback (POST)      free-text feedback
+//   /api/replay-file?s=SYM|pool=…  a demo replay pool's recorded sessions (replay.mjs), byte for byte; /api/health
+//                             `replayPools` lists those pools (they are indexed and served like the others, never in
+//                             `pools`, the faucet or the vaults)
+//   /actions.json, /api/actions/enter[/<tier>] (GET, POST)   the Solana Action ("blink") that enters a tier from a post:
+//                             actions.mjs. CORS for any origin on these routes only; the POST returns an unsigned
+//                             transaction for the caller's own wallet (no key here). /enter/<tier> (the link a post
+//                             carries) sends a browser without a blink client to the pool page.
 // Every page is served with a Content-Security-Policy (black-box 12-03 #07: the browser test wallet's key sits in
 // localStorage, so an injected script must not run): scripts only from this site (plus the sha256 of any inline
 // script the page itself has: none today), no plugins, no <base>, requests only to this site and the Solana RPC the
@@ -40,20 +47,25 @@
 // (the file is rewritten in one rename when anything is dropped); one round reads at most VAULT_SYNC_MAX_TX of a
 // vault's new transactions (the rest next round). The keeper's files
 // (vault-plan.json, vault-history.json, vault-status.json) are copied into DATA_DIR by the keeper from its own host
-// (server/solana-vault/push.mjs). No US block: this site has no such rule (the Base contest had one).
+// (server/solana-vault/push.mjs). No US block: this site has no such rule (the Base contest had one); the countries in
+// SITE_BLOCKED_COUNTRIES (empty by default) would be blocked on the pages (/api/health `blocked`) and in the action alike.
 //   env: PORT (5045), SOLANA_PERP_NET (devnet), CLUSTER_RPC, STATIC_DIR, DATA_DIR, FAUCET_KEYPAIR, FAUCET_RPC,
 //        FAUCET_SOL (0.05), FAUCET_TOKENS (5), FAUCET_USDC (5000), FAUCET_DAILY (300, per token),
 //        VAULT_EVENTS_MAX (5000 per vault), VAULT_ROWS_PER_ADDRESS (200), VAULT_MEMBER_ROWS_MAX (50000), VAULT_SYNC_MAX_TX (500 a round),
-//        VAULT_KEEPER_STALE_SECS (600), SITE_CONNECT_SRC (more origins the pages may call, space separated)
+//        VAULT_KEEPER_STALE_SECS (600), SITE_CONNECT_SRC (more origins the pages may call, space separated),
+//        SITE_ORIGIN (https://solana.sharepot.xyz: the action's links and icon), SITE_BLOCKED_COUNTRIES (none),
+//        ACTION_POSTS_PER_ACCOUNT (10 a minute), ACTION_POSTS_PER_MINUTE (300, the whole site)
 import crypto from "node:crypto";
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
 import { Connection, Keypair, LAMPORTS_PER_SOL, PublicKey, SystemProgram, Transaction } from "@solana/web3.js";
 import { getAssociatedTokenAddressSync, createAssociatedTokenAccountIdempotentInstruction, createTransferCheckedInstruction, createMintToInstruction } from "@solana/spl-token";
-import { CHAIN_KEY, NET, POOLS, RPC, cfg, conn, dataDir, decodeEvents, eventRows, eventsOfLogs, programId, readDays, readPool, tokenProgramOf } from "./chain.mjs";
+import { CHAIN_KEY, NET, POOLS, REPLAY_POOLS, RPC, cfg, chainNow, conn, currentDay, dataDir, decodeEvents, eventRows, eventsOfLogs, programId, readDays, readPool, tokenProgramOf } from "./chain.mjs";
+import { ACTION_TIERS, Refusal, actionHeaders, actionsJson, buildEntry, getAction, parseAmount, postResponse } from "./actions.mjs";
 import { USDC_MINT, VAULT_PROGRAM_ID, vaultList, vprogram } from "../solana-vault/vchain.mjs";
 import { sourcesFor } from "./sources.mjs";
+import { loadFixture } from "./replay.mjs";
 import { clientNet } from "./client-net.mjs";
 import { cancelGross } from "./cancel-fee.mjs";
 import { sendSigned } from "../tx.mjs";
@@ -74,6 +86,9 @@ const readFirstPool = () => readPool(POOLS[0]).then((p) => { TREASURY = p.treasu
 readFirstPool(); setInterval(readFirstPool, 60_000).unref();
 const TYPES = { ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg", ".ico": "image/x-icon", ".json": "application/json", ".webmanifest": "application/manifest+json", ".woff2": "font/woff2", ".txt": "text/plain; charset=utf-8", ".mp4": "video/mp4" };
 const country = (req) => String(req.headers["cf-ipcountry"] ?? "").toUpperCase().slice(0, 2);
+// the site's one country rule, for the pages (/api/health `blocked`) and the action: none unless configured
+const BLOCKED_COUNTRIES = new Set(String(process.env.SITE_BLOCKED_COUNTRIES ?? "").split(/[\s,]+/).filter(Boolean).map((c) => c.toUpperCase()));
+const isBlocked = (req) => BLOCKED_COUNTRIES.has(country(req));
 const clientIp = (req) => String(req.headers["cf-connecting-ip"] ?? req.socket.remoteAddress ?? "?").trim();
 const NOT_FOUND_HTML = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SharePot Perp · Page not found</title><link rel="icon" href="/favicon.svg">
 <style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#f6f7f9;color:#111827;font:16px/1.5 system-ui,-apple-system,Segoe UI,sans-serif}main{text-align:center;padding:24px}h1{font-size:28px;margin:0 0 8px}a{color:#5b4bdb;font-weight:600}</style></head>
@@ -113,10 +128,11 @@ function chargeRead(req) {
 // ---------- event index (one per pool) ----------
 const rowKey = (r) => `${r.tx}:${r.li}`;
 const readJsonl = (f) => (fs.existsSync(f) ? fs.readFileSync(f, "utf8").split("\n").filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean) : []);
-const SITES = POOLS.map((pool) => {
+// the live pools, then the demo replay pools (chain.mjs REPLAY_POOLS: indexed and shown, each on its own; no vaults)
+const SITES = [...POOLS, ...REPLAY_POOLS].map((pool) => {
   const dir = dataDir(pool, DATA), eventsFile = path.join(dir, "events.jsonl"), events = readJsonl(eventsFile);
   const vEventsFile = path.join(dir, "vault-events.jsonl"), vEvents = readJsonl(vEventsFile);
-  const vaults = vaultList(pool).map((v) => ({ ...v, cursorFile: path.join(dir, `vault-${v.kind}-events.cursor`) }));
+  const vaults = (pool.replay ? [] : vaultList(pool)).map((v) => ({ ...v, cursorFile: path.join(dir, `vault-${v.kind}-events.cursor`) }));
   return { pool, dir, eventsFile, cursorFile: path.join(dir, "events.cursor"), events, seenKeys: new Set(events.map(rowKey)), lastSyncAt: 0, syncError: "", daysCache: null, daysAt: 0, daysInFlight: null,
     vaults, vEventsFile, vEvents, vSeen: new Set(vEvents.map(rowKey)) };
 });
@@ -282,6 +298,7 @@ async function readDaysView(S) {
       evidence: evidenceSummary(S, e.day) });
   }
   S.daysCache = { at: Math.floor(now), symbol: pool.symbol, tokenSymbol: pool.tokenSymbol, pool: pool.address, retired: false, explorer: "https://explorer.solana.com", feed: null, disputeWindowSecs: st.disputeWindowSecs,
+    replay: pool.replay ? REPLAY_LIST.find((r) => r.pool === pool.address) ?? null : null,
     indexedAt: S.lastSyncAt ? Math.floor(S.lastSyncAt / 1000) : null, days: out.reverse() };
   S.daysAt = Date.now();
   return S.daysCache;
@@ -444,6 +461,69 @@ async function feedback(req, res) {
   return json(res, 200, { ok: true, id: rec.id });
 }
 
+// ---------- the Solana Action (blink): actions.mjs ----------
+const ACTION_HEADERS = actionHeaders(cfg.cluster ?? NET);
+const actionJson = (res, code, body, cache = "no-store") => { res.writeHead(code, { "content-type": "application/json", "cache-control": cache, ...SEC, ...ACTION_HEADERS }); res.end(JSON.stringify(body)); };
+// the pool, the chain clock and the current day, for the GET's "fills at the close of …" and its closed state: read
+// at most every 20 s, and never waited on for more than 5 s (the action is still shown without them)
+const actionStates = new Map();
+async function actionState(pool) {
+  let c = actionStates.get(pool.address);
+  if (!c || Date.now() - c.at > 20_000) {
+    c = { at: Date.now(), p: (async () => { const st = await readPool(pool), now = await chainNow(); return { st, now, cur: await currentDay(pool, st, now) }; })().catch(() => null) };
+    actionStates.set(pool.address, c);
+  }
+  const s = await Promise.race([c.p, sleep(5_000).then(() => null)]);
+  return s && { ...s, now: s.now + Math.floor((Date.now() - c.at) / 1000) };
+}
+// the POST reads the chain (~8 calls): a budget per wallet and for the whole site, on top of the per-IP read budget
+// (a blink client may relay every visitor through one proxy, so the IP alone says little)
+const ACTION_POSTS_PER_ACCOUNT = Number(process.env.ACTION_POSTS_PER_ACCOUNT ?? 10), ACTION_POSTS_PER_MINUTE = Number(process.env.ACTION_POSTS_PER_MINUTE ?? 300);
+let postMinute = 0, sitePosts = 0; const postsBy = new Map();
+function chargePost(account) {
+  const m = Math.floor(Date.now() / 60_000); if (m !== postMinute) { postMinute = m; postsBy.clear(); sitePosts = 0; }
+  if (++sitePosts > ACTION_POSTS_PER_MINUTE) throw new Refusal(429, "The site is busy; try again in a minute.");
+  if (postsBy.size >= 50_000 && !postsBy.has(account)) throw new Refusal(429, "The site is busy; try again in a minute.");
+  const n = (postsBy.get(account) ?? 0) + 1; postsBy.set(account, n);
+  if (n > ACTION_POSTS_PER_ACCOUNT) throw new Refusal(429, "Too many requests for this wallet; try again in a minute.");
+}
+const replayOf = (S) => (S.pool.replay ? REPLAY_LIST.find((r) => r.pool === S.pool.address) ?? null : null);
+/** /actions.json and /api/actions/enter[/<tier>]: true when it answered. */
+async function actionRoute(req, res, url) {
+  const p = url.pathname;
+  const enter = p.match(/^\/api\/actions\/enter(?:\/([a-z0-9]{1,12}))?\/?$/);
+  if (p !== "/actions.json" && !enter && !p.startsWith("/api/actions/")) return false;
+  if (req.method === "OPTIONS") { res.writeHead(204, { ...ACTION_HEADERS, "access-control-max-age": "86400", ...SEC }); res.end(); return true; }
+  try {
+    if (p === "/actions.json") { if (req.method !== "GET" && req.method !== "HEAD") throw new Refusal(405, "GET only"); return actionJson(res, 200, actionsJson(), "public, max-age=300"), true; }
+    if (!enter) throw new Refusal(404, "no such action");
+    const tier = (enter[1] ?? url.searchParams.get("tier") ?? "hedge").toLowerCase();
+    if (!ACTION_TIERS[tier]) throw new Refusal(400, `tier must be one of ${Object.keys(ACTION_TIERS).join(", ")}`);
+    const sym = (url.searchParams.get("s") ?? "").toUpperCase(), S = sym ? BY_SYMBOL.get(sym) : SITES[0];
+    if (!S) throw new Refusal(404, `no such pool (${SITES.map((x) => x.pool.symbol).join(", ")})`);
+    chargeRead(req);
+    if (req.method === "GET" || req.method === "HEAD") {
+      return actionJson(res, 200, getAction({ tier, origin: SITE_ORIGIN, pool: S.pool, state: await actionState(S.pool), blocked: isBlocked(req), faucet: !!(cfg.test && faucet), network: cfg.name ?? NET, replay: replayOf(S) }), "max-age=15"), true;
+    }
+    if (req.method !== "POST") throw new Refusal(405, "GET or POST");
+    if (isBlocked(req)) throw new Refusal(403, "SharePot Perp is not available in your country.");
+    let body; try { body = JSON.parse(await readBody(req)); } catch (e) { if (e?.status === 413) throw new Refusal(413, "body too large"); body = null; }
+    if (!body || typeof body !== "object") throw new Refusal(400, "the body must be {\"account\": \"<your wallet address>\"}");
+    const account = String(body.account ?? "");
+    const amt = parseAmount(url.searchParams.get("amount") ?? (typeof body.data?.amount === "string" || typeof body.data?.amount === "number" ? String(body.data.amount) : ""));
+    if (amt.error) throw new Refusal(400, amt.error);
+    if (!isB58(account)) throw new Refusal(400, "account must be a Solana wallet address (base58)");
+    chargePost(account);
+    const built = await buildEntry({ pool: S.pool, account, tier, raw: amt.raw, network: cfg.name ?? NET, faucetUrl: cfg.test && faucet ? `${SITE_ORIGIN}/faucet` : null, replay: replayOf(S) });
+    log(`action: ${tier} ${amt.raw} ${S.pool.symbol} for ${account.slice(0, 8)}… day ${built.day}`);
+    return actionJson(res, 200, postResponse({ built, tier, raw: amt.raw, pool: S.pool, origin: SITE_ORIGIN, account })), true;
+  } catch (e) {
+    if (e instanceof Refusal || e?.status === 429) return actionJson(res, e.status, { message: e.message }), true;
+    log(p, "action failed:", String(e?.message ?? e).replace(/https?:\/\/\S+/g, "<url>").slice(0, 200));
+    return actionJson(res, 503, { message: "The Solana network did not answer; try again in a minute." }), true;
+  }
+}
+
 // ---------- pages ----------
 const PAGES = { "/": "sperp.html", "/history": "sperp-history.html", "/me": "sperp-me.html", "/faucet": "sperp-faucet.html", "/docs": "sperp-docs.html", "/vault": "sperp-vault.html" };
 const HTML_OK = new Set(Object.values(PAGES));
@@ -461,16 +541,24 @@ function serveStatic(req, res, p) {
 }
 
 const POOL_LIST = POOLS.map((p) => ({ symbol: p.symbol, tokenSymbol: p.tokenSymbol, pool: p.address, token: p.mint }));
+// the demo replay pools: what each replays (the recorded file's sessions) and how long its days are
+const replayInfo = (p) => { let fx = null; try { fx = loadFixture(p.replay.fixture); } catch (e) { log(`replay pool ${p.symbol}: ${e.message}`); }
+  return { symbol: p.symbol, name: p.name, tokenSymbol: p.tokenSymbol, pool: p.address, token: p.mint, daySecs: p.replay.daySecs, idleSecs: p.replay.idleSecs, file: p.replay.fixture, fileSha256: fx?.sha256 ?? null,
+    sessions: fx?.n ?? null, from: fx?.sessions[1]?.date ?? null, to: fx?.sessions[fx.n]?.date ?? null, verified: false }; };
+const REPLAY_LIST = REPLAY_POOLS.map(replayInfo);
 // the vaults of every pool (derived addresses; empty until solana-perps.json has vaultProgramId and usdcMint)
 const VAULTS = POOLS.flatMap((pool) => vaultList(pool).map((v) => ({ ...v, pool: pool.address })));
 const server = http.createServer(async (req, res) => {
   let url; try { url = new URL(req.url, "http://x"); } catch { res.writeHead(400, { "content-type": "text/plain" }); return res.end("bad request"); }
   const p = url.pathname;
   try {
+    if (await actionRoute(req, res, url)) return;
+    // the link a post carries for the action (actions.json): a browser without a blink client gets the pool page
+    if (/^\/enter\/[a-z0-9]{1,12}\/?$/.test(p) && (req.method === "GET" || req.method === "HEAD")) { res.writeHead(302, { location: "/", "cache-control": "no-store", ...SEC }); return res.end(); }
     if (p === "/api/health") {
-      const keeper = VAULTS.length ? SITES.map(keeperHealth) : [];
-      return json(res, 200, { ok: !keeper.some((k) => k.stale || k.failing), chain: CHAIN_KEY, cluster: cfg.cluster ?? NET, programId: programId.toBase58(), perp: POOLS[0].address, pools: POOL_LIST, faucet: !!faucet, demoWallets: DEMO, treasury: TREASURY, country: country(req) || null, blocked: false, indexedAt: indexedAt(), indexBehind: SITES.some((S) => !!S.syncError),
-        vaults: VAULTS, usdcMint: USDC_MINT?.toBase58() ?? null, userLeadSecs: USER_LEAD, vaultKeeper: keeper });
+      const keeper = VAULTS.length ? SITES.filter((S) => !S.pool.replay).map(keeperHealth) : [];   // a demo replay pool has no vaults
+      return json(res, 200, { ok: !keeper.some((k) => k.stale || k.failing), chain: CHAIN_KEY, cluster: cfg.cluster ?? NET, programId: programId.toBase58(), perp: POOLS[0].address, pools: POOL_LIST, faucet: !!faucet, demoWallets: DEMO, treasury: TREASURY, country: country(req) || null, blocked: isBlocked(req), indexedAt: indexedAt(), indexBehind: SITES.some((S) => !!S.syncError),
+        vaults: VAULTS, usdcMint: USDC_MINT?.toBase58() ?? null, userLeadSecs: USER_LEAD, vaultKeeper: keeper, replayPools: REPLAY_LIST });
     }
     if (p === "/api/vault-plan") {
       const S = siteFor(url); if (!S) return json(res, 404, { error: `no such pool (${SITES.map((x) => x.pool.symbol).join(", ")}, or ?pool=<address>)` });
@@ -506,6 +594,14 @@ const server = http.createServer(async (req, res) => {
       if (!fs.existsSync(f)) return json(res, 404, { error: "no evidence for that day yet" });
       res.writeHead(200, { "content-type": "application/json", "cache-control": "public, max-age=3600", ...SEC });
       return res.end(fs.readFileSync(f));
+    }
+    // a demo replay pool's recorded sessions, byte for byte (its sha256 is in every day's evidence: replay.fileSha256)
+    if (p === "/api/replay-file") {
+      const S = siteFor(url);
+      if (!S?.pool.replay) return json(res, 404, { error: `no replay pool by that symbol (${REPLAY_POOLS.map((x) => x.symbol).join(", ") || "none"})` });
+      chargeRead(req);
+      res.writeHead(200, { "content-type": "application/json", "cache-control": "public, max-age=3600", ...SEC });
+      return res.end(fs.readFileSync(path.resolve(new URL("../..", import.meta.url).pathname, S.pool.replay.fixture)));
     }
     const ac = p.match(/^\/api\/activity\/([1-9A-HJ-NP-Za-km-z]{32,44})$/);
     if (ac) { chargeRead(req); return json(res, 200, activity(ac[1])); }

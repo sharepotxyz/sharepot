@@ -27,6 +27,21 @@
       "61yf4weGAj9rH3PkxVQUVUAALJqERZJSYbzX1oRAASr7",
       "CgriH2VtUmKrSNek2yA1vKVXyVRRyy7GvoqUigqkxEX",
       "9q2apcfUhhQRxCbhTKgmeokNPQBgYGMT1etPkQVaWZsN"
+    ],
+    "replayPools": [
+      {
+        "symbol": "REPLAY",
+        "name": "SPY replay (demo)",
+        "tokenSymbol": "SPYx",
+        "id": 2,
+        "mint": "DbY2ecsnpseWWtfCFeChGN88CruVqxx9mZ1s7NcySgFx",
+        "pool": "8JNvThbqkPj4KeS7FdMrm4zwMRyAm1hNBbTtKpFpN3ay",
+        "replay": {
+          "fixture": "server/fixtures/spy-replay.json",
+          "daySecs": 300,
+          "idleSecs": 86400
+        }
+      }
     ]
   }
 }

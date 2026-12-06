@@ -64,7 +64,9 @@ function dayCard(p: Pool, d: Day, prevSettled: Day | undefined, now: number) {
   if (ev?.sessions?.length) {
     for (const s of ev.sessions) {
       row("h.close", `<b>${usd(s.close)}</b> <span class="note">${esc(pt("h.closeOf", { date: s.date }))}${s.dividend ? " · " + esc(pt("h.dividend", { d: usd(s.dividend) })) : ""}</span>`);
-      row("h.nasdaq", s.nasdaq === true ? `<span class="gain">✓</span> ${esc(pt("h.nasdaqAgreed", { close: usd(s.nasdaqClose ?? s.close) }))}` : s.nasdaq === false ? esc(pt("h.nasdaqSameRange"))
+      const alt = ext.sourceRow(p, s);   // a demo pool: the recorded session it replayed
+      if (alt) rows.push(`<dt>${esc(alt.label)}</dt><dd>${alt.html}</dd>`);
+      else row("h.nasdaq", s.nasdaq === true ? `<span class="gain">✓</span> ${esc(pt("h.nasdaqAgreed", { close: usd(s.nasdaqClose ?? s.close) }))}` : s.nasdaq === false ? esc(pt("h.nasdaqSameRange"))
         : s.alpacaClose != null ? `<span class="gain">✓</span> ${esc(pt("h.alpacaAgreed", { close: usd(s.alpacaClose) }))}` : esc(pt("h.nasdaqNone")));
     }
   }
@@ -121,7 +123,7 @@ function render() {
   if (pool?.retired && liveOf(pool) !== pool) { opened.add(addrKey(pool)); pool = liveOf(pool); data = null; err = ""; olderAt = 0; load(); }
   syncOlder();
   const jump = older.length && pool ? `<p class="note pold-jump"><a href="#older">${esc(pt("h.oldJump", { sym: pool.symbol }))}</a></p>` : "";
-  const intro = `<section class="phero"><h1>${esc(pt("h.title"))}</h1><p>${esc(pt("h.intro"))}</p></section>` + (pool ? poolTabs(pool) : "") + jump;
+  const intro = `<section class="phero"><h1>${esc(pt("h.title"))}</h1><p>${esc(pt("h.intro"))}</p></section>` + (pool ? poolTabs(pool) + ext.poolNote(pool) : "") + jump;
   if (!data || !pool || data.pool.toLowerCase() !== addrKey(pool)) {
     root.innerHTML = intro + (err ? `<div class="card pwarn perr" title="${esc(err)}"><p>${esc(pt("h.bad"))}</p><button class="ghost" id="pretry">${esc(pt("err.retry"))}</button></div>` : `<div class="note">${esc(pt("h.loading"))}</div>`);
     bindPoolTabs(switchPool); const rb = document.getElementById("pretry"); if (rb) rb.onclick = () => { err = ""; render(); load(); };

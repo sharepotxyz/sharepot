@@ -29,6 +29,16 @@
 // solana-perp-admin-propose.sh rescue SPY <day>) carries the last settled value over and settles at once;
 // the next day's move then starts from that day's close (that day's own move is not caught up, as on Base).
 // `perp.mjs status` prints each pool's state.
+// `perp.mjs replay` runs the demo replay pools (chain.mjs REPLAY_POOLS, replay.mjs) and nothing else — `run` and `verify`
+// never touch them: every PERP_REPLAY_TICK_SECS (10) for PERP_REPLAY_RUN_SECS (50; cron starts the next run every
+// minute under flock) it runs the pool's on-demand clock (replay.mjs onDemandPlan): with no open day it opens one whose
+// cutoff is `idleSecs` (24 h) ahead; when a request lands in the open day it moves that cutoff earlier, to `daySecs`
+// (5 min) from then (reschedule, which only the pool's admin may: the replay pool's admin and operator are this job's
+// own key, PERP_REPLAY_OPERATOR_KEY_FILE, never the SPY pool's); it proposes each day right after its cutoff at the
+// value its replayed session gives (with its evidence file) and settles it after the pool's dispute window. Spending:
+// each day opened is a Day account's rent (~0.0079 SOL); no new day once today's spend (UTC, from the key's balance,
+// top-ups not counted) would pass PERP_REPLAY_DAILY_SOL (0.4) or the balance is under PERP_REPLAY_MIN_SOL (0.05) — one
+// Telegram a day then; under PERP_REPLAY_LOW_SOL (0.3), one every 6 h. Days already open still close and settle.
 // Both the job and `verify` also check the whole on-chain schedule ahead (every unsettled day's cutoff must be its
 // date's NYSE closing bell, and no upcoming session may be blocked by a later cutoff) and send a Telegram if not.
 // A `run` or `verify` still going after PERP_RUN_DEADLINE_SECS stops itself (log, Telegram, exit 3).
@@ -41,7 +51,8 @@
 //        without it the close waits for Nasdaq, the rule before Alpaca), SOLANA_PERP_FAKE_FILE (localnet only: fake sessions and closes, see sources.mjs)
 import fs from "node:fs";
 import path from "node:path";
-import { CHAIN_KEY, POOLS, State, chainNow, dataDir, ix, keypairFrom, readDay, readDays, readPool, selectedPools, send } from "./chain.mjs";
+import { CHAIN_KEY, POOLS, State, chainNow, conn, coder, currentDay, dataDir, ix, keypairFrom, readDay, readDays, readPool, selectedPools, selectedReplayPools, send } from "./chain.mjs";
+import { budgetAlerted, hasRequests, loadFixture, onDemandPlan, replayBudget, replayEvidence, replayValue } from "./replay.mjs";
 import { sourcesFor } from "./sources.mjs";
 import { evidenceBytes, overCap, valueFor } from "./value.mjs";
 import { knownClosesIn, recordCloseIn, forgetCloseIn, dividendOverridesIn, writeDividendOverrideIn, dividendOverrideFromEnv } from "../total-return.mjs";
@@ -410,6 +421,99 @@ async function runPool(pool, operator, dataRoot, src) {
   }
 }
 
+// ---------------------------------------------------------------- the demo replay pools (replay.mjs)
+const DAY_LEN = coder.accounts.size("day");
+const REPLAY_TICK_SECS = Number(process.env.PERP_REPLAY_TICK_SECS ?? 10);
+const REPLAY_RUN_SECS = Number(process.env.PERP_REPLAY_RUN_SECS ?? 50);
+const REPLAY_DAILY_SOL = Number(process.env.PERP_REPLAY_DAILY_SOL ?? 0.4);
+const REPLAY_MIN_SOL = Number(process.env.PERP_REPLAY_MIN_SOL ?? 0.05), REPLAY_LOW_SOL = Number(process.env.PERP_REPLAY_LOW_SOL ?? 0.3);
+/** What opening one more day costs: its Day account's rent and the fee (read once). */
+let dayCost = null;
+const dayCostSol = async () => (dayCost ??= ((await conn.getMinimumBalanceForRentExemption(DAY_LEN)) + 10_000) / 1e9);
+/** Proposes or settles the next day in line of a replay pool: right after its cutoff, the value its replayed session
+ *  gives (chained from the last settled value; days skipped on-chain since each add their own session), with its
+ *  evidence file; after the dispute window, the settlement. Returns what it did (a string = nothing to do now). */
+export async function advanceReplay(pool, operator, st, now, dataRoot, fx) {
+  const day = st.lastSettled + 1;
+  if (day > st.lastScheduled) return "nothing scheduled";
+  const e = await readDay(pool, day);
+  if (!e) return `day ${day} has no account`;
+  if (e.state === State.Scheduled) {
+    if (now < e.cutoff) return `day ${day} closes at ${iso(e.cutoff)}`;
+    const skipped = []; let lastDay = 0;
+    for (let d = st.lastSettled; d >= 1; d--) {
+      const x = await readDay(pool, d);
+      if (x?.state === State.Settled) { lastDay = d; break; }
+      if (x?.state !== State.Skipped) break;
+      skipped.unshift(d);
+    }
+    const r = replayValue(fx, st.lastValue, day, st.lastValue === 0n ? [] : skipped);
+    const mv = overCap(st.lastValue, r.value, st.maxMoveBps);
+    if (mv !== null) {
+      notify(`${title(pool)}: day ${day} would move ${pct(mv)}, past the ${st.maxMoveBps / 100} % cap`, `The replay file ${fx.file} gives a move the operator cannot propose; check the file.`, `perp-overcap-${pool.label}-${day}`, 360);
+      return `day ${day} held: ${pct(mv)} is past the operator's cap`;
+    }
+    const doc = replayEvidence({ pool, fx, day, cutoff: e.cutoff, lastValue: st.lastValue, lastDay, r });
+    const { text, hash } = evidenceBytes(doc);
+    writeAtomic(path.join(dataDir(pool, dataRoot), `evidence-${day}.json`), text);
+    const sig = await send([await ix.propose(pool, day, operator.publicKey, r.value, hash)], [operator]);
+    return { did: "proposed", text: `day ${day} proposed ${Number(r.value) / 1e8} (replays ${doc.date}${st.lastValue ? `, ${spct(st.lastValue, r.value)}` : ", the first close"}) (${sig})` };
+  }
+  if (e.state === State.Proposed) {
+    if (now < e.proposedAt + st.disputeWindowSecs) return `day ${day} in dispute window until ${iso(e.proposedAt + st.disputeWindowSecs)}`;
+    const sig = await send([await ix.settle(pool, day, operator.publicKey)], [operator]);
+    return { did: "settled", text: `day ${day} settled at ${Number(e.value) / 1e8} (${sig})` };
+  }
+  return `day ${day} in unexpected state ${e.state}`;
+}
+
+/** One pass over a replay pool: propose / settle what is due, then the on-demand clock (onDemandPlan): open an idle day
+ *  when none is open (within the budget), or move the open day's cutoff earlier once a request is in it. */
+export async function replayTick(pool, operator, dataRoot, fx) {
+  const me = operator.publicKey.toBase58();
+  let st = await readPool(pool);
+  if (st.admin !== me) throw new Error(`the replay key ${me} is not the pool's admin (${st.admin}): only the admin can move a day's cutoff earlier`);
+  for (let i = 0; i < 6; i++) {
+    const r = await advanceReplay(pool, operator, st, await chainNow(), dataRoot, fx);
+    // a tick every few seconds: "closes at …" / "in dispute window …" only when it changes
+    if (typeof r !== "string" || lastSaid.get(pool.address) !== r) log(pool, typeof r === "string" ? r : r.text);
+    if (typeof r === "string") { lastSaid.set(pool.address, r); break; }
+    st = await readPool(pool);
+  }
+  const now = await chainNow(), lamports = await conn.getBalance(operator.publicKey, "confirmed"), sol = lamports / 1e9;
+  const b = replayBudget(path.join(dataDir(pool, dataRoot), "replay-budget.json"), lamports, REPLAY_DAILY_SOL);
+  if (sol < REPLAY_LOW_SOL) notify(`${title(pool)}: the replay key has ${sol.toFixed(3)} SOL`, `Top up ${me} on devnet: each demo day opened costs ~0.0079 SOL of rent.${sol < REPLAY_MIN_SOL ? " Under the minimum: no new day is opened until then." : ""}`, `perp-replay-sol-${pool.label}`, 360);
+  const open = await currentDay(pool, st, now);
+  const plan = onDemandPlan({ now, open, requests: !!open && hasRequests(open, st), canOpen: sol >= REPLAY_MIN_SOL && b.leftSol >= (await dayCostSol()), daySecs: pool.replay.daySecs, idleSecs: pool.replay.idleSecs });
+  if (plan.open) {
+    const day = st.lastScheduled + 1, sig = await send([await ix.schedule(pool, day, operator.publicKey, plan.open)], [operator]);
+    log(pool, `opened day ${day}, idle until a request (cutoff ${iso(plan.open)}; ${b.spentSol.toFixed(4)} of ${REPLAY_DAILY_SOL} SOL spent today) (${sig})`);
+  } else if (plan.close) {
+    const { day, cutoff } = plan.close, sig = await send([await ix.reschedule(pool, day, operator.publicKey, cutoff, day < st.lastScheduled ? day + 1 : null)], [operator]);
+    log(pool, `day ${day} has a request: its close moved to ${iso(cutoff)} (${sig})`);
+  } else if (plan.held) {
+    if (lastSaid.get(`${pool.address}:held`) !== b.state.date) { lastSaid.set(`${pool.address}:held`, b.state.date); log(pool, `no open day: ${plan.held} (${b.spentSol.toFixed(4)} SOL spent today)`); }
+    if (!b.state.alerted) { notify(`${title(pool)}: the demo pool's daily budget is spent`, `${b.spentSol.toFixed(4)} SOL spent today (PERP_REPLAY_DAILY_SOL ${REPLAY_DAILY_SOL}${sol < REPLAY_MIN_SOL ? `; the key has ${sol.toFixed(3)} SOL` : ""}): no new demo day opens until tomorrow (UTC). Requests to it are refused until then.`, `perp-replay-budget-${pool.label}-${b.state.date}`, 1440); budgetAlerted(b); }
+  }
+}
+const lastSaid = new Map();
+
+async function runReplay(dataRoot) {
+  const pools = selectedReplayPools();
+  if (!pools.length) throw new Error(`solana-perps ${CHAIN_KEY}: no replay pool (replayPools)`);
+  const operator = keypairFrom(process.env.PERP_REPLAY_OPERATOR_KEY_FILE ?? process.env.SOLANA_PERP_OPERATOR_KEY_FILE);
+  const fx = new Map(pools.map((p) => [p.address, loadFixture(p.replay.fixture)]));
+  const until = Date.now() + REPLAY_RUN_SECS * 1000;
+  for (;;) {
+    for (const pool of pools) {
+      try { await replayTick(pool, operator, dataRoot, fx.get(pool.address)); failStreak(pool, dataRoot, "replay", null); }
+      catch (e) { log(pool, `FAILED: ${noUrl(e)}`); try { failStreak(pool, dataRoot, "replay", e); } catch {} }
+    }
+    if (Date.now() + REPLAY_TICK_SECS * 1000 >= until) return;
+    await new Promise((r) => setTimeout(r, REPLAY_TICK_SECS * 1000));
+  }
+}
+
 async function status(pool) {
   const st = await readPool(pool), now = await chainNow();
   const next = st.lastSettled + 1 <= st.lastScheduled ? await readDay(pool, st.lastSettled + 1) : null;
@@ -439,9 +543,10 @@ async function main() {
   const mode = process.argv[2] ?? "run";
   if (mode === "run" || mode === "verify") armDeadline(mode);
   const dataRoot = process.env.DATA_DIR ?? path.join(process.cwd(), "data");
+  if (mode === "replay") { armDeadline(mode, REPLAY_RUN_SECS + 40); return runReplay(dataRoot); }
   const src = sourcesFor();
   const pools = selectedPools();
-  if (mode === "status") { for (const p of pools) log(p, await status(p)); return; }
+  if (mode === "status") { for (const p of [...pools, ...selectedReplayPools()]) log(p, await status(p)); return; }
   if (mode === "skip" || mode === "admin-propose" || mode === "admin-rescue") {
     const day = Number(process.argv[3]);
     if (!day) throw new Error(`usage: PERP_SYMBOL=<SYM> perp.mjs ${mode} <day>`);
