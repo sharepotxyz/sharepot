@@ -312,6 +312,7 @@
   "ord.problem": "This page is not talking to the pool it was built for ({why}), so every button that sends something is off.",
   "mk.demo": "On this testnet, the platform's hedge and our {n} demo bots are part of these numbers. They are listed in <a href=\"/docs#contracts\">How it works</a>; nobody here is presented as a user.",
   "me.isBot": "This wallet is one of our demo bots: it trades on its own so the testnet pool has both sides. It is not a user.",
+  "me.isTest": "This wallet is one of our own test wallets (our browser checks, audits and demo video made it). It is not a user.",
   "me.isTreasury": "This wallet is the platform treasury: it collects the fees and holds the platform's own hedge position.",
   "ord.badAmt": "Enter a number like 10 or 10.5, with a dot (a comma is not read: 10,5 could mean 10.5 or 105).",
   "ord.actsLong": "Right now this acts like holding {sym}, not like {tier}: {sym} up 1%, you +{x}%.",

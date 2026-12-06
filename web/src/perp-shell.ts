@@ -19,16 +19,16 @@ const HERE = PERP_SITES.find((c) => c.key === "base")!;
  *  the vaults (server/evm/VAULT-INTERFACE.md): the stable vault (one for every pool), one stock vault per stock, the
  *  USDC they take, the user lead (requests stop that long before each bell) and the keeper's freshness. */
 export const health: {
-  faucet: boolean; demoWallets: string[]; treasury: string | null; usdc: string | null; userLeadSecs: number | null;
+  faucet: boolean; demoWallets: string[]; testWallets: string[]; treasury: string | null; usdc: string | null; userLeadSecs: number | null;
   vaults: { stable: string | null; stock: { symbol: string; vault: string }[] }; vaultKeeper: { stale: boolean; failing: boolean; ageSecs: number | null } | null;
-} = { faucet: false, demoWallets: [], treasury: null, usdc: null, userLeadSecs: null, vaults: { stable: null, stock: [] }, vaultKeeper: null };
+} = { faucet: false, demoWallets: [], testWallets: [], treasury: null, usdc: null, userLeadSecs: null, vaults: { stable: null, stock: [] }, vaultKeeper: null };
 /** The vault of `kind` ("stable", or a stock's symbol) from /api/health, null when it has none. */
 export const vaultAddr = (kind: string) => (kind === "stable" ? health.vaults.stable : health.vaults.stock.find((v) => v.symbol === kind)?.vault ?? null);
 /** "stable" / the stock's symbol when `addr` is one of the vaults, else null. */
 export const vaultKind = (addr: string) => { const a = addr.toLowerCase(); return health.vaults.stable?.toLowerCase() === a ? "stable" : health.vaults.stock.find((v) => v.vault.toLowerCase() === a)?.symbol ?? null; };
 const isHex40 = (a: unknown) => typeof a === "string" && /^0x[0-9a-fA-F]{40}$/.test(a);
-/** "bot" / "treasury" when `addr` is one of ours, else null. */
-export const oursKind = (addr: string) => (health.demoWallets.some((a) => a.toLowerCase() === addr.toLowerCase()) ? "bot" : health.treasury && health.treasury.toLowerCase() === addr.toLowerCase() ? "treasury" : null);
+/** "bot" / "test" / "treasury" when `addr` is one of ours, else null. */
+export const oursKind = (addr: string) => (health.demoWallets.some((a) => a.toLowerCase() === addr.toLowerCase()) ? "bot" : health.testWallets.some((a) => a.toLowerCase() === addr.toLowerCase()) ? "test" : health.treasury && health.treasury.toLowerCase() === addr.toLowerCase() ? "treasury" : null);
 const healthListeners: (() => void)[] = [];
 export const onHealth = (fn: () => void) => { healthListeners.push(fn); };
 // A few tries: until it answers, nothing can be sent (geo.known stays false).
@@ -44,6 +44,7 @@ loadHealth().then((h) => {
   geo.known = true; geo.blocked = h.blocked === true;
   health.faucet = !!h?.faucet;
   health.demoWallets = Array.isArray(h?.demoWallets) ? h.demoWallets.filter(isHex40) : [];
+  health.testWallets = Array.isArray(h?.testWallets) ? h.testWallets.filter(isHex40) : [];
   health.treasury = isHex40(h?.treasury) ? h.treasury : null;
   health.usdc = isHex40(h?.usdc) ? h.usdc : null;
   health.userLeadSecs = Number.isSafeInteger(h?.userLeadSecs) && h.userLeadSecs >= 0 && h.userLeadSecs <= 3600 ? h.userLeadSecs : null;

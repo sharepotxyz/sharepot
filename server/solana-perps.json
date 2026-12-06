@@ -28,6 +28,11 @@
       "CgriH2VtUmKrSNek2yA1vKVXyVRRyy7GvoqUigqkxEX",
       "9q2apcfUhhQRxCbhTKgmeokNPQBgYGMT1etPkQVaWZsN"
     ],
+    "testWallets": [
+      "5Dbv12rpovuWHJkXnt7r5j8vDMz1EnJg5FfnrYDLQGpX",
+      "8MiFcKUCMA4NG3HYvddjzsWRtmCnUE6eW4Vvpz2MQxF6",
+      "CzeL7SVcG1i2B3STjDUTsxHcvfJ4jHPCxz3adz15TgsT"
+    ],
     "replayPools": [
       {
         "symbol": "REPLAY",
