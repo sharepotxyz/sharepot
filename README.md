@@ -89,8 +89,9 @@ dividend, recorded once from Yahoo in [`server/fixtures/spy-replay.json`](server
 response beside it. Each close is proposed at once and settled after a 30-second dispute window, then the next day
 opens; the first day settled on 2026-12-06 at 20:39 UTC.
 
-It has its own tab on the site and never counts in the SPY pool. It has no vaults, our demo bots trade it three times a
-day, and no second server checks it (each day's evidence names the session it replayed). Code:
+It has its own tab on the site and never counts in the SPY pool. It has no vaults: our demo bots trade it three times a
+day and stand in for them, keeping the long side bigger so a Hedge of up to 5 SPYx there is fully matched. No second
+server checks it (each day's evidence names the session it replayed). Code:
 [`server/solana-perp/replay.mjs`](server/solana-perp/replay.mjs); end to end:
 [`scripts/solana-replay-local.sh`](scripts/solana-replay-local.sh).
 
