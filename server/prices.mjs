@@ -1,16 +1,20 @@
-// Price sources. Official daily closes come from Yahoo Finance's chart API by default (no key; its daily closes match
-// the consolidated tape — checked against Alpaca SIP for TSLA 2026-09-10/11 to the cent). PRICE_SOURCE=alpaca uses
-// Alpaca SIP daily bars instead (needs ALPACA_KEY_ID / ALPACA_SECRET_KEY). Token prices come from Jupiter.
+// Price sources. Official daily closes come from Yahoo Finance's chart API (no key), confirmed by Nasdaq's official
+// close (no key) and, for the perp pools, by Alpaca's SIP daily bar (officialClose below: the owner's paper account,
+// market data only, its key read from the file ALPACA_ENV_FILE names). Token prices come from Jupiter.
 // Pyth Hermes needs a paid key since 2026-08-26, so nothing here depends on it.
 //
 // Corporate actions: markets settle on the TOTAL-RETURN close-to-close move.
 //   * splits / reverse splits: Yahoo reports every close on today's share basis (NVDA's 2024-06-07 close comes back as
 //     120.888, not 1,208.88), so a split never shows up as a −90 % day;
 //   * dividends: a dividend going ex on the predicted session is added back to that session's close, so the mechanical
-//     ex-dividend drop never decides a market (SPY 2026-06-18: price +0.78 %, with the $1.904 dividend +1.04 %).
+//     ex-dividend drop never decides a market (SPY 2026-06-18: price +0.78 %, with the $1.904 dividend +1.04 %). Yahoo
+//     adds the ex-dividend event only in its end-of-day rebuild, hours after the bell: the perp pools confirm every
+//     dividend with a second source first (confirmDividends).
 import fs from "node:fs";
 
-const SOURCE = process.env.PRICE_SOURCE ?? "yahoo";
+// The primary daily series. Alpaca SIP used to be selectable here (PRICE_SOURCE=alpaca, split- and dividend-adjusted
+// bars, keys from the environment); it is now a confirming source only, with its key from a file (officialClose).
+const SOURCE = "yahoo";
 
 /** Metric tag. "<SYMBOL>.close:<YYYY-MM-DD>" = the New York session whose official close is being predicted (stocks).
  *  "<SYMBOL>.day:<YYYY-MM-DD>" = a UTC day whose on-chain close is being predicted (pre-IPO tokens, memes): the close
@@ -87,21 +91,24 @@ export async function sessions(startDate, endDate) {
   return out;
 }
 
-// Network errors, 429 and 5xx are retried in-process (3 attempts, 2 s / 4 s apart); anything else, or a still-failing
-// third attempt, throws and the caller's next cron run tries again.
+// Network errors, 429 and 5xx are retried in-process (3 attempts, 2 s / 4 s apart; PRICES_RETRY_MS scales the wait, for
+// tests); anything else, or a still-failing third attempt, throws and the caller's next cron run tries again. An error
+// carries the status, the URL without its query and the start of the body — never a request header.
+const RETRY_MS = Number(process.env.PRICES_RETRY_MS ?? 2000);
 async function getJson(url, headers = {}) {
   for (let attempt = 1; ; attempt++) {
     try {
       const r = await fetch(url, { headers, signal: AbortSignal.timeout(20_000) });
       const raw = await r.text();
-      if (!r.ok) { const e = new Error(`${r.status} ${url.split("?")[0]}: ${raw.slice(0, 200)}`); e.retryable = r.status === 429 || r.status >= 500; throw e; }
+      if (!r.ok) { const e = new Error(`${r.status} ${url.split("?")[0]}: ${raw.slice(0, 200)}`); e.status = r.status; e.retryable = r.status === 429 || r.status >= 500; throw e; }
       return { json: JSON.parse(raw), raw };
     } catch (e) {
       if (attempt >= 3 || e.retryable === false || (e.retryable === undefined && !(e instanceof TypeError || e.name === "TimeoutError" || e.name === "AbortError"))) throw e;
-      await new Promise((r) => setTimeout(r, 2000 * attempt));
+      await new Promise((r) => setTimeout(r, RETRY_MS * attempt));
     }
   }
 }
+const iso = (ts) => new Date(ts * 1000).toISOString().replace(".000Z", "Z");
 
 // ---------- daily closes (bars: { date, close, dividend, split }) ----------
 /** Daily bars (exported for the perp pool, which spans skipped days with the bars that actually exist). */
@@ -117,38 +124,145 @@ export async function yahooDaily(symbol, start, end) {
     .filter((b) => typeof b.close === "number");
   // meta.regularMarketTime = time of the last regular-session trade Yahoo has seen; before it reaches the closing bell
   // the newest bar is still a live intraday price, not the official close.
-  return { bars, raw, url, lastTradeTs: Number(r.meta?.regularMarketTime ?? 0) || null };
+  // meta.regularMarketPrice = that last regular-session trade (the vault desk's live price, server/solana-vault)
+  return { bars, raw, url, lastTradeTs: Number(r.meta?.regularMarketTime ?? 0) || null, lastTradePrice: Number(r.meta?.regularMarketPrice ?? 0) || null };
 }
-function alpacaHeaders() {
-  let id = process.env.ALPACA_KEY_ID, secret = process.env.ALPACA_SECRET_KEY;
-  const envFile = process.env.ALPACA_ENV_FILE;
-  if ((!id || !secret) && envFile && fs.existsSync(envFile)) {
-    for (const line of fs.readFileSync(envFile, "utf8").split("\n")) {
-      const m = line.match(/^\s*(ALPACA_KEY_ID|ALPACA_SECRET_KEY)\s*=\s*["']?([^"'\s]+)/);
-      if (m && m[1] === "ALPACA_KEY_ID") id ??= m[2];
-      if (m && m[1] === "ALPACA_SECRET_KEY") secret ??= m[2];
-    }
+
+// ---------- Alpaca: the owner's PAPER account, market data only ----------
+// Free plan: SIP (the consolidated tape) only 15 min or more after the fact — a request that reaches into the last 15
+// minutes is refused with 403 "subscription does not permit querying recent SIP data" — and IEX in real time.
+// Measured before use (2026-12-03, 60 sessions 2026-09-09…12-02, raw SIP daily bars against Yahoo's daily closes):
+// SPY, NVDA and TSLA identical to 1/10,000 $ on 60/60; META on the same cent 60/60, identical on 57: on 09-21, 09-22
+// and 10-16 Nasdaq's closing cross printed a sub-penny price (10-16: 709.325, trade conditions 6/M at 16:00:00.43)
+// that Yahoo rounds half-up to the cent (709.33). So closes are compared on the cent, half-up (centsOf). IEX daily bars
+// are one venue's trades, not the close (they differed on 4 of 85 SPY sessions): never used for a close.
+// The key: read from the file ALPACA_ENV_FILE names (ALPACA_KEY_ID= and ALPACA_SECRET_KEY= lines) inside this process,
+// never from the environment or a command line; it goes into request headers only, and every Alpaca error message is
+// masked before it leaves this module. Only a PAPER key is taken (its id starts with PK): a live trading key uses the
+// same two names (another project on the Tokyo host keeps one) and starts with AK; it is refused before any request,
+// and the perp jobs refuse to start with it (assertPaperKey). No message names the file: a reason can end up in an
+// evidence file, which is published and hashed on-chain; the path goes to this process's own log (stderr) only.
+const ALPACA = "https://data.alpaca.markets";
+export const ALPACA_SIP_DELAY_SECS = 15 * 60;
+/** Seconds past bell + 15 min before Alpaca's SIP is asked for a close (the 403 window, plus clocks that differ). */
+export const ALPACA_SIP_MARGIN_SECS = Number(process.env.ALPACA_SIP_MARGIN_SECS ?? 120);
+const PAPER_KEY_ID = /^PK[A-Z0-9]{8,}$/;
+let keyLogged = null;
+const keyError = (msg, refused = false, local = null) => {
+  if (local && keyLogged !== local) { keyLogged = local; console.error(`[prices] Alpaca key: ${local}`); }   // local log only
+  return Object.assign(new Error(`no Alpaca key: ${msg}`), { refused });
+};
+function alpacaKey() {
+  const file = process.env.ALPACA_ENV_FILE;
+  if (!file) throw keyError("ALPACA_ENV_FILE is not set");
+  let text;
+  try { text = fs.readFileSync(file, "utf8"); } catch (e) { throw keyError(`the key file cannot be read (${e.code ?? "error"})`, false, `${file}: ${e.code ?? "error"}`); }
+  const kv = {};
+  for (const line of text.split("\n")) { const m = line.match(/^\s*(ALPACA_KEY_ID|ALPACA_SECRET_KEY)\s*=\s*["']?([^"'\s]+)["']?\s*$/); if (m) kv[m[1]] = m[2]; }
+  if (!kv.ALPACA_KEY_ID || !kv.ALPACA_SECRET_KEY) throw keyError("the key file has no ALPACA_KEY_ID / ALPACA_SECRET_KEY value", false, `${file}: names missing`);
+  if (!PAPER_KEY_ID.test(kv.ALPACA_KEY_ID)) throw keyError("the key file's ALPACA_KEY_ID is not a paper key id (PK…): refused, it may be a live trading key", true, `${file}: not a paper key id, refused`);
+  return kv;
+}
+/** For the jobs' start: throws when ALPACA_ENV_FILE names a key that is not a paper key (it must never be used);
+ *  a missing or unreadable file is not an error here (the close then waits for Nasdaq, the rule before Alpaca). */
+export function assertPaperKey() {
+  if (!process.env.ALPACA_ENV_FILE) return;
+  try { alpacaKey(); } catch (e) { if (e.refused) throw new Error(`refusing to start: ${e.message}`); }
+}
+/** An Alpaca read: { json, raw, url } or throws an Error whose message cannot contain the key (masked, belt and braces). */
+async function alpacaGet(url) {
+  const k = alpacaKey();
+  try { return { ...(await getJson(url, { "APCA-API-KEY-ID": k.ALPACA_KEY_ID, "APCA-API-SECRET-KEY": k.ALPACA_SECRET_KEY })), url }; }
+  catch (e) {
+    let msg = String(e?.message ?? e);
+    for (const v of [k.ALPACA_KEY_ID, k.ALPACA_SECRET_KEY]) msg = msg.split(v).join("<key>");
+    throw Object.assign(new Error(msg.replace(/\s+/g, " ").slice(0, 200)), { status: e?.status });
   }
-  if (!id || !secret) throw new Error("PRICE_SOURCE=alpaca needs ALPACA_KEY_ID / ALPACA_SECRET_KEY");
-  return { "APCA-API-KEY-ID": id, "APCA-API-SECRET-KEY": secret };
 }
-// adjustment=all: splits and dividends are folded into the closes, so the ratio is already the total return
-async function alpacaDaily(symbol, start, end) {
-  const url = `https://data.alpaca.markets/v2/stocks/bars?symbols=${symbol}&timeframe=1Day&start=${start}&end=${end}&adjustment=all&feed=sip&limit=100`;
-  const { json, raw } = await getJson(url, alpacaHeaders());
-  return { bars: (json.bars?.[symbol] ?? []).map((b) => ({ date: b.t.slice(0, 10), close: b.c, dividend: 0, split: null })), raw, url, lastTradeTs: null };
+// the host is dropped (these reasons can end up in an evidence file, whose hash goes on-chain), the API path kept
+const alpacaWhy = (e) => String(e?.message ?? e).replace(/https?:\/\/[^/\s]+/g, "").replace(/\s+/g, " ").slice(0, 160);
+/** Evidence of an Alpaca read: the source's name and the request's path and query (no host, no key), and the answer. */
+const alpacaEvidence = (source, url, raw) => ({ source, request: url.replace(ALPACA, ""), response: raw });
+
+/**
+ * Alpaca's SIP daily bar close of `symbol` for exactly the session `sessionDate`, raw (no split or dividend
+ * adjustment: the price printed that day, like Yahoo's). Asked only from the bell + 15 min + ALPACA_SIP_MARGIN_SECS on
+ * (a half day's bell is 13:00); before that nothing is sent. The request ends 16 min before now (the earlier of `now`
+ * and this host's clock), outside the refused window; the day's bar comes back whole all the same (NVDA 2026-12-02
+ * asked with end 16:14 New York: the same bar, volume and trade count as asked the next morning). Never throws:
+ *   { ok: true, close, evidence } | { ok: false, early: true, from, reason } (too soon: wait)
+ *   | { ok: false, reason } (unavailable: no key, refused, unreachable, or no bar for that day).
+ */
+export async function alpacaClose(symbol, sessionDate, now = Math.floor(Date.now() / 1000)) {
+  const [s] = await sessions(sessionDate, sessionDate);
+  if (!s) return { ok: false, reason: `${sessionDate} is not an NYSE session` };
+  const from = s.close + ALPACA_SIP_DELAY_SECS + ALPACA_SIP_MARGIN_SECS;
+  if (now < from) return { ok: false, early: true, from, reason: `Alpaca serves the ${sessionDate} SIP close from ${iso(from)} (15 min after the bell)` };
+  const end = Math.min(now, Math.floor(Date.now() / 1000)) - ALPACA_SIP_DELAY_SECS - 60;
+  const url = `${ALPACA}/v2/stocks/bars?symbols=${symbol}&timeframe=1Day&start=${iso(nyToUnix(sessionDate, "00:00"))}&end=${iso(end)}&adjustment=raw&feed=sip&limit=10`;
+  try {
+    const { json, raw } = await alpacaGet(url);
+    const bar = (json?.bars?.[symbol] ?? []).find((b) => typeof b?.t === "string" && nyDate(Date.parse(b.t) / 1000) === sessionDate);
+    if (!bar || !(Number(bar.c) > 0)) return { ok: false, reason: `Alpaca has no SIP daily bar of ${symbol} for ${sessionDate}` };
+    return { ok: true, close: Number(bar.c), evidence: alpacaEvidence("alpaca-sip", url, raw) };
+  } catch (e) { return { ok: false, reason: `Alpaca unavailable (${alpacaWhy(e)})` }; }
 }
+
+/** A per-share cash amount that can be used: a finite number above zero (null, "", 0 and junk are not amounts). */
+const usableAmount = (v) => (typeof v === "number" || (typeof v === "string" && v.trim() !== "")) && Number.isFinite(Number(v)) && Number(v) > 0;
+/**
+ * What Alpaca's corporate actions (declared dividends are listed weeks ahead) say about cash dividends of `symbol`
+ * going ex on `date`. The window reaches 400 days back (the API filters on the payment date), so a symbol that pays
+ * dividends has entries in it whatever the day: an empty answer then means Alpaca has no record of its dividends at all.
+ *   { ok: true, status: "dividend", amount }  entries on that day, every rate usable (their sum)
+ *   { ok: true, status: "unknown", reason }   an entry on that day without a usable rate: something goes ex, amount unknown
+ *   { ok: true, status: "none" }              entries for the symbol, none on that day: Alpaca says no dividend
+ *   { ok: true, status: "empty" }             no entry for the symbol in 13 months: no record (not "none" by itself)
+ *   { ok: false, reason }                     no answer (no key, refused, unreachable, not a corporate-actions answer)
+ * The `ok: true` ones carry `evidence`. Never throws.
+ */
+export async function alpacaDividend(symbol, date) {
+  const url = `${ALPACA}/v1/corporate-actions?symbols=${symbol}&types=cash_dividend&start=${addDays(date, -400)}&end=${addDays(date, 90)}&limit=1000`;
+  try {
+    const { json, raw } = await alpacaGet(url);
+    // no dividend in the window: the list is absent; anything but an object here is not an answer
+    const ca = json?.corporate_actions, list = ca?.cash_dividends ?? [];
+    if (!ca || typeof ca !== "object" || !Array.isArray(list)) return { ok: false, reason: "Alpaca's corporate actions answered without a cash_dividends list" };
+    if (json.next_page_token) return { ok: false, reason: "Alpaca's corporate actions answered in pages" };
+    const evidence = alpacaEvidence("alpaca-corporate-actions", url, raw), mine = list.filter((d) => d?.symbol === symbol);
+    const on = mine.filter((d) => d?.ex_date === date);
+    if (on.some((d) => !usableAmount(d?.rate))) return { ok: true, status: "unknown", reason: `Alpaca lists a ${symbol} dividend going ex on ${date} without a usable rate`, evidence };
+    if (on.length) return { ok: true, status: "dividend", amount: on.reduce((a, d) => a + Number(d.rate), 0), evidence };
+    return { ok: true, status: mine.length ? "none" : "empty", evidence };
+  } catch (e) { return { ok: false, reason: `Alpaca unavailable (${alpacaWhy(e)})` }; }
+}
+
+/** Alpaca's latest IEX trade of `symbol` (real time on the free plan; IEX is one venue, so this is a live check, never a
+ *  close). { ok: true, price, at (unix seconds), evidence } | { ok: false, reason }; never throws. */
+export async function alpacaLatestTrade(symbol) {
+  const url = `${ALPACA}/v2/stocks/trades/latest?symbols=${symbol}&feed=iex`;
+  try {
+    const { json, raw } = await alpacaGet(url);
+    const t = json?.trades?.[symbol], at = Math.floor(Date.parse(t?.t ?? "") / 1000);
+    if (!(Number(t?.p) > 0) || !Number.isFinite(at)) return { ok: false, reason: `Alpaca has no IEX trade of ${symbol}` };
+    return { ok: true, price: Number(t.p), at, evidence: { source: url, response: raw } };
+  } catch (e) { return { ok: false, reason: `Alpaca unavailable (${alpacaWhy(e)})` }; }
+}
+
+/** A price in whole cents, half-up, from its 1/10,000-dollar value: Yahoo's 709.3300170898438 and Alpaca's 709.325 are
+ *  both 70933. Two closes "agree to the cent" when these are equal. */
+export const centsOf = (usd) => Math.floor((Math.round(usd * 10_000) + 50) / 100);
 
 // ---------- second source: Nasdaq's official close (no key), used only to confirm the primary ----------
 const NASDAQ_HEADERS = { "user-agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128 Safari/537.36", accept: "application/json" };
 const usDate = (s) => { const m = String(s ?? "").match(/^(\d{2})\/(\d{2})\/(\d{4})$/); return m ? `${m[3]}-${m[1]}-${m[2]}` : null; };
+const usd = (v) => { const n = Number(String(v ?? "").replace(/[$,]/g, "")); return Number.isFinite(n) && n > 0 ? n : null; };
 /** Official close of `symbol` on `date` per Nasdaq: its historical table, once it carries the day. null when Nasdaq has
  *  nothing for the day yet; throws when Nasdaq is unreachable. Not the quote page's last sale: from 8 pm New York it says
  *  "Closed" and its last sale is the last after-hours print, not the 4 pm close (NVDA 2026-11-24: 151.95 against a
  *  155.38 close), which set the two sources apart every night (2026-11-25). */
 const nasdaqClass = new Map(); // symbol → asset class Nasdaq knows it under ("stocks" or "etf"; SPY is an etf)
 export async function nasdaqClose(symbol, date) {
-  const px = (v) => { const n = Number(String(v ?? "").replace(/[$,]/g, "")); return Number.isFinite(n) && n > 0 ? n : null; };
   let hist = null;
   for (const ac of nasdaqClass.has(symbol) ? [nasdaqClass.get(symbol)] : ["stocks", "etf"]) {
     const { json } = await getJson(`https://api.nasdaq.com/api/quote/${symbol}/historical?assetclass=${ac}&fromdate=${addDays(date, -7)}&todate=${date}&limit=10`, NASDAQ_HEADERS);
@@ -157,11 +271,145 @@ export async function nasdaqClose(symbol, date) {
   if (hist === null) throw new Error(`nasdaq: ${symbol} unknown under stocks and etf`);
   const row = hist.find((r) => usDate(r.date) === date);
   // `dates`: every session the table carries (the week up to `date`), so a caller can tell which days Nasdaq has no bar for
-  if (row && px(row.close)) return { close: px(row.close), via: "historical", dates: hist.map((r) => usDate(r.date)).filter(Boolean) };
+  if (row && usd(row.close)) return { close: usd(row.close), via: "historical", dates: hist.map((r) => usDate(r.date)).filter(Boolean) };
   return null;
+}
+/** Cash dividends of `symbol` going ex on `date` per Nasdaq's dividend history (no key; declared dividends are listed
+ *  ahead of their ex-date): { amount (0 = none on that day), history (rows it has for the symbol: 0 = no dividend on
+ *  record at all), evidence }. Throws when Nasdaq is unreachable, does not know the symbol, or lists a cash dividend
+ *  on that day without a usable amount. */
+export async function nasdaqDividend(symbol, date) {
+  for (const ac of nasdaqClass.has(symbol) ? [nasdaqClass.get(symbol)] : ["stocks", "etf"]) {
+    const url = `https://api.nasdaq.com/api/quote/${symbol}/dividends?assetclass=${ac}`;
+    const { json, raw } = await getJson(url, NASDAQ_HEADERS);
+    if (!json?.data) continue;
+    nasdaqClass.set(symbol, ac);
+    // rows: null is "no history" only with Nasdaq's never-paid wording (TSLA); anything else (SPY: "Dividend History for
+    // Non-Nasdaq symbols is not available") is no answer, never a "none"
+    const rows0 = json.data.dividends?.rows;
+    if (rows0 == null && !/never provided a dividend/i.test(String(json.message ?? ""))) throw new Error(`nasdaq: no dividend history for ${symbol} (${String(json.message ?? "no rows").slice(0, 60)})`);
+    const all = rows0 ?? [];
+    if (!Array.isArray(all)) throw new Error(`nasdaq: an unreadable dividend history for ${symbol}`);
+    const rows = all.filter((r) => usDate(r?.exOrEffDate) === date && /^cash$/i.test(String(r?.type ?? "")));
+    const amount = rows.reduce((a, r) => a + (usd(r.amount) ?? NaN), 0);
+    if (!Number.isFinite(amount)) throw new Error(`nasdaq: an unusable dividend amount for ${symbol} ${date}`);
+    return { amount, history: all.length, evidence: { source: url, response: raw } };
+  }
+  throw new Error(`nasdaq: ${symbol} unknown under stocks and etf`);
 }
 /** How long after the bell the resolver keeps waiting for the second source before it settles on the primary alone. */
 export const SECOND_SOURCE_GRACE_SECS = Number(process.env.SECOND_SOURCE_GRACE_SECS ?? 7200);
+const short = (e) => String(e?.message ?? e).replace(/https?:\/\/\S+/g, "<url>").replace(/\s+/g, " ").slice(0, 80);
+
+/**
+ * The official close of a perp pool's session — one rule for both chains, for the job that proposes and for the
+ * verifier that recomputes. `yahooRaw` = Yahoo's daily close, already final (closeMove: its last regular trade has
+ * reached the bell); `nasdaq` = what nasdaqClose gave the caller: { value } (null: no row for the day yet) or { error }.
+ *   * Yahoo and Alpaca's SIP daily close on the same cent: that is the close. Nasdaq's historical close, when it has
+ *     the day, is a third check: present and on another cent, the day holds for a human (alert).
+ *   * Alpaca unavailable (no key, 403, unreachable, no bar for the day): the rule before Alpaca — Yahoo and Nasdaq on
+ *     the same cent; until Nasdaq publishes (after the after-hours session, ~20:00 New York) the day waits.
+ *   * Yahoo and Alpaca on different cents: Nasdaq decides. On Yahoo's cent, the rule before Alpaca stands (Alpaca's
+ *     number is kept in the evidence); on another cent, the day holds (alert); not published yet, the day waits.
+ *   * Too soon to ask Alpaca (bell + 15 min + margin): the day waits; that never falls back.
+ * Nothing weaker, ever: Yahoo alone is not a close, and no intraday price (a minute bar, a last sale, Yahoo's
+ * regularMarketPrice, an IEX trade, Chainlink) is a close or the confirmation of one. The close used is Yahoo's — the
+ * series every previous close comes from; the others only confirm it.
+ * { ok: true, official, crossCheck, evidence: [Alpaca's bar response] } | { ok: false, reason, alert?, disagree?,
+ * conflict?, wait? }. `conflict`: Nasdaq's official close is on another cent than Yahoo's, the close a value would be
+ * computed from: a verifier rejects such a proposal even if it matched before (Nasdaq publishes hours later).
+ * `wait`: what a hold expects to clear it ("nasdaq": its publication, ~4 h after the bell), so alerts can wait for it.
+ * `crossCheck` keeps its meaning (the sites show it as Nasdaq's check): { agreed: true, close } or { agreed: null, note }.
+ */
+export async function officialClose(symbol, date, yahooRaw, now, nasdaq) {
+  const yahooClose = Math.round(yahooRaw * 10_000) / 10_000, y = centsOf(yahooClose);
+  const nd = nasdaq?.error ? null : nasdaq?.value ?? null;
+  const ndNote = nasdaq?.error ? `Nasdaq unreachable (${short(nasdaq.error)})` : "Nasdaq had no close for the day yet (it publishes after the after-hours session)";
+  const nAgrees = nd ? centsOf(nd.close) === y : null;
+  const crossCheck = nd ? { source: "nasdaq", via: nd.via, close: nd.close, agreed: nAgrees } : { source: "nasdaq", agreed: null, note: ndNote };
+  const a = await alpacaClose(symbol, date, now);
+  if (a.early) return { ok: false, wait: "alpaca", reason: `waiting for Alpaca's SIP close: ${a.reason}` };
+  const alpaca = a.ok ? { source: "alpaca-sip", feed: "sip", adjustment: "raw", close: a.close, agreed: centsOf(a.close) === y } : { source: "alpaca-sip", unavailable: a.reason };
+  const settle = (rule) => ({ ok: true, official: { rule, agreed: true, close: yahooClose, alpaca, nasdaq: nd ? nd.close : null }, crossCheck, evidence: a.ok ? [a.evidence] : [] });
+  if (a.ok && alpaca.agreed) {
+    if (nAgrees === false) return { ok: false, alert: true, disagree: true, conflict: true, reason: `Yahoo ${yahooClose} and Alpaca SIP ${a.close} agree, but Nasdaq's official close of ${symbol} ${date} is ${nd.close}: holding for a human` };
+    return settle("yahoo+alpaca-sip");
+  }
+  if (nAgrees === true) return settle("yahoo+nasdaq");   // Alpaca unavailable or on another cent: the rule before Alpaca
+  if (nd) return { ok: false, alert: true, disagree: true, conflict: true, reason: `Yahoo ${yahooClose}${a.ok ? `, Alpaca SIP ${a.close}` : ""} and Nasdaq ${nd.close} are not on one cent for ${symbol} ${date}${a.ok ? "" : ` (${a.reason})`}: holding for a human` };
+  if (a.ok) return { ok: false, disagree: true, wait: "nasdaq", reason: `Yahoo ${yahooClose} and Alpaca SIP ${a.close} are not on one cent for ${symbol} ${date}: waiting for Nasdaq's official close to decide (${ndNote})` };
+  return { ok: false, wait: "nasdaq", reason: `${a.reason}; ${ndNote}: waiting for Yahoo and Nasdaq to agree to the cent` };
+}
+
+/** One dividend amount, within $0.0005: Yahoo rounds amounts (SPY 2026-09-18: Yahoo 1.889, Alpaca 1.888834). */
+const sameDividend = (a, b) => Math.abs(a - b) <= 0.0005 + 1e-9;
+/** How long after the bell Yahoo's daily response is taken to carry the day's ex-dividend event (its end-of-day
+ *  rebuild was done by bell + 5 h 43 min on 2026-12-02). Before that, "no event" from Yahoo says nothing. */
+export const YAHOO_REBUILD_SECS = Number(process.env.YAHOO_REBUILD_SECS ?? 7 * 3600);
+/**
+ * The dividends a total-return move adds back, each confirmed before it moves a value — "none" included.
+ * `steps` = [{ date, dividend }]: Yahoo's amount for each session of the move (0 when its response has no event that day).
+ * Yahoo adds an ex-dividend event only in its end-of-day rebuild, hours after the bell; until then its response says
+ * "no dividend" and the move is the price move alone. Base, NVDA 2026-12-02: proposed at −3.1596 % (value 151.71937919);
+ * the total return with the $0.25 dividend going ex that day was −3.0000 % (151.96942373); the close, 151.72, was right
+ * both times. The verifier matched the first proposal from the same Yahoo response and rejected it after Yahoo's rebuild.
+ * The other sources: Alpaca's corporate actions and Nasdaq's dividend history (both list declared dividends ahead).
+ *   * Yahoo lists one: Alpaca on the same amount confirms it; otherwise Nasdaq decides (two of three, Yahoo one of
+ *     them). No second source on Yahoo's amount: the day holds for a human (alert); no answer from either: it waits.
+ *   * Yahoo lists none — which says nothing before its rebuild. Alpaca or Nasdaq listing one (an Alpaca entry without a
+ *     usable rate included): Yahoo has not caught up, the day waits; still none after its rebuild (bell +
+ *     YAHOO_REBUILD_SECS): a human decides (alert). Nobody listing one: "none" needs two sources that say so — Alpaca
+ *     (its entries for the symbol have none that day), Nasdaq (its history has none that day), Yahoo after its rebuild;
+ *     an empty Alpaca answer is no record, not a "none", except when Nasdaq has no dividend on record either (the stock
+ *     pays none: TSLA). Short of two, the day waits — never the no-dividend value on one source.
+ *   * `overrides` ({ [date]: { amount, reason } }, a human's decision: the pool's dividends.json, written by the
+ *     admin's dividend override) stand instead of the sources for that day, and say so in the evidence.
+ * { ok: true, checks, evidence, amounts: { [date]: the amount the move uses } }
+ * | { ok: false, reason, alert, wait?: "dividend", conflict?, dispute? }. `conflict`: two sources other than Yahoo agree
+ * on an amount Yahoo's value lacks (a verifier rejects such a proposal, matched before or not); `dispute`: only a
+ * human can settle the day now (the alert names the admin's dividend override).
+ */
+export async function confirmDividends(symbol, steps, { now = Math.floor(Date.now() / 1000), overrides = {} } = {}) {
+  const checks = [], evidence = [], amounts = {};
+  for (const step of steps) {
+    const y = Number(step.dividend ?? 0), o = overrides?.[step.date];
+    if (o) { checks.push({ date: step.date, yahoo: y, source: "human", amount: o.amount, reason: o.reason, agreed: true }); amounts[step.date] = o.amount; continue; }
+    const r = await oneDividend(symbol, step.date, y, now);
+    if (!r.ok) return r;
+    checks.push(r.check); evidence.push(...r.evidence); amounts[step.date] = y;
+  }
+  return { ok: true, checks, evidence, amounts };
+}
+async function oneDividend(symbol, date, y, now) {
+  const A = await alpacaDividend(symbol, date);
+  const aAmount = A.ok && A.status === "dividend" ? A.amount : A.ok && A.status === "none" ? 0 : null;   // null: Alpaca cannot say
+  const aSays = !A.ok ? A.reason : A.status === "dividend" ? `$${A.amount}` : A.status === "unknown" ? A.reason : A.status === "none" ? "none" : "no dividend on record";
+  const evidence = A.ok ? [A.evidence] : [];
+  if (y > 0 && aAmount != null && sameDividend(y, aAmount)) return { ok: true, check: { date, yahoo: y, source: "alpaca-corporate-actions", amount: aAmount, agreed: true }, evidence };
+  let N = null, nErr = null;
+  try { N = await nasdaqDividend(symbol, date); evidence.push(N.evidence); } catch (e) { nErr = e; }
+  const nAmount = N ? N.amount : null, nSays = N ? (N.amount > 0 ? `$${N.amount}` : N.history ? "none" : "no dividend on record") : `unreachable (${short(nErr)})`;
+  const sources = `Alpaca: ${aSays}; Nasdaq: ${nSays}`, [s] = await sessions(date, date), rebuilt = now >= (s?.close ?? nyToUnix(date, "16:00")) + YAHOO_REBUILD_SECS;
+  const override = (amount) => `if the right amount is known, the admin's dividend override proposes it (deploy/alpaca.md: PERP_DIVIDEND=${amount} PERP_DIVIDEND_REASON="…" perp-admin-propose.sh)`;
+  if (y > 0) {
+    if (nAmount != null && sameDividend(y, nAmount)) return { ok: true, check: { date, yahoo: y, source: "nasdaq-dividends", amount: nAmount, agreed: true, alpaca: aSays }, evidence };
+    if (aAmount == null && nAmount == null) return { ok: false, alert: false, wait: "dividend", reason: `Yahoo's $${y} ${symbol} dividend going ex on ${date} has no second source yet (${sources}): waiting` };
+    const conflict = aAmount != null && nAmount != null && sameDividend(aAmount, nAmount);
+    return { ok: false, alert: true, conflict, dispute: true, reason: `Yahoo's ${symbol} dividend going ex on ${date} is $${y}; no second source agrees (${sources}): holding for a human; ${override(conflict ? aAmount : "<amount>")}` };
+  }
+  const listed = (A.ok && (A.status === "dividend" || A.status === "unknown")) || nAmount > 0;
+  if (listed) {
+    const conflict = aAmount > 0 && nAmount > 0 && sameDividend(aAmount, nAmount);   // two sources: a value without it is wrong
+    if (rebuilt) return { ok: false, alert: true, conflict, dispute: true, wait: "dividend", reason: `a ${symbol} dividend going ex on ${date} is listed (${sources}) but Yahoo's response still has none after its end-of-day rebuild: holding for a human; ${override(conflict ? aAmount : "<amount>")}` };
+    return { ok: false, alert: false, conflict, wait: "dividend", reason: `a ${symbol} dividend going ex on ${date} is listed (${sources}); Yahoo's response has none yet (it adds it in its end-of-day rebuild): waiting, so the move is not taken without it` };
+  }
+  const says = [];
+  if (A.ok && (A.status === "none" || (A.status === "empty" && N && N.history === 0))) says.push("alpaca-corporate-actions");
+  if (N) says.push("nasdaq-dividends");
+  if (rebuilt) says.push("yahoo");
+  if (says.length >= 2) return { ok: true, check: { date, yahoo: 0, source: says.join("+"), amount: 0, agreed: true, ...(A.ok && A.status === "none" ? {} : { alpaca: aSays }) }, evidence };
+  return { ok: false, alert: false, wait: "dividend", reason: `no ${symbol} dividend going ex on ${date} is listed, but fewer than two sources can say there is none (${sources}): waiting for Nasdaq, or Yahoo after its end-of-day rebuild` };
+}
 
 /**
  * Total-return move of `symbol` for session `date` vs the previous session, in ppm (1 ppm = 0.01 bp):
@@ -172,22 +420,28 @@ export const SECOND_SOURCE_GRACE_SECS = Number(process.env.SECOND_SOURCE_GRACE_S
  * last settled one). An unscheduled closure (a national day of mourning, a storm) leaves a gap in the bars that no
  * table can know of; such a gap is accepted only when every missing session is in this list AND Nasdaq's table also
  * has no row for it while carrying the bar before it — both sources agree the day never traded. Otherwise it holds.
+ * `official`: the perp pools' close rule (officialClose: Yahoo and Alpaca SIP to the cent, Nasdaq a third check; the
+ * rule before Alpaca when Alpaca cannot answer; never the primary alone). Without it, the prediction markets' rule
+ * (Nasdaq to the cent or, past SECOND_SOURCE_GRACE_SECS, the primary alone; closes that differ inside one range settle).
+ * The official rule's result also carries `detail.official` and `moreEvidence` (Alpaca's bar response).
  */
-export async function closeMove(symbol, date, now = Math.floor(Date.now() / 1000), thresholds = null, { closedSessions = [] } = {}) {
+export async function closeMove(symbol, date, now = Math.floor(Date.now() / 1000), thresholds = null, { closedSessions = [], official = false } = {}) {
   // Which sessions the calendar expects: the predicted one and the one before it.
   const cal = await sessions(addDays(date, -10), date);
   const session = cal.find((x) => x.date === date), prevSession = cal.filter((x) => x.date < date).pop();
   if (!session || !prevSession) return { ok: false, reason: `${date} is not a trading day on the NYSE calendar` };
-  const { bars, raw, url, lastTradeTs } = await (SOURCE === "alpaca" ? alpacaDaily : yahooDaily)(symbol, addDays(date, -10), date);
+  const { bars, raw, url, lastTradeTs } = await yahooDaily(symbol, addDays(date, -10), date);
   const i = bars.findIndex((b) => b.date === date);
-  if (i < 1) return { ok: false, reason: `no ${symbol} daily close for ${date} yet (${SOURCE})` };
+  // after the bell this is Yahoo blanking the day during its end-of-day rebuild (~bell + 4 h to + 6 h): an expected wait
+  if (i < 1) return { ok: false, wait: "yahoo", reason: `no ${symbol} daily close for ${date} yet (${SOURCE})` };
   const prev = bars[i - 1], cur = bars[i];
   // Guards against a stale or garbled primary response — each one holds the market for the next run instead of
   // proposing a wrong number (an alert:true hold is worth a human look):
   //   1. the bar before the target must be the calendar's previous session (a dropped bar would slide "prev" back a day);
   //   2. the target bar must be final: the source's last trade time has reached that session's closing bell;
-  //   3. the close must agree with Nasdaq's official close to the cent, or, if Nasdaq has nothing for the day yet,
-  //      the bell must be more than SECOND_SOURCE_GRACE_SECS ago before the primary is trusted alone.
+  //   3. the close must be confirmed: `official` — officialClose; otherwise it must agree with Nasdaq's official close
+  //      to the cent, or, if Nasdaq has nothing for the day yet, the bell must be more than SECOND_SOURCE_GRACE_SECS
+  //      ago before the primary is trusted alone.
   // The one gap guard 1 lets through: sessions the caller names in `closedSessions`, once Nasdaq confirms (below).
   let closed = null;
   if (prev.date !== prevSession.date) {
@@ -199,16 +453,25 @@ export async function closeMove(symbol, date, now = Math.floor(Date.now() / 1000
   if (lastTradeTs != null && lastTradeTs < session.close) return { ok: false, reason: `${SOURCE} bar for ${date} is not final yet (last trade ${new Date(lastTradeTs * 1000).toISOString()}, bell ${new Date(session.close * 1000).toISOString()})` };
   const movePpmOf = (close) => { const p0 = BigInt(Math.round(prev.close * 10_000)), p1 = BigInt(Math.round((close + cur.dividend) * 10_000)), num = (p1 - p0) * 1_000_000n, q = num / p0; return Number(num % p0 !== 0n && num < 0n ? q - 1n : q); };
   const pastGrace = now >= session.close + SECOND_SOURCE_GRACE_SECS;
-  let crossCheck;
-  try {
-    const nd = await nasdaqClose(symbol, date);
-    if (closed) {
-      // a closure is believed only on Nasdaq's word too: its table has this day and the bar before the gap, and none of the gap
-      const traded = nd ? closed.filter((d) => nd.dates?.includes(d)) : [];
-      if (!nd) return { ok: false, alert: pastGrace, reason: `${SOURCE} has no bar for ${closed.join(", ")} (skipped as closed); waiting for Nasdaq's ${date} close to confirm that it did not trade either` };
-      if (traded.length) return { ok: false, alert: true, reason: `${SOURCE} has no bar for ${traded.join(", ")} but Nasdaq has a close for it — a session is missing from the ${SOURCE} response, not a closure` };
-      if (!nd.dates?.includes(prev.date)) return { ok: false, alert: true, reason: `Nasdaq's table does not reach back to ${prev.date}, the bar before the closed ${closed.join(", ")}: it cannot confirm the closure` };
-    }
+  let nd = null, ndErr = null;
+  try { nd = await nasdaqClose(symbol, date); } catch (e) { ndErr = e; }
+  if (closed) {
+    // a closure is believed only on Nasdaq's word too: its table has this day and the bar before the gap, and none of the gap
+    if (ndErr) return { ok: false, alert: pastGrace, reason: `second source unreachable (${String(ndErr?.message ?? ndErr).slice(0, 80)}): it has to confirm that ${closed.join(", ")} did not trade` };
+    const traded = nd ? closed.filter((d) => nd.dates?.includes(d)) : [];
+    if (!nd) return { ok: false, alert: pastGrace, reason: `${SOURCE} has no bar for ${closed.join(", ")} (skipped as closed); waiting for Nasdaq's ${date} close to confirm that it did not trade either` };
+    if (traded.length) return { ok: false, alert: true, reason: `${SOURCE} has no bar for ${traded.join(", ")} but Nasdaq has a close for it — a session is missing from the ${SOURCE} response, not a closure` };
+    if (!nd.dates?.includes(prev.date)) return { ok: false, alert: true, reason: `Nasdaq's table does not reach back to ${prev.date}, the bar before the closed ${closed.join(", ")}: it cannot confirm the closure` };
+  }
+  let crossCheck, officialDetail = null, moreEvidence = [];
+  if (official) {
+    const o = await officialClose(symbol, date, cur.close, now, ndErr ? { error: ndErr } : { value: nd });
+    if (!o.ok) return o;
+    crossCheck = o.crossCheck; officialDetail = o.official; moreEvidence = o.evidence;
+  } else if (ndErr) {
+    if (now < session.close + SECOND_SOURCE_GRACE_SECS) return { ok: false, reason: `second source unreachable (${String(ndErr?.message ?? ndErr).slice(0, 80)}) — retrying until ${new Date((session.close + SECOND_SOURCE_GRACE_SECS) * 1000).toISOString()}` };
+    crossCheck = { source: "nasdaq", agreed: null, note: `second source unreachable after the grace period (${String(ndErr?.message ?? ndErr).slice(0, 80)}); primary used alone` };
+  } else {
     // The two closes differ. If both put the day in the same range the difference decides nothing: settle on the
     // primary and say so in the evidence. If they do not, hold — and tell the caller this is a disagreement
     // (`disagree`), so it can refund the market once it has lasted a day instead of guessing a winner.
@@ -219,10 +482,6 @@ export async function closeMove(symbol, date, now = Math.floor(Date.now() / 1000
     else if (nd) crossCheck = { source: "nasdaq", via: nd.via, close: nd.close, agreed: true };
     else if (now < session.close + SECOND_SOURCE_GRACE_SECS) return { ok: false, reason: `Nasdaq has no close for ${symbol} ${date} yet — waiting for the second source (until ${new Date((session.close + SECOND_SOURCE_GRACE_SECS) * 1000).toISOString()})` };
     else crossCheck = { source: "nasdaq", agreed: null, note: "no second-source close within the grace period; primary used alone" };
-  } catch (e) {
-    if (closed) return { ok: false, alert: pastGrace, reason: `second source unreachable (${String(e?.message ?? e).slice(0, 80)}): it has to confirm that ${closed.join(", ")} did not trade` };
-    if (now < session.close + SECOND_SOURCE_GRACE_SECS) return { ok: false, reason: `second source unreachable (${String(e?.message ?? e).slice(0, 80)}) — retrying until ${new Date((session.close + SECOND_SOURCE_GRACE_SECS) * 1000).toISOString()}` };
-    crossCheck = { source: "nasdaq", agreed: null, note: `second source unreachable after the grace period (${String(e?.message ?? e).slice(0, 80)}); primary used alone` };
   }
   const p0 = BigInt(Math.round(prev.close * 10_000)), p1 = BigInt(Math.round((cur.close + cur.dividend) * 10_000));
   const num = (p1 - p0) * 1_000_000n;
@@ -230,8 +489,9 @@ export async function closeMove(symbol, date, now = Math.floor(Date.now() / 1000
   const r4 = (x) => Math.round(x * 10_000) / 10_000;
   return {
     ok: true, value: Number(ppm),
-    detail: { symbol, source: SOURCE, prevDate: prev.date, prevClose: r4(prev.close), date: cur.date, close: r4(cur.close), dividend: r4(cur.dividend), split: cur.split, lastTradeTs, crossCheck, ...(closed ? { closedSessions: closed } : {}) },
+    detail: { symbol, source: SOURCE, prevDate: prev.date, prevClose: r4(prev.close), date: cur.date, close: r4(cur.close), dividend: r4(cur.dividend), split: cur.split, lastTradeTs, crossCheck, ...(officialDetail ? { official: officialDetail } : {}), ...(closed ? { closedSessions: closed } : {}) },
     evidence: { source: url, response: raw },
+    ...(official ? { moreEvidence } : {}),
   };
 }
 

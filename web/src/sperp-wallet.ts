@@ -17,9 +17,14 @@ export type WalletChoice = { name: string; icon?: string; handle: unknown };
 export type Session = {
   label: string; address: string;
   write?: (call: { address: string; abi?: readonly unknown[]; functionName: string; args: readonly unknown[] }, onSent?: (txid: string) => void) => Promise<string>;
+  /** Solana only: sends instructions built by the page (the vault page), simulated first like `write`. */
+  send?: (ixs: TransactionInstruction[], onSent?: (txid: string) => void) => Promise<string>;
   disconnect: () => Promise<void>;
   /** for the faucet page: sign nothing, only say which key */
   publicKey: PublicKey;
+  /** The browser test wallet only: its secret key (base58, as Phantom and Solflare import it), for the backup the
+   *  wallet menu shows on request (black-box 12-03 #18). Never logged, never sent anywhere. */
+  exportKey?: () => string;
 };
 const chain = CLUSTER === "mainnet" ? "solana:mainnet" : CLUSTER === "devnet" ? "solana:devnet" : "solana:localnet";
 
@@ -88,8 +93,9 @@ async function buildIxs(user: PublicKey, call: { address: string; functionName: 
 }
 
 function sessionFor(label: string, publicKey: PublicKey, signAndSend: (tx: Transaction) => Promise<string>, disconnect: () => Promise<void>): Session {
-  const write: NonNullable<Session["write"]> = async (call, onSent) => {
-    const tx = new Transaction().add(...(await buildIxs(publicKey, call)));
+  const write: NonNullable<Session["write"]> = async (call, onSent) => send(await buildIxs(publicKey, call), onSent);
+  const send: NonNullable<Session["send"]> = async (ixs, onSent) => {
+    const tx = new Transaction().add(...ixs);
     tx.feePayer = publicKey;
     tx.recentBlockhash = (await connection.getLatestBlockhash("confirmed")).blockhash;
     // simulate first: a request that would fail says why before the wallet asks to sign
@@ -100,7 +106,7 @@ function sessionFor(label: string, publicKey: PublicKey, signAndSend: (tx: Trans
     await confirm(sig);
     return sig;
   };
-  return { label, address: publicKey.toBase58(), publicKey, write, disconnect };
+  return { label, address: publicKey.toBase58(), publicKey, write, send, disconnect };
 }
 
 const enc58 = (bytes: Uint8Array) => {
@@ -142,5 +148,5 @@ export function devWallet(): Session | null {
       catch (e: any) { if (i >= 4 || !/429|rate limit/i.test(String(e?.message ?? e))) throw e; await new Promise((r) => setTimeout(r, 800 * 2 ** i)); }
     }
   };
-  return sessionFor("Test wallet (browser)", kp.publicKey, signAndSend, async () => {});
+  return { ...sessionFor("Test wallet (browser)", kp.publicKey, signAndSend, async () => {}), exportKey: () => enc58(kp.secretKey) };
 }

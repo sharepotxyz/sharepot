@@ -78,6 +78,10 @@ pub enum Setting {
     DisputeWindow(i64),
     Paused(bool),
     Admin(Pubkey),
+    /// 0..=MAX_USER_LEAD_SECS.
+    UserLead(i64),
+    /// Pubkey::default() = empty slot.
+    Vaults([Pubkey; MAX_VAULTS]),
 }
 
 pub fn configure(pool: &mut Pool, signer: &Pubkey, s: Setting) -> Result<()> {
@@ -110,8 +114,31 @@ pub fn configure(pool: &mut Pool, signer: &Pubkey, s: Setting) -> Result<()> {
             require!(a != Pubkey::default(), PerpError::BadConfig);
             pool.admin = a;
         }
+        Setting::UserLead(secs) => {
+            require!((0..=MAX_USER_LEAD_SECS).contains(&secs), PerpError::BadConfig);
+            pool.user_lead_secs = secs;
+        }
+        Setting::Vaults(v) => {
+            // one key in both slots would be a typo, not a second vault
+            require!(v[0] == Pubkey::default() || v[0] != v[1], PerpError::BadConfig);
+            pool.vaults = v;
+        }
     }
     Ok(())
+}
+
+/// Reads a Pool account written before `user_lead_secs` / `vaults` were appended (POOL_V1_LEN bytes, the Pool
+/// discriminator first), as a Pool whose new fields are zero (= no user lead, no vaults). A pool that already has
+/// the new size is refused with AlreadyMigrated. Used by `migrate_pool` before it grows the account.
+pub fn read_v1_pool(data: &[u8]) -> Result<Pool> {
+    use anchor_lang::Discriminator;
+    require!(data.len() >= 8 && &data[..8] == Pool::DISCRIMINATOR, PerpError::WrongPool);
+    require!(data.len() != POOL_LEN, PerpError::AlreadyMigrated);
+    require!(data.len() == POOL_V1_LEN, PerpError::BadState);
+    let mut buf = data.to_vec();
+    buf.resize(POOL_LEN, 0);
+    let p = Pool::try_deserialize(&mut &buf[..])?;
+    Ok(p)
 }
 
 // ----------------------------------------------------------------------------------------------------- calendar
@@ -169,14 +196,31 @@ pub fn check_current_day(pool: &mut Pool, day: &Day, now: i64) -> Result<u64> {
     Ok(day.day)
 }
 
-// ----------------------------------------------------------------------------------------------------- positions
-
-fn is_exempt(pool: &Pool, pos: &Position) -> bool {
-    pos.owner == pool.treasury
+/// One of the pool's privileged requesters (a SharePot vault's Authority).
+pub fn is_vault(pool: &Pool, who: &Pubkey) -> bool {
+    *who != Pubkey::default() && pool.vaults.contains(who)
 }
 
-/// The bucket of `pos`'s requests for day `d` (0 = pays fees, 1 = the treasury): fixed by the first request of
-/// that day; the treasury changing mid-day makes a second one fail.
+/// Ordinary users' requests for `day` stop `user_lead_secs` before its cutoff (refused, not moved to the next
+/// day), so no user money goes in or out while the vaults decide their entries; the vaults may go on until the
+/// cutoff.
+pub fn check_user_window(pool: &Pool, day: &Day, who: &Pubkey, now: i64) -> Result<()> {
+    if !is_vault(pool, who) {
+        require!(now < day.cutoff.saturating_sub(pool.user_lead_secs), PerpError::UserWindowClosed);
+    }
+    Ok(())
+}
+
+// ----------------------------------------------------------------------------------------------------- positions
+
+/// The treasury and the registered vaults (`pool.vaults`, set by the admin) pay no fee: the fees are the
+/// treasury's, the vaults' hedging is free.
+fn is_exempt(pool: &Pool, pos: &Position) -> bool {
+    pos.owner == pool.treasury || is_vault(pool, &pos.owner)
+}
+
+/// The bucket of `pos`'s requests for day `d` (0 = pays fees, 1 = fee-free: the treasury and the vaults): fixed by
+/// the first request of that day; the treasury or the vault list changing mid-day makes a second one fail.
 fn bucket_for(pool: &Pool, pos: &Position, d: u64) -> Result<bool> {
     let exempt = is_exempt(pool, pos);
     for e in &pos.entries[..pos.n_entries as usize] {
@@ -245,7 +289,8 @@ pub fn book_entries(pool: &mut Pool, pos: &mut Position, days: &[&Day]) -> Resul
             }
         }
     }
-    if is_exempt(pool, pos) && pos.tier == pool.hedge_tier {
+    // the fee shares are the treasury's alone: a vault is fee-free too, but never takes them (2026-12-04)
+    if pos.owner == pool.treasury && pos.tier == pool.hedge_tier {
         let h = pool.tiers[tier];
         if pos.gen != h.gen {
             pos.shares = 0;
@@ -267,6 +312,7 @@ pub fn request_deposit(pool: &mut Pool, day: &mut Day, pos: &mut Position, days:
     let tier = pos.tier as usize;
     require!(tier < pool.n_tiers as usize, PerpError::BadTier);
     let d = check_current_day(pool, day, now)?;
+    check_user_window(pool, day, &pos.owner, now)?;
     book_entries(pool, pos, days)?;
     require!(got != 0, PerpError::Zero);
     pool.pooled = add(pool.pooled, got as u128)?;
@@ -291,6 +337,7 @@ pub fn cancel_deposit(pool: &mut Pool, day: &mut Day, pos: &mut Position, amount
     let tier = pos.tier as usize;
     require!(tier < pool.n_tiers as usize, PerpError::BadTier);
     let d = check_current_day(pool, day, now)?;
+    check_user_window(pool, day, &pos.owner, now)?;
     let n = pos.n_entries as usize;
     let i = pos.entries[..n].iter().position(|e| e.day == d && e.dep != 0).ok_or_else(|| error!(PerpError::NothingToCancel))?;
     let e = pos.entries[i];
@@ -319,6 +366,7 @@ pub fn request_redeem(pool: &mut Pool, day: &mut Day, pos: &mut Position, days: 
     let g = pool.tiers[tier].gen;
     require!(pos.gen == g && pos.shares >= shares, PerpError::InsufficientShares);
     let d = check_current_day(pool, day, now)?;
+    check_user_window(pool, day, &pos.owner, now)?;
     let exempt = bucket_for(pool, pos, d)?;
     pos.shares -= shares;
     let n = pos.n_exits as usize;

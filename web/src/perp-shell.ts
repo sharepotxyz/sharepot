@@ -3,13 +3,13 @@
 // source verification, links) and the feedback button. Pages call mountShell(<their name>) and listen with onSession.
 import { connectWallet, devWallet, listWallets, type Session } from "./wallet-evm";
 import { setLang } from "./i18n";
-import { PLANGS, POOLS, PL, TESTNET, addrLink, erc20, errText, esc, geo, noSend, pc, pt, tok, txLink } from "./perp-core";
+import { PLANGS, POOLS, PL, TESTNET, addrLink, applyPoolLists, erc20, errText, esc, geo, hex, noSend, pc, pt, tok, txLink } from "./perp-core";
 import { ICON_BASE, ICON_GLOBE, ICON_ROBINHOOD, iconSolana } from "./perp-icons";
 
 const LOGO = `<svg viewBox="0 0 64 64" aria-hidden="true"><rect width="64" height="64" rx="16" fill="#5b4bdb"/><g fill="none" stroke="#fff" stroke-width="4.5" stroke-linecap="round"><path d="M24 23c-4-4 4-7 0-11"/><path d="M40 23c-4-4 4-7 0-11"/></g><rect x="6" y="30" width="52" height="8" rx="4" fill="#fff"/><path d="M12 30h40v8a16 16 0 0 1-16 16h-8a16 16 0 0 1-16-16z" fill="#fff"/><path d="M17 36h13v13.5a11 11 0 0 1-13-11z" fill="#ffd166"/><path d="M47 36H34v13.5a11 11 0 0 0 13-11z" fill="#f2545b"/></svg>`;
-export type PageName = "pool" | "history" | "me" | "faucet" | "docs";
+export type PageName = "pool" | "vault" | "history" | "me" | "faucet" | "docs";
 // the faucet only on a test network: a mainnet build has no link to it
-const PAGES: [PageName, string, string][] = ([["pool", "/", "nav.pool"], ["history", "/history", "nav.history"], ["me", "/me", "nav.me"], ["faucet", "/faucet", "nav.faucet"], ["docs", "/docs", "nav.docs"]] as [PageName, string, string][]).filter(([k]) => k !== "faucet" || TESTNET);
+const PAGES: [PageName, string, string][] = ([["pool", "/", "nav.pool"], ["vault", "/vault", "nav.vault"], ["history", "/history", "nav.history"], ["me", "/me", "nav.me"], ["faucet", "/faucet", "nav.faucet"], ["docs", "/docs", "nav.docs"]] as [PageName, string, string][]).filter(([k]) => k !== "faucet" || TESTNET);
 // The same product family on the other chains (the four-range daily pools): one-way links, see the docs.
 // Every chain the product family runs on, as marks: this one (no link) and the others (the four-range daily pools,
 // one-way links, see the docs). A new chain is one more entry here.
@@ -22,8 +22,17 @@ const CHAINS: Chain[] = [
 const HERE = CHAINS.find((c) => !c.href)!;
 
 // ---------------------------------------------------------------- site API flags
-/** /api/health: whether this site hands out test ETH for fees, and which wallets are ours (demo bots, the treasury). */
-export const health: { faucet: boolean; demoWallets: string[]; treasury: string | null } = { faucet: false, demoWallets: [], treasury: null };
+/** /api/health: whether this site hands out test ETH for fees, and which wallets are ours (demo bots, the treasury);
+ *  the vaults (server/evm/VAULT-INTERFACE.md): the stable vault (one for every pool), one stock vault per stock, the
+ *  USDC they take, the user lead (requests stop that long before each bell) and the keeper's freshness. */
+export const health: {
+  faucet: boolean; demoWallets: string[]; treasury: string | null; usdc: string | null; userLeadSecs: number | null;
+  vaults: { stable: string | null; stock: { symbol: string; vault: string }[] }; vaultKeeper: { stale: boolean; failing: boolean; ageSecs: number | null } | null;
+} = { faucet: false, demoWallets: [], treasury: null, usdc: null, userLeadSecs: null, vaults: { stable: null, stock: [] }, vaultKeeper: null };
+/** The vault of `kind` ("stable", or a stock's symbol) from /api/health, null when it has none. */
+export const vaultAddr = (kind: string) => (kind === "stable" ? health.vaults.stable : health.vaults.stock.find((v) => v.symbol === kind)?.vault ?? null);
+/** "stable" / the stock's symbol when `addr` is one of the vaults, else null. */
+export const vaultKind = (addr: string) => { const a = addr.toLowerCase(); return health.vaults.stable?.toLowerCase() === a ? "stable" : health.vaults.stock.find((v) => v.vault.toLowerCase() === a)?.symbol ?? null; };
 const isHex40 = (a: unknown) => typeof a === "string" && /^0x[0-9a-fA-F]{40}$/.test(a);
 /** "bot" / "treasury" when `addr` is one of ours, else null. */
 export const oursKind = (addr: string) => (health.demoWallets.some((a) => a.toLowerCase() === addr.toLowerCase()) ? "bot" : health.treasury && health.treasury.toLowerCase() === addr.toLowerCase() ? "treasury" : null);
@@ -43,7 +52,19 @@ loadHealth().then((h) => {
   health.faucet = !!h?.faucet;
   health.demoWallets = Array.isArray(h?.demoWallets) ? h.demoWallets.filter(isHex40) : [];
   health.treasury = isHex40(h?.treasury) ? h.treasury : null;
+  health.usdc = isHex40(h?.usdc) ? h.usdc : null;
+  health.userLeadSecs = Number.isSafeInteger(h?.userLeadSecs) && h.userLeadSecs >= 0 && h.userLeadSecs <= 3600 ? h.userLeadSecs : null;
+  const v = h?.vaults;
+  health.vaults = { stable: isHex40(v?.stable) ? v.stable : null,
+    stock: (Array.isArray(v?.stock) ? v.stock : []).filter((x: any) => x && /^[A-Z]{1,6}$/.test(x.symbol ?? "") && isHex40(x.vault)).map((x: any) => ({ symbol: x.symbol, vault: x.vault })) };
+  // one entry per pool (as on Solana) or one for the keeper: stale / failing if any says so
+  const ks = (Array.isArray(h?.vaultKeeper) ? h.vaultKeeper : h?.vaultKeeper && typeof h.vaultKeeper === "object" ? [h.vaultKeeper] : []).filter((x: any) => x && typeof x === "object");
+  health.vaultKeeper = ks.length ? { stale: ks.some((x: any) => x.stale === true), failing: ks.some((x: any) => x.failing === true), ageSecs: ks.map((x: any) => (Number.isFinite(x.ageSecs) ? Number(x.ageSecs) : null)).reduce((a: number | null, b: number | null) => (b == null ? a : a == null ? b : Math.max(a, b)), null) } : null;
+  // which pools are live and which retired: the site's lists, when it sends them
+  if (applyPoolLists(h?.pools, h?.retiredPools)) { stockBals = POOLS.map(() => null); renderFoot(); }
+  renderFoot();
   healthListeners.forEach((f) => f());
+  if (health.usdc) refreshWallet();
 }).catch(() => {});
 /** Asks the site's faucet for fee ETH for `addr` and waits for it to land; the result line (HTML). */
 export async function askGas(addr: string): Promise<string> {
@@ -56,8 +77,8 @@ export async function askGas(addr: string): Promise<string> {
 
 // ---------------------------------------------------------------- wallet session
 let session: Session | null = null;
-/** ETH for fees and each pool's stock token (POOLS order), null = not read yet. */
-let eth: bigint | null = null, stockBals: (bigint | null)[] = POOLS.map(() => null);
+/** ETH for fees, each pool's stock token (POOLS order) and the vaults' USDC, null = not read yet. */
+let eth: bigint | null = null, stockBals: (bigint | null)[] = POOLS.map(() => null), usdcBal: bigint | null = null;
 /** The top bar's dropdowns: at most one is open; opening one closes the others. */
 type MenuName = "wallet" | "nav" | "lang" | "chain";
 let open: MenuName | null = null;
@@ -73,7 +94,7 @@ export const onSession = (fn: (s: Session | null) => void) => { listeners.push(f
 /** The connected wallet's ETH for fees (null = not read yet). */
 export const walletEth = () => eth;
 function setSession(s: Session | null) {
-  session = s; if (open === "wallet") open = null; eth = null; stockBals = POOLS.map(() => null);
+  session = s; if (open === "wallet") open = null; eth = null; stockBals = POOLS.map(() => null); usdcBal = null;
   try { s ? localStorage.setItem(WALLET_KEY, s.label) : localStorage.removeItem(WALLET_KEY); } catch {}
   renderWallet(); refreshWallet();
   listeners.forEach((f) => { try { f(s); } catch (e) { console.error(e); } });
@@ -81,10 +102,13 @@ function setSession(s: Session | null) {
 export async function refreshWallet() {
   if (!session) { renderWallet(); return; }
   const s = session, a = s.address as `0x${string}`;
-  const [e, ...bs] = await Promise.all([pc.getBalance({ address: a }).catch(() => null),
+  const U = health.usdc;
+  const [e, u, ...bs] = await Promise.all([pc.getBalance({ address: a }).catch(() => null),
+    U ? (pc.readContract({ address: U as `0x${string}`, abi: erc20, functionName: "balanceOf", args: [a] }) as Promise<bigint>).catch(() => null) : null,
     ...POOLS.map((p) => (pc.readContract({ address: p.token as `0x${string}`, abi: erc20, functionName: "balanceOf", args: [a] }) as Promise<bigint>).catch(() => null))]);
   if (session !== s) return;   // switched wallets meanwhile
   if (e != null) eth = e;
+  if (u != null) usdcBal = u;
   bs.forEach((b, i) => { if (b != null) stockBals[i] = b; });
   renderWallet();
 }
@@ -100,7 +124,8 @@ function renderWallet() {
     const a = session.address, bal = (v: bigint | null, f: (x: bigint) => string) => (v == null ? "…" : f(v));
     el.innerHTML = `<button class="wbtn" id="pwbtn" aria-expanded="${isOpen("wallet")}"><span class="dot"></span><span class="mono">${esc(a.slice(0, 6) + "…" + a.slice(-4))}</span></button>${isOpen("wallet") ? `<div class="menu" id="pwmenu">
       <div class="mh">${esc(session.label === TEST_WALLET ? pt("wallet.test") : session.label)}</div>
-      ${POOLS.map((p, i) => `<div class="pwbal"><span>${esc(p.tokenSymbol)}${TESTNET ? ` <small>${esc(pt("wallet.testTok"))}</small>` : ""}</span><b>${esc(bal(stockBals[i], (x) => tok(x)))}</b></div>`).join("")}
+      ${POOLS.map((p, i) => `<div class="pwbal"><span>${esc(p.tokenSymbol)}${TESTNET ? ` <small>${esc(pt("wallet.testTok"))}</small>` : ""}</span><b>${esc(bal(stockBals[i] ?? null, (x) => tok(x)))}</b></div>`).join("")}
+      ${health.usdc ? `<div class="pwbal"><span>USDC${TESTNET ? ` <small>${esc(pt("wallet.testTok"))}</small>` : ""}</span><b>${esc(bal(usdcBal, (x) => (Number(x) / 1e6).toLocaleString("en-US", { maximumFractionDigits: 2 })))}</b></div>` : ""}
       <div class="pwbal"><span>ETH <small>${esc(pt("wallet.forFees"))}</small></span><b>${esc(bal(eth, (x) => (Number(x) / 1e18).toFixed(4)))}</b></div>
       ${TESTNET ? `<a class="mi" href="/faucet">${esc(pt("wallet.faucet"))}</a>` : ""}<hr>
       <button id="pwcopy">${esc(pt("wallet.copy"))}</button><a class="mi" href="/me">${esc(pt("nav.me"))}</a><button id="pwdis">${esc(pt("wallet.disconnect"))}</button></div>` : ""}`;
@@ -155,6 +180,21 @@ document.addEventListener("click", (e) => {
   if (!box || !box.contains(e.target as Node)) { open = null; renderMenus(); }
 });
 
+/** The footer: what this is, who controls the token, the contracts folded away (their source is verified on Sourcify;
+ *  the vaults once /api/health names them), the links. Drawn again when /api/health arrives (an open fold stays open). */
+function renderFoot() {
+  const foot = document.getElementById("pfoot"); if (!foot) return;
+  const src = (a: string) => (hex(a, 40) ? ` · <a href="https://repo.sourcify.dev/84532/${esc(a)}" target="_blank" rel="noopener">${esc(pt("foot.verified"))}</a>` : "");
+  const V = health.vaults, sv = (sym: string) => V.stock.find((x) => x.symbol === sym)?.vault;
+  const wasOpen = !!foot.querySelector<HTMLDetailsElement>("details.pfootd")?.open;
+  foot.innerHTML = `<p>${esc(pt("foot"))}</p>
+    <p>${pt("foot.issuer")}</p>
+    <details class="pdecay pfootd"${wasOpen ? " open" : ""}><summary>${esc(pt("foot.contracts"))}</summary>${POOLS.map((p) => `<p class="pfootc"><b>${esc(p.symbol)}</b> ${esc(pt("foot.pool"))} ${addrLink(p.address)} · ${esc(pt("foot.token", { tok: p.tokenSymbol }))} ${addrLink(p.token)}${sv(p.symbol) ? ` · ${esc(pt("foot.stockVault"))} ${addrLink(sv(p.symbol)!)}` : ""}${src(p.address)}</p>`).join("")}
+    ${V.stable ? `<p class="pfootc"><b>${esc(pt("va.name.stable"))}</b> ${addrLink(V.stable)}${health.usdc ? ` · ${esc(pt("foot.usdc"))} ${addrLink(health.usdc)}` : ""}${src(V.stable)}</p>` : ""}</details>
+    <p class="social"><a href="https://x.com/sharepotxyz" target="_blank" rel="noopener">X @sharepotxyz</a> · <a href="https://github.com/sharepotxyz/sharepot/tree/base-perp" target="_blank" rel="noopener">GitHub</a> · <a href="mailto:hello@sharepot.xyz">hello@sharepot.xyz</a> · <a href="#" id="pfootfb">${esc(pt("fb.button"))}</a></p>`;
+  const ffb = document.getElementById("pfootfb"); if (ffb) ffb.onclick = (e) => { e.preventDefault(); openFeedback(); };
+}
+
 export function mountShell(page: PageName) {
   activePage = page;
   const top = document.getElementById("ptop")!;
@@ -172,13 +212,7 @@ export function mountShell(page: PageName) {
   document.getElementById("plangbtn")!.onclick = (e) => { e.stopPropagation(); toggleMenu("lang"); };
   document.getElementById("pchainbtn")!.onclick = (e) => { e.stopPropagation(); toggleMenu("chain"); };
   document.getElementById("pnavbtn")!.onclick = (e) => { e.stopPropagation(); toggleMenu("nav"); };
-  // footer: what this is, who controls the token, the contracts (their source is verified on Sourcify), the links
-  const foot = document.getElementById("pfoot");
-  if (foot) foot.innerHTML = `<p>${esc(pt("foot"))}</p>
-    <p>${pt("foot.issuer")}</p>
-    <p>${esc(pt("foot.contracts"))}</p>${POOLS.map((p) => `<p class="pfootc"><b>${esc(p.symbol)}</b> ${esc(pt("foot.pool"))} ${addrLink(p.address)} · ${esc(pt("foot.token", { tok: p.tokenSymbol }))} ${addrLink(p.token)} · <a href="https://repo.sourcify.dev/84532/${esc(p.address)}" target="_blank" rel="noopener">${esc(pt("foot.verified"))}</a></p>`).join("")}
-    <p class="social"><a href="https://x.com/sharepotxyz" target="_blank" rel="noopener">X @sharepotxyz</a> · <a href="https://github.com/sharepotxyz/sharepot/tree/base-perp" target="_blank" rel="noopener">GitHub</a> · <a href="mailto:hello@sharepot.xyz">hello@sharepot.xyz</a> · <a href="#" id="pfootfb">${esc(pt("fb.button"))}</a></p>`;
-  const ffb = document.getElementById("pfootfb"); if (ffb) ffb.onclick = (e) => { e.preventDefault(); openFeedback(); };
+  renderFoot();
   mountFeedback();
   renderWallet();
   // reconnect the last wallet

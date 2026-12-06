@@ -1,0 +1,13 @@
+# SharePot vaults keeper on Base Sepolia — the line for ROOT's crontab on the Tokyo host, not the VPS: the keys that move
+# vault money (the keeper's and the desk's) live only on Tokyo, and there the keeper runs as its own unprivileged user
+# `vaultkeeper-base` (the Solana keeper runs as `vaultkeeper`: neither can read the other's keys, audit 2026-12-03
+# whitebox-app #1). Install it once the vaults are deployed, chains.json has their addresses and
+# scripts/base-vault-keeper-setup.sh has run (deploy/base-vault.md; without `usdc` + `stableVault` in chains.json the
+# keeper logs "no vaults" and exits 0). The wrapper (scripts/base-vault-keeper-cron.sh, copied to /root/stocklana/ with
+# scripts/solana-vault-publish.py) takes its flock, runs the keeper as `vaultkeeper-base` from /srv/vault-keeper-base/app with an
+# empty environment, then as root tops the desk up, validates and copies the keeper's public files into the Base site's
+# data dir on the VPS and forwards the keeper's alerts; it logs to /root/stocklana/logs/vault-keeper-base-sepolia.log.
+# Every 2 minutes: the gap in which the vaults act is the pools' user lead (20 min) less VAULT_GAP_MARGIN_SECS (2 min).
+# A run stops itself after VAULT_RUN_DEADLINE_SECS=100; `timeout` (125 s, as the keeper user) is the backstop. Failing
+# runs alert after 30 min (every 6 h at most); /api/health on base.sharepot.xyz says when the keeper is stale or failing.
+1-59/2 * * * * /root/stocklana/base-vault-keeper-cron.sh

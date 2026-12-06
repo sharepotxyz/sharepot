@@ -11,8 +11,9 @@
 import type { Address } from "viem";
 import { ALL_POOLS, api, esc, poolLabel, exposures, fillOf, fmtTime, hex, loadMine, loadState, pt, short, spct, tierCls, tierKey, tok, txLink, usd, waitWhy, type Mine, type Pool, type St } from "./perp-core";
 import { buildLedger, type LedgerDay, type LedgerEvent, type LedgerRow, type TierSum } from "./perp-ledger";
-import { getSession, mountShell, onHealth, onSession, oursKind } from "./perp-shell";
+import { getSession, mountShell, onHealth, onSession, oursKind, vaultKind } from "./perp-shell";
 import { effBlock } from "./perp-viz";
+import * as ext from "./perp-ext";
 
 type Row = LedgerEvent & { sym: string; pool: string };
 type Act = { address: string; indexedAt: number | null; pools: Record<string, { symbol: string; retired: boolean; deposited: string; withdrawn: string }>; rows: Row[] };
@@ -32,8 +33,10 @@ const SHOWN = 20;   // history rows before "show all"
 type Cat = "mine" | "fill" | "close";
 const CATS: Cat[] = ["mine", "fill", "close"];
 /** One history row; `hay` is its searchable text (what it shows, its date as 11/18 and 2026-11-18, its tx hash). */
-type H = { ts: number; order: number; v: PoolView; tier: number; what: string; detail: string; tx: string | null; cat: Cat; hay: string };
+type H = { ts: number; order: number; v: PoolView; tier: number; what: string; detail: string; tx: string | null; cat: Cat; hay: string; place?: string; /** listed whichever stock is picked */ anyPool?: boolean };
 let hist: H[] = [], q = "", fPool = "", fCat: Cat | "" = "";
+/** What the chain's site adds for this wallet (Solana: its vaults; nothing on Base), for the wallet it was read for. */
+let extra: { who: string; card: string; rows: ext.MeRow[] } | null = null;
 /** Lower case, the minus sign as "-", one space: so "-1.2" finds "−1.2". */
 const norm = (s: string) => s.toLowerCase().replace(/−/g, "-").replace(/\s+/g, " ").trim();
 /** The text of a bit of this page's markup. */
@@ -43,13 +46,14 @@ const poolKey = (v: PoolView) => v.pool.address.toLowerCase();
 const terms = () => norm(q).split(" ").filter(Boolean);
 /** Does the row pass the box and the chips (all but one chip row, to count what that row's chips would show)? */
 const passes = (h: H, t: string[], skip?: "pool" | "cat") =>
-  (skip === "pool" || !fPool || poolKey(h.v) === fPool) && (skip === "cat" || !fCat || h.cat === fCat) && t.every((w) => h.hay.includes(w));
+  (skip === "pool" || !fPool || poolKey(h.v) === fPool || !!h.anyPool) && (skip === "cat" || !fCat || h.cat === fCat) && t.every((w) => h.hay.includes(w));
 const label = (v: PoolView, tier: number) => { const t = v.st.tiers[tier]; return `${esc(poolLabel(v.pool))} · <b class="tc-${t ? tierCls(t) : ""}">${esc(t ? pt(tierKey(t)) : `#${tier}`)}</b>`; };
 
 async function load() {
   const who = viewing();
   if (!who) { render(); return; }
   loading = true; render();
+  const more = ext.meExtra(who).catch(() => null);
   // the history index (the site's API) and the positions (the chain) fail apart: one never takes the other down
   let a: Act | null = null, aErr = "";
   try {
@@ -73,6 +77,9 @@ async function load() {
   // a failed index read keeps the last good one for this wallet (shown with its time); with none, results are hidden
   if (a) { act = a; actErr = ""; }
   else { actErr = aErr; if (!(act && act.address?.toLowerCase() === who.toLowerCase())) act = { address: who, indexedAt: null, pools: {}, rows: [] }; }
+  const x = await more;
+  if (who !== viewing()) return;
+  if (x) extra = { who, ...x }; else if (extra?.who !== who) extra = null;   // a failed read keeps this wallet's last one
   loading = false; render();
 }
 
@@ -89,7 +96,7 @@ function ledgerOf(v: PoolView, rows: Row[]) {
   const exitsNet = new Map<string, bigint>();
   for (const r of mine) if (r.ev === "Claimed" && r.tokens && r.tokens !== "0") exitsNet.set(`${r.day}:${r.tier}`, BigInt(r.tokens));
   for (const x of v.mine.exits) if (x.ready) exitsNet.set(`${x.day}:${x.tier}`, x.tokens);
-  const L = buildLedger({ tiers: v.st.tiers, feeBps: v.st.feeBps, exempt: oursKind(viewing() ?? "") === "treasury", days: v.days, events: mine, exitsNet });
+  const L = buildLedger({ tiers: v.st.tiers, feeBps: v.st.feeBps, exempt: oursKind(viewing() ?? "") === "treasury" || vaultKind(viewing() ?? "") != null /* the vaults are fee-free too (2026-12-04) */, days: v.days, events: mine, exitsNet });
   const result = v.st.tiers.map((t) => {
     const of = mine.filter((r) => r.tier === t.i), sum = (ev: string, f: "amount" | "tokens") => of.filter((r) => r.ev === ev).reduce((s, r) => s + Number(r[f] ?? 0), 0);
     const p = v.mine.pos[t.i], stillIn = Number(p.tokens) + p.pending.reduce((s, q) => s + Number(q.amount), 0) + v.mine.exits.filter((x) => x.tier === t.i).reduce((s, x) => s + Number(x.tokens), 0);
@@ -128,7 +135,7 @@ function render() {
       if (!p.shares && !p.pending.length && !ex.length) return "";
       const lines = [
         p.shares ? `<b>${esc(pt("me.hold"))}</b> ${money(p.tokens)}${effBlock(t, fillOf(t, e), p.tokens, px, v.pool.symbol, v.pool.tokenSymbol)}` : "",
-        ...p.pending.map((q) => `<b>${esc(pt("me.waitIn"))}</b> ${tok(q.amount)} ${T} <span class="note">· ${esc(fmtTime(q.cutoff))}</span>${!other && v.st.open && q.day === v.st.open.day && q.cutoff > v.st.now ? ` <a href="${href(v.pool)}">${esc(pt("me.cancelLink"))}</a>` : ""}${why(waitWhy(q.ep, "in", v.st.now, v.st.dispute))}`),
+        ...p.pending.map((q) => `<b>${esc(pt("me.waitIn"))}</b> ${tok(q.amount)} ${T} <span class="note">· ${esc(fmtTime(q.cutoff))}</span>${!other && v.st.open && q.day === v.st.open.day && ext.requestEnd(q.cutoff, v.pool) > v.st.now ? ` <a href="${href(v.pool)}">${esc(pt("me.cancelLink"))}</a>${ext.deadlineNote(q.cutoff, v.st.now, v.pool) ? ` <span class="note">${esc(ext.deadlineNote(q.cutoff, v.st.now, v.pool))}</span>` : ""}` : ""}${why(waitWhy(q.ep, "in", v.st.now, v.st.dispute))}`),
         ...ex.map((x) => x.ready ? `<b>${esc(pt("me.ready"))}</b> ${tok(x.tokens)} ${T} <a href="${href(v.pool)}">${esc(pt("me.withdraw"))}</a>`
           : `<b>${esc(pt("me.waitOut"))}</b> ${esc(pt("me.about"))} ${tok(x.tokens)} ${T} <span class="note">· ${esc(fmtTime(x.cutoff))}</span>${why(waitWhy(x.ep, "out", v.st.now, v.st.dispute))}`)].filter(Boolean);
       const r = result[t.i];
@@ -144,7 +151,7 @@ function render() {
   // ---- history: the wallet's own requests and what each close did to it, newest first
   const byPool = new Map(views.map((v) => [v.pool.address.toLowerCase(), v]));
   hist = [];
-  const add = (h: Omit<H, "hay">) => hist.push({ ...h, hay: norm([fmtTime(h.ts), dateKeys(h.ts), h.v.pool.tokenSymbol, plain(label(h.v, h.tier)), plain(h.what), plain(h.detail), h.tx ?? ""].join(" ")) });
+  const add = (h: Omit<H, "hay">) => hist.push({ ...h, hay: norm([fmtTime(h.ts), dateKeys(h.ts), h.anyPool ? "" : h.v.pool.tokenSymbol, plain(h.place ?? label(h.v, h.tier)), plain(h.what), plain(h.detail), h.tx ?? ""].join(" ")) });
   for (const r of rows) {
     const v = byPool.get(r.pool.toLowerCase()); if (!v) continue;
     const T = esc(v.pool.tokenSymbol), n = (x: string | null) => tok(BigInt(x ?? "0"));
@@ -162,8 +169,12 @@ function render() {
     else add({ ts: x.ts, order: x.kind === "exited" ? 2 : 3, v, tier: x.tier, what: esc(pt(`me.ev.${x.kind}`)),
       detail: pt(x.kind === "entered" ? "me.d.entered" : "me.d.exited", { n: `${plainTok(x.tokens)} ${T}`, fee: plainTok(x.fee) }), tx: x.tx, cat: "fill" });
   }
+  // the chain's own additions (Solana: the vaults' deposits, withdrawals and claims), with what they name instead of a tier
+  const xr = extra && extra.who === who ? extra : null;
+  // (a row of pool "*" belongs to every pool, e.g. one vault for all of them: it is listed whichever stock is picked)
+  for (const r of xr?.rows ?? []) { const any = r.pool === "*", v = any ? views[0] : byPool.get(r.pool.toLowerCase()); if (v) add({ ts: r.ts, order: 0, v, tier: -1, what: r.what, detail: r.detail, tx: r.tx, cat: "mine", place: r.place, anyPool: any }); }
   hist.sort((a, b) => b.ts - a.ts || b.order - a.order);
-  if (fPool && !hist.some((h) => poolKey(h.v) === fPool)) fPool = "";   // a stock this wallet has no rows in
+  if (fPool && !hist.some((h) => !h.anyPool && poolKey(h.v) === fPool)) fPool = "";   // a stock this wallet has no rows in
   const idx = `<p class="note" id="pmeidx">${actErr && hist.length ? `<span class="warn">${esc(pt("me.histStale"))}</span> ` : ""}${act.indexedAt ? esc(pt("me.indexed", { time: fmtTime(act.indexedAt) })) : ""}</p>`;
   const bar = `<div class="pmefbar"><label class="pmeq"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>`
     + `<input type="search" id="pmeq" value="${esc(q)}" placeholder="${esc(pt("me.f.q"))}" aria-label="${esc(pt("me.f.q"))}" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="search"></label>`
@@ -173,12 +184,13 @@ function render() {
 
   // a reload (every minute) leaves the search box itself in place, so its focus, its caret, a word half typed with
   // an input method and the phone's keyboard survive it: only what is around the box is swapped
-  if (hist.length && document.getElementById("pmeq") && document.getElementById("pmehbody")) {
-    for (const [id, html] of [["pmehead", head], ["pmepos", positions], ["pmeidx", idx], ["pmeload", busy]]) { const el = document.getElementById(id); if (el) el.outerHTML = html; }
+  const xcard = xr?.card ?? "", xel = document.getElementById("pmex");
+  if (hist.length && document.getElementById("pmeq") && document.getElementById("pmehbody") && !!xcard === !!xel) {
+    for (const [id, html] of [["pmehead", head], ["pmepos", positions], ["pmex", xcard], ["pmeidx", idx], ["pmeload", busy]]) { const el = document.getElementById(id); if (el) el.outerHTML = html; }
     refreshHist();
     return;
   }
-  root.innerHTML = head + `<div class="pme">${positions}${history}</div>` + busy;
+  root.innerHTML = head + `<div class="pme">${positions}${xcard}${history}</div>` + busy;
   bindHist();
 }
 
@@ -187,11 +199,11 @@ function chipsHtml() {
   const t = terms();
   const chip = (attr: "fpool" | "fcat", val: string, on: boolean, text: string, n: number, title = "") =>
     `<button type="button" class="pfchip${on ? " on" : ""}${n ? "" : " zero"}" data-${attr}="${esc(val)}" aria-pressed="${on}"${title ? ` title="${esc(title)}"` : ""}>${esc(text)} <span>${n}</span></button>`;
-  const pools = ALL_POOLS.filter((p) => hist.some((h) => h.v.pool.address === p.address));
+  const pools = ALL_POOLS.filter((p) => hist.some((h) => !h.anyPool && h.v.pool.address === p.address));
   const forPool = hist.filter((h) => passes(h, t, "pool")), forCat = hist.filter((h) => passes(h, t, "cat"));
   const poolRow = pools.length < 2 ? "" : `<div class="pfrow">${chip("fpool", "", !fPool, pt("me.f.allPools"), forPool.length)}${pools.map((p) => {
     const k = p.address.toLowerCase();
-    return chip("fpool", k, fPool === k, poolLabel(p), forPool.filter((h) => poolKey(h.v) === k).length);
+    return chip("fpool", k, fPool === k, poolLabel(p), forPool.filter((h) => poolKey(h.v) === k || h.anyPool).length);
   }).join("")}</div>`;
   const catRow = `<div class="pfrow">${chip("fcat", "", !fCat, pt("me.f.allCats"), forCat.length)}${CATS.map((c) =>
     chip("fcat", c, fCat === c, pt(`me.f.${c}`), forCat.filter((h) => h.cat === c).length, pt(`me.f.${c}.d`))).join("")}</div>`;
@@ -206,7 +218,7 @@ function histBody() {
   const count = `<p class="note pfcount">${esc(filtered ? pt("me.f.count", { n: hits.length, all: hist.length }) : pt("me.f.total", { all: hist.length }))}${filtered ? ` ${clear}` : ""}</p>`;
   if (!hits.length) return count + `<p class="note">${esc(pt("me.f.none"))}</p>`;
   return count + `<div class="ptbl"><table class="tbl pmetbl"><thead><tr><th>${esc(pt("me.when"))}</th><th>${esc(pt("me.colPos"))}</th><th>${esc(pt("me.what"))}</th><th>${esc(pt("me.colDetail"))}</th><th></th></tr></thead><tbody>
-    ${shown.map((h) => `<tr><td class="nw when">${esc(fmtTime(h.ts))}</td><td class="nw">${label(h.v, h.tier)}</td><td class="nw">${h.what}</td><td>${h.detail}</td><td>${h.tx ? txLink(h.tx) : ""}</td></tr>`).join("")}
+    ${shown.map((h) => `<tr><td class="nw when">${esc(fmtTime(h.ts))}</td><td class="nw">${h.place ?? label(h.v, h.tier)}</td><td class="nw">${h.what}</td><td>${h.detail}</td><td>${h.tx ? txLink(h.tx) : ""}</td></tr>`).join("")}
     </tbody></table></div>${hits.length > shown.length ? `<p><button type="button" class="ghost" data-act="more">${esc(pt("me.more", { n: hits.length }))}</button></p>` : ""}`;
 }
 

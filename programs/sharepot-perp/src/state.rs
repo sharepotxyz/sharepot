@@ -23,6 +23,12 @@ pub const MAX_POOL: u128 = 1_000_000_000_000_000_000; // 1e18
 pub const MAX_VALUE: u64 = 1_000_000_000_000_000_000; // 1e18
 /// How far ahead a cutoff may be scheduled.
 pub const MAX_AHEAD_SECS: i64 = 30 * 86_400;
+/// Ceiling on `Pool.user_lead_secs`.
+pub const MAX_USER_LEAD_SECS: i64 = 3_600;
+/// Slots for privileged requesters (the SharePot vaults' Authorities).
+pub const MAX_VAULTS: usize = 2;
+/// Bytes appended to `Pool` on 2026-12-03 (user_lead_secs, vaults); `migrate_pool` grows older accounts by this.
+pub const POOL_ADDED_SPACE: usize = 8 + 32 * MAX_VAULTS;
 
 pub const DAY_NONE: u8 = 0;
 pub const DAY_SCHEDULED: u8 = 1;
@@ -84,9 +90,19 @@ pub struct Pool {
     pub fee_gen: u32,
     pub bump: u8,
     pub vault_bump: u8,
+    // ---- appended 2026-12-03 (older pools get them through `migrate_pool`; keep new fields at the end) ----
+    /// Ordinary users' requests for a day (entries, cancels, exits) stop this long before its cutoff; the
+    /// `vaults` may still request until the cutoff. 0 = until the cutoff for everyone.
+    pub user_lead_secs: i64,
+    /// Privileged requesters (the vaults' Authorities); Pubkey::default() = empty slot.
+    pub vaults: [Pubkey; MAX_VAULTS],
 }
 
-/// One per day, tier and bucket (0 = pays fees, 1 = treasury, fee-free).
+/// Account size of a Pool, discriminator included, before and after the 2026-12-03 fields.
+pub const POOL_LEN: usize = 8 + Pool::INIT_SPACE;
+pub const POOL_V1_LEN: usize = POOL_LEN - POOL_ADDED_SPACE;
+
+/// One per day, tier and bucket (0 = pays fees, 1 = fee-free: the treasury and the registered vaults).
 #[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy, Default, Debug, PartialEq, Eq, InitSpace)]
 pub struct Batch {
     /// Gross tokens queued to enter.

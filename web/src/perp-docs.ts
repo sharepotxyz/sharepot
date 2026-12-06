@@ -1,7 +1,6 @@
 // SharePot Perp — how it works (/docs): the long-form explanation, from perp-i18n/docs.<lang>.json (our own markup),
 // with a table of contents and the live contract addresses of every pool. Its worked examples use the first pool's stock.
 import { ALL_POOLS, POOLS, PL, addrLink, esc, symbolList, tokenList } from "./perp-core";
-const RETIRED = ALL_POOLS.filter((p) => p.retired);
 import { health, mountShell, onHealth } from "./perp-shell";
 import en from "./perp-i18n/docs.en.json";
 import zhTW from "./perp-i18n/docs.zh-TW.json";
@@ -10,10 +9,12 @@ const dict: Record<string, string> = { ...en, ...(({ "zh-TW": zhTW } as Record<s
 // {sym}/{tok}: the stock of the worked examples (the first pool); {list}/{toks}: every pool's stock / token
 const vars = { sym: esc(POOLS[0]?.symbol ?? ""), tok: esc(POOLS[0]?.tokenSymbol ?? ""), list: esc(symbolList()), toks: esc(tokenList()) };
 const dt = (k: string) => (dict[k] ?? k).replace(/\{(\w+)\}/g, (m, v) => (v in vars ? (vars as any)[v] : m));
-const SECTIONS = ["why", "tiers", "day", "money", "check", "trust", "try", "contracts", "faq"];
+// "vaults": the vaults' safety rules, the keeper's plan and what the keys cannot do (the vault page links here, #vaults)
+const SECTIONS = ["why", "tiers", "day", "money", "check", "trust", "vaults", "try", "contracts", "faq"];
 
 function render() {
   // d.contracts.token names {tok}: filled per pool here, not with the examples' stock
+  const RETIRED = ALL_POOLS.filter((p) => p.retired);   // /api/health may add some: read at each render
   const tokLabel = (t: string) => esc((dict["d.contracts.token"] ?? "{tok}").replace(/\{tok\}/g, t));
   const contracts = POOLS.map((p) => `<h3>${esc(p.symbol)}</h3><dl class="pkv"><dt>${esc(dt("d.contracts.pool"))}</dt><dd>${addrLink(p.address, p.address)}</dd><dt>${tokLabel(p.tokenSymbol)}</dt><dd>${addrLink(p.token, p.token)}</dd></dl>
     <p><a href="https://repo.sourcify.dev/84532/${esc(p.address)}" target="_blank" rel="noopener">${esc(dt("d.contracts.verified"))}</a></p>`).join("")

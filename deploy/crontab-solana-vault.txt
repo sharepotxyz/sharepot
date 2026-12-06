@@ -1,0 +1,14 @@
+# SharePot vaults keeper on Solana devnet — the line for ROOT's crontab on the Tokyo host, not the VPS: the keys that
+# move vault money (the keeper's and the desk's) live only on Tokyo (audit 2026-12-02 清單外 D), and there the keeper
+# runs as the unprivileged user `vaultkeeper`, not as root (fix review FR-5). Install it once the vaults are set up and
+# scripts/solana-vault-keeper-setup.sh has run (deploy/solana-vault.md 5b; without `vaultProgramId` + `usdcMint` in
+# server/solana-perps.json the keeper logs "no vaults" and exits 0). The wrapper (scripts/solana-vault-keeper-cron.sh,
+# copied to /root/stocklana/ with scripts/solana-vault-publish.py) takes a flock, runs the keeper as `vaultkeeper` from
+# /srv/vault-keeper/app with an empty environment, then as root validates and copies the keeper's public files into
+# the site's data dir on the VPS and forwards the keeper's alerts; it logs to
+# /root/stocklana/logs/vault-keeper-solana-devnet.log itself (trimmed past 20 MB).
+# Every 2 minutes: the gap in which the vaults act is the pool's user lead (20 min) less VAULT_GAP_MARGIN_SECS (2 min),
+# so about nine runs fall inside it. A run stops itself after VAULT_RUN_DEADLINE_SECS=100 (log + Telegram, exit 3,
+# counted as a failure); `timeout` (125 s, as the keeper user) is the backstop. Failing runs alert after 30 min (every
+# 6 h at most); the Tokyo dashboard also turns red when /api/health says the keeper is stale or failing.
+*/2 * * * * /root/stocklana/solana-vault-keeper-cron.sh

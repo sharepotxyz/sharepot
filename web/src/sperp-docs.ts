@@ -13,7 +13,8 @@ const dict: Record<string, string> = { ...en, ...solEn, ...(({ "zh-TW": { ...zhT
 // {sym}/{tok}: the stock of the worked examples (the first pool); {list}/{toks}: every pool's stock / token
 const vars = { sym: esc(POOLS[0]?.symbol ?? ""), tok: esc(POOLS[0]?.tokenSymbol ?? ""), list: esc(symbolList()), toks: esc(tokenList()) };
 const dt = (k: string) => (dict[k] ?? k).replace(/\{(\w+)\}/g, (m, v) => (v in vars ? (vars as any)[v] : m));
-const SECTIONS = ["why", "tiers", "day", "money", "check", "trust", "try", "contracts", "faq"];
+// "vaults": the vaults' safety rules, the keeper's plan and what the keys cannot do (the vault page links here, #vaults)
+const SECTIONS = ["why", "tiers", "day", "money", "check", "trust", "vaults", "try", "contracts", "faq"];
 
 function render() {
   // d.contracts.token names {tok}: filled per pool here, not with the examples' stock

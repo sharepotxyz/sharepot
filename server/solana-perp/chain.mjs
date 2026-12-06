@@ -1,7 +1,9 @@
 // SharePot Perp on Solana: the network, the program and the pools, shared by the daily job (perp.mjs), the site
-// (site.mjs) and the demo bots (bot.mjs). Config: server/solana-perps.json (or SOLANA_PERPS_FILE), the entry named by
-// SOLANA_PERP_NET (default devnet). Reads go through the RPC in CLUSTER_RPC when set (the hosts' private endpoint),
-// else the entry's public `rpc`.
+// (site.mjs), the demo bots (bot.mjs) and the vault keeper (../solana-vault). Config: server/solana-perps.json (or
+// SOLANA_PERPS_FILE), the entry named by SOLANA_PERP_NET (default devnet). Reads go through the RPC in CLUSTER_RPC when
+// set (the hosts' private endpoint), or the first https URL in the file CLUSTER_RPC_FILE (so the private URL never sits
+// on a command line or in a process environment others can list), else the entry's public `rpc`. Every RPC request gives up after RPC_TIMEOUT_MS
+// (30 s; a timeout is a transient error for withRetry), so a node that stops answering cannot hold a run forever.
 import fs from "node:fs";
 import path from "node:path";
 import anchor from "@coral-xyz/anchor";
@@ -11,7 +13,7 @@ import idlJson from "../../idl/sharepot_perp.json" with { type: "json" };
 import { sendSigned } from "../tx.mjs";
 import { withRetry } from "../retry.mjs";
 
-const { AnchorProvider, Program, BN, EventParser } = anchor;
+const { AnchorProvider, Program, BN } = anchor;
 
 export const NET = process.env.SOLANA_PERP_NET ?? "devnet";
 const CFG_FILE = process.env.SOLANA_PERPS_FILE ?? new URL("../solana-perps.json", import.meta.url).pathname;
@@ -19,15 +21,18 @@ export const cfg = JSON.parse(fs.readFileSync(CFG_FILE, "utf8"))[NET];
 if (!cfg) throw new Error(`${CFG_FILE}: no "${NET}" entry`);
 /** Names this network in data paths, logs and alerts: solana-devnet, solana-localnet … */
 export const CHAIN_KEY = `solana-${NET}`;
-export const RPC = process.env.CLUSTER_RPC || cfg.rpc;
-export const conn = new Connection(RPC, { commitment: "confirmed", disableRetryOnRateLimit: false });
+const rpcFromFile = (f) => { if (!f) return null; const m = fs.readFileSync(f, "utf8").match(/https?:\/\/\S+/); if (!m) throw new Error(`CLUSTER_RPC_FILE ${f} holds no URL`); return m[0]; };
+export const RPC = process.env.CLUSTER_RPC || rpcFromFile(process.env.CLUSTER_RPC_FILE) || cfg.rpc;
+const RPC_TIMEOUT_MS = Number(process.env.RPC_TIMEOUT_MS ?? 30_000);
+/** fetch with a deadline on every JSON-RPC request (web3.js has none of its own). */
+export const timedFetch = (url, opts = {}) => fetch(url, RPC_TIMEOUT_MS > 0 && !opts.signal ? { ...opts, signal: AbortSignal.timeout(RPC_TIMEOUT_MS) } : opts);
+export const conn = new Connection(RPC, { commitment: "confirmed", disableRetryOnRateLimit: false, fetch: timedFetch });
 export const programId = new PublicKey(cfg.programId);
 const idl = { ...idlJson, address: programId.toBase58() };
 const roProvider = new AnchorProvider(conn, { publicKey: PublicKey.default, signTransaction: async (t) => t, signAllTransactions: async (t) => t }, { commitment: "confirmed" });
 export const program = new Program(idl, roProvider);
 // the Program camel-cases the IDL (account fields, event fields): every decoder here goes through its coder
 export const coder = program.coder;
-export const eventParser = new EventParser(programId, program.coder);
 export { BN };
 
 export const State = { None: 0, Scheduled: 1, Proposed: 2, Settled: 3, Skipped: 4 };
@@ -65,6 +70,8 @@ export function normPool(a) {
     tiers: a.tiers.slice(0, a.nTiers).map((t, i) => ({ i, c: t.c, isLong: t.isLong, gen: t.gen, held: big(t.held), shares: big(t.shares) })),
     lastScheduled: num(a.lastScheduled), lastCutoff: num(a.lastCutoff), lastSettled: num(a.lastSettled), lastValue: big(a.lastValue), openEpoch: num(a.openEpoch),
     dust: big(a.dust), pooled: big(a.pooled), skipRun: num(a.skipRun), feeShares: big(a.feeShares), feeGen: a.feeGen,
+    // appended 2026-12-03 (zero on a pool not migrated yet): users stop this long before each cutoff; the vaults may go on
+    userLeadSecs: num(a.userLeadSecs ?? 0), vaults: (a.vaults ?? []).map((k) => k.toBase58()),
   };
 }
 export function normDay(a) {
@@ -82,7 +89,22 @@ export function normPos(a) {
     exits: a.exits.slice(0, a.nExits).map((x) => ({ day: num(x.day), red: big(x.red), redGen: x.redGen, exempt: x.exempt })),
   };
 }
-export const readPool = async (pool) => normPool(await withRetry(() => program.account.pool.fetch(new PublicKey(pool.address)), 4, `${pool.label} pool`));
+/** A Pool account's data as the current layout. A pool created before `user_lead_secs` / `vaults` were appended (and not
+ *  migrated yet: perp `migrate_pool`) is shorter; it reads as the same pool with those fields zero, which is exactly
+ *  how the program treats it once migrated. So this code works on both sides of the upgrade. */
+export function decodePool(data) {
+  if (data.length === POOL_LEN - POOL_ADDED) data = Buffer.concat([data, Buffer.alloc(POOL_ADDED)]);
+  return coder.accounts.decode("pool", data);
+}
+// the account size of the IDL's Pool (discriminator included); its last two fields (8 + 32 x 2) were appended 2026-12-03
+const POOL_ADDED = 8 + 32 * 2;
+export const POOL_LEN = coder.accounts.size("pool");
+export async function readPool(pool) {
+  const info = await withRetry(() => conn.getAccountInfo(new PublicKey(pool.address), "confirmed"), 4, `${pool.label} pool`);
+  if (!info) throw new Error(`${pool.label} pool ${pool.address} not found`);
+  if (!info.owner.equals(programId)) throw new Error(`${pool.label} pool ${pool.address} is not owned by the perp program`);
+  return normPool(decodePool(info.data));
+}
 export async function readDay(pool, d) {
   const a = await withRetry(() => program.account.day.fetchNullable(dayPda(pool.address, d)), 4, `${pool.label} day ${d}`);
   return a ? normDay(a) : null;
@@ -128,16 +150,20 @@ export function keypairFrom(file) {
   if (!file || !fs.existsSync(file)) throw new Error(`key file ${file ?? "(unset)"} is missing`);
   return Keypair.fromSecretKey(Uint8Array.from(JSON.parse(fs.readFileSync(file, "utf8"))));
 }
-/** Signs, sends and waits for confirmation: the signature. "Did not land" (blockhash expired) is an error. */
-export async function send(ixs, signers) {
+/** Signs, sends and waits for confirmation: the signature. "Did not land" (blockhash expired) is an error.
+ *  `beforeSend(sig)` runs once the signature is known, before anything reaches the network (to record it). */
+export async function send(ixs, signers, { beforeSend } = {}) {
   const tx = new Transaction().add(...ixs);
-  const { sig, landed } = await sendSigned(conn, tx, signers);
+  const { sig, landed } = await sendSigned(conn, tx, signers, { beforeSend });
   if (!landed) throw new Error(`transaction ${sig} did not land before its blockhash expired`);
   return sig;
 }
 
 // ---------------------------------------------------------------- instructions
 export const ix = {
+  /** Books `owner`'s filled entries in `tier` (anyone; `payer` funds the position account if it does not exist yet). */
+  credit: (pool, owner, tier, payer, days = []) => program.methods.credit(tier).accountsPartial({ pool: new PublicKey(pool.address), position: posPda(pool.address, owner, tier), owner: new PublicKey(owner), payer, systemProgram: SystemProgram.programId })
+    .remainingAccounts(days.map((d) => ({ pubkey: dayPda(pool.address, d), isSigner: false, isWritable: false }))).instruction(),
   schedule: (pool, day, signer, cutoff) => program.methods.schedule(new BN(cutoff)).accountsPartial({ pool: new PublicKey(pool.address), day: dayPda(pool.address, day), signer, systemProgram: SystemProgram.programId }).instruction(),
   propose: (pool, day, signer, value, evidence32) => program.methods.propose(new BN(value.toString()), [...evidence32]).accountsPartial({ pool: new PublicKey(pool.address), day: dayPda(pool.address, day), signer }).instruction(),
   reject: (pool, day, signer) => program.methods.reject().accountsPartial({ pool: new PublicKey(pool.address), day: dayPda(pool.address, day), signer }).instruction(),
@@ -176,11 +202,25 @@ export async function userIxs(pool, user, st) {
 
 // ---------------------------------------------------------------- events
 const plain = (v) => (v && typeof v === "object" && typeof v.toBase58 === "function" ? v.toBase58() : v && typeof v === "object" && typeof v.toString === "function" && (BN.isBN(v)) ? v.toString() : Array.isArray(v) ? "0x" + Buffer.from(v).toString("hex") : v);
-/** The program's events in one transaction's logs, in order: [{ ev, li, a }] (amounts as decimal strings, keys as
- *  base58, the evidence hash as 0x-hex) — the same row shape as the Base site's index. */
-export function eventsOfLogs(logs) {
-  const out = []; let li = 0;
-  try { for (const e of eventParser.parseLogs(logs ?? [])) out.push({ ev: e.name.charAt(0).toUpperCase() + e.name.slice(1), li: li++, a: Object.fromEntries(Object.entries(e.data).map(([k, v]) => [k, plain(v)])) }); } catch {}
+/** The events `id`'s program emitted in one transaction's logs, decoded with `evCoder`, in order — wherever it ran:
+ *  at the top level or inside another program's CPI (the vault program calls the perp; anchor 0.32's EventParser labels
+ *  every nested invoke "cpi" and so drops the perp's own events there). Follows the invoke stack: "Program X invoke [n]"
+ *  pushes, "Program X success" / "failed" pops, and a "Program data:" line belongs to the program on top. */
+export function decodeEvents(id, evCoder, logs) {
+  const stack = [], out = [];
+  for (const l of logs ?? []) {
+    let m;
+    if ((m = /^Program ([1-9A-HJ-NP-Za-km-z]{32,44}) invoke \[\d+\]$/.exec(l))) { stack.push(m[1]); continue; }
+    if (/^Program [1-9A-HJ-NP-Za-km-z]{32,44} (success|failed)/.test(l)) { stack.pop(); continue; }
+    if (stack[stack.length - 1] === id && l.startsWith("Program data: ")) {
+      let e = null; try { e = evCoder.decode(l.slice("Program data: ".length)); } catch {}
+      if (e) out.push(e);
+    }
+  }
   return out;
 }
+/** Rows [{ ev, li, a }] of decoded events (amounts as decimal strings, keys as base58, byte arrays as 0x-hex). */
+export const eventRows = (events) => events.map((e, li) => ({ ev: e.name.charAt(0).toUpperCase() + e.name.slice(1), li, a: Object.fromEntries(Object.entries(e.data).map(([k, v]) => [k, plain(v)])) }));
+/** The perp program's events in one transaction's logs, in order — the same row shape as the Base site's index. */
+export const eventsOfLogs = (logs) => eventRows(decodeEvents(programId.toBase58(), program.coder.events, logs));
 export const dataDir = (pool, dataRoot) => { const d = path.join(dataRoot, "perp", CHAIN_KEY, pool.address); fs.mkdirSync(d, { recursive: true }); return d; };

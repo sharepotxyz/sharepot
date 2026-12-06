@@ -3,6 +3,7 @@
 // the transactions, and a button that hashes the evidence file in the browser and compares it with the hash on-chain.
 import { addrLink, api, bindPoolTabs, esc, pickedPool, poolTabs, type Pool, fmtDate, fmtTime, left, pct, pt, spct, tok, txLink, usd, PROPOSED, SETTLED, SKIPPED, SCHEDULED } from "./perp-core";
 import { mountShell } from "./perp-shell";
+import * as ext from "./perp-ext";
 
 type Sess = { date: string; close: number; prevClose: number; prevDate: string; dividend: number; movePpm: number | null; nasdaq: boolean | null; nasdaqClose: number | null; nasdaqNote: string | null };
 type Day = {
@@ -29,7 +30,7 @@ function dayCard(d: Day, prevSettled: Day | undefined, now: number) {
   const v = Number(d.value) / 1e8, ev = d.evidence, TOK = pool!.tokenSymbol;
   const rows: string[] = [];
   const row = (k: string, val: string) => rows.push(`<dt>${esc(pt(k))}</dt><dd>${val}</dd>`);
-  if (d.state === SCHEDULED && d.cutoff > now) row("h.closesAt", esc(pt("h.closesAtVal", { time: fmtTime(d.cutoff), left: left(d.cutoff, now) })));
+  if (d.state === SCHEDULED && d.cutoff > now) row("h.closesAt", esc(pt("h.closesAtVal", { time: fmtTime(d.cutoff), left: left(d.cutoff, now) })) + (ext.deadlineNote(d.cutoff, now, pool!) ? `<br><span class="note">${esc(ext.deadlineNote(d.cutoff, now, pool!))}</span>` : ""));
   if (d.state === SCHEDULED && d.cutoff <= now) row("h.status", esc(pt("h.waitingNote")));
   if (d.state === SKIPPED) row("h.status", esc(pt("h.skippedNote", { day: d.rolledTo ?? "?" })));
   if (ev?.sessions?.length) {
@@ -114,4 +115,5 @@ mountShell("history");
 document.title = `SharePot Perp · ${pt("h.title")}`;
 render();
 load();
+ext.onExtra(() => render());
 setInterval(() => { if (document.visibilityState === "visible") load(); }, 60_000);

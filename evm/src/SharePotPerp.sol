@@ -18,7 +18,8 @@ pragma solidity ^0.8.24;
 ///   close either way, so backing out before the bell gains nothing; the entry fee is kept all the same. A filled entry is the user's position at once (no claim; it is booked on their
 ///   next request or claim); a filled exit waits until the user withdraws it with `claim`. Nothing is ever paid out
 ///   on the user's behalf. Gains, losses and funding all stay in the position and compound. A 0.1 % fee on both
-///   entries and exits is turned into hedge-tier shares owned by the treasury. The treasury itself pays no fee.
+///   entries and exits is turned into hedge-tier shares owned by the treasury. The treasury and the registered vaults
+///   (`vaults`, set by the admin) pay no fee: the fees are the treasury's, the vaults' hedging is free.
 /// * Each tier is accounted as a pool with shares, so a settlement touches a handful of tiers, never positions.
 /// * All rounding is down; remainders stay in the contract (`dust`), so the pool never pays out more than it holds.
 ///
@@ -27,6 +28,17 @@ pragma solidity ^0.8.24;
 /// proposes and skips; the guardian (an independent checker) can only reject a proposal; the admin can do all of
 /// that plus configuration, propose past the daily move cap and settle without waiting. Issuer controls (pause, blocklists)
 /// on the stock token apply to this contract like to anyone; a failed transfer simply reverts and can be retried.
+///
+/// Version 2 (2026-12-03, for the SharePot vaults, evm/VAULT-SPEC.md): a user lead and a small list of vaults.
+/// Ordinary users stop `userLeadSecs` before each cutoff (requestDeposit, cancelDeposit and requestRedeem are refused
+/// with `UserWindowClosed` in that gap, never moved to the next day); only the addresses in `vaults()` (the pool's
+/// registered SharePot vaults) may still request until the cutoff, so that they act on the final queue of the day.
+/// `userLeadSecs = 0` is the version 1 behaviour. Both are set by the admin (`setUserLead`, at most an hour;
+/// `setVaults`, at most MAX_VAULTS distinct non-zero addresses). Hardened after the vault audit (2026-12-03): the
+/// admin hand-over takes two steps (`transferAdmin` proposes, `acceptAdmin` takes it); `reschedule` never moves a
+/// day's cutoff later than the cutoff it was scheduled with (`scheduledCutoff`: no look at the close before
+/// requesting); consecutive scheduled cutoffs are at least MIN_DAY_GAP apart (a stolen operator key cannot pack
+/// thousands of days into the calendar). Everything else is unchanged.
 interface IERC20Like {
     function balanceOf(address) external view returns (uint256);
     function transfer(address to, uint256 amount) external returns (bool);
@@ -60,6 +72,15 @@ contract SharePotPerp {
     /// How far ahead a cutoff may be scheduled. A day scheduled years out (a stolen operator key, or milliseconds
     /// passed as seconds) would take every later request and could not be proposed or skipped before it.
     uint64 public constant MAX_AHEAD_SECS = 30 days;
+    /// Version 2: the user lead and the vault list. Version 3 (2026-12-04): the listed vaults are fee-free too (the
+    /// fees are the treasury's, the platform's; before, only the treasury was fee-free).
+    uint8 public constant VERSION = 3;
+    /// Ceiling on `userLeadSecs` (the gap before each cutoff where only the registered vaults may request).
+    uint64 public constant MAX_USER_LEAD_SECS = 3600;
+    /// Most addresses in the vault list (a pool has one stock vault and the stable vault; room to migrate).
+    uint256 public constant MAX_VAULTS = 4;
+    /// Least time between two scheduled cutoffs (NYSE sessions close at least ~21 h apart).
+    uint64 public constant MIN_DAY_GAP = 6 hours;
 
     enum EpochState { None, Scheduled, Proposed, Settled, Skipped }
 
@@ -80,7 +101,7 @@ contract SharePotPerp {
         uint256 rolledTo; // a skipped day's requests were moved here
     }
 
-    /// One per day, tier and bucket (0 = pays fees, 1 = treasury, fee-free).
+    /// One per day, tier and bucket (0 = pays fees, 1 = fee-free: the treasury and the registered vaults).
     struct Batch {
         uint256 depIn; // gross tokens queued to enter
         uint256 sharesOut; // shares minted for them at the close
@@ -105,6 +126,8 @@ contract SharePotPerp {
     IERC20Like public immutable token;
     uint8 public immutable hedgeTier;
     address public admin;
+    /// Proposed by `transferAdmin`, takes over with `acceptAdmin`.
+    address public pendingAdmin;
     address public operator;
     /// May only throw a proposal out (`reject`): the independent checker's key, so the host that runs the check never
     /// needs the admin's key. Zero = none (the admin can always reject).
@@ -141,6 +164,12 @@ contract SharePotPerp {
     /// Days skipped in a row since the last settlement. Claims follow skipped days at most MAX_ROLL steps, so a run
     /// is kept below that: past it a day must be proposed (an unchanged value moves nothing but funding).
     uint256 public skipRun;
+    /// Ordinary users' requests stop this long before each cutoff; the vaults in `_vaults` may request until it.
+    uint64 public userLeadSecs;
+    /// The pool's registered vaults (privileged requesters in the user-lead gap). Distinct, non-zero.
+    address[] internal _vaults;
+    /// The cutoff each day was scheduled with: `reschedule` may move it earlier, never later than this.
+    mapping(uint256 => uint64) public scheduledCutoff;
 
     mapping(uint256 => mapping(uint256 => Batch[2])) internal _batches; // day => tier => bucket
     /// Exit requests are keyed by generation: an exit queued before a wipe must not be paid from the new pool.
@@ -191,6 +220,7 @@ contract SharePotPerp {
     error TooLate();
     error TooManySkips();
     error NothingToCancel();
+    error UserWindowClosed();
 
     modifier nonReentrant() {
         if (_entered != 1) revert Reentrancy();
@@ -297,9 +327,38 @@ contract SharePotPerp {
         emit ConfigChanged();
     }
 
+    /// Two steps: the proposed admin must `acceptAdmin` (a wrong address cannot take the pool away).
     function transferAdmin(address a) external onlyAdmin {
         if (a == address(0)) revert BadConfig();
-        admin = a;
+        pendingAdmin = a;
+        emit ConfigChanged();
+    }
+
+    function acceptAdmin() external {
+        if (msg.sender != pendingAdmin) revert NotAdmin();
+        admin = msg.sender;
+        pendingAdmin = address(0);
+        emit ConfigChanged();
+    }
+
+    /// The gap before each cutoff where only the registered vaults may request (0 = none, at most an hour).
+    function setUserLead(uint64 secs) external onlyAdmin {
+        if (secs > MAX_USER_LEAD_SECS) revert BadConfig();
+        userLeadSecs = secs;
+        emit ConfigChanged();
+    }
+
+    /// Replaces the vault list: at most MAX_VAULTS distinct non-zero addresses (empty = none).
+    function setVaults(address[] calldata vs) external onlyAdmin {
+        if (vs.length > MAX_VAULTS) revert BadConfig();
+        for (uint256 i = 0; i < vs.length; i++) {
+            if (vs[i] == address(0)) revert BadConfig();
+            for (uint256 j = 0; j < i; j++) {
+                if (vs[j] == vs[i]) revert BadConfig();
+            }
+        }
+        delete _vaults;
+        for (uint256 i = 0; i < vs.length; i++) _vaults.push(vs[i]);
         emit ConfigChanged();
     }
 
@@ -310,10 +369,11 @@ contract SharePotPerp {
         uint64 prev = epochs[lastScheduled].cutoff;
         for (uint256 i = 0; i < cutoffs.length; i++) {
             uint64 c = cutoffs[i];
-            if (c <= prev || c <= block.timestamp || c > block.timestamp + MAX_AHEAD_SECS) revert BadCutoff();
+            if (c < prev + MIN_DAY_GAP || c <= block.timestamp || c > block.timestamp + MAX_AHEAD_SECS) revert BadCutoff();
             uint256 d = ++lastScheduled;
             Epoch storage ep = epochs[d];
             ep.cutoff = c;
+            scheduledCutoff[d] = c;
             ep.state = EpochState.Scheduled;
             prev = c;
             emit Scheduled(d, c);
@@ -321,7 +381,8 @@ contract SharePotPerp {
     }
 
     /// Moves the cutoff of a scheduled day that has not reached it yet (a wrong schedule, a close moved by the
-    /// exchange). The day keeps its requests; the order of days is kept: after the previous cutoff, before the next.
+    /// exchange). The day keeps its requests; the order of days is kept: after the previous cutoff, before the next;
+    /// never later than the cutoff the day was scheduled with (a later cutoff would let requests in after the close).
     function reschedule(uint256 day, uint64 cutoff) external onlyAdmin {
         Epoch storage ep = epochs[day];
         if (day == 0 || day > lastScheduled || ep.state != EpochState.Scheduled || ep.cutoff <= block.timestamp) {
@@ -331,6 +392,7 @@ contract SharePotPerp {
             revert BadCutoff();
         }
         if (day < lastScheduled && cutoff >= epochs[day + 1].cutoff) revert BadCutoff();
+        if (cutoff > scheduledCutoff[day]) revert BadCutoff();
         ep.cutoff = cutoff;
         emit Rescheduled(day, cutoff);
     }
@@ -343,6 +405,7 @@ contract SharePotPerp {
         if (tier >= _tiers.length) revert BadTier();
         if (amount == 0) revert Zero();
         day = _currentDay();
+        _userWindow(day);
         _credit(msg.sender, tier);
         uint256 got = _pull(msg.sender, amount);
         if (got == 0) revert Zero();
@@ -368,6 +431,7 @@ contract SharePotPerp {
     function cancelDeposit(uint8 tier, uint256 amount) external nonReentrant returns (uint256 refund) {
         if (tier >= _tiers.length) revert BadTier();
         uint256 day = _currentDay();
+        _userWindow(day);
         Request storage r = requests[msg.sender][day][tier];
         if (r.dep == 0) revert NothingToCancel();
         if (amount == 0) amount = r.dep;
@@ -405,6 +469,7 @@ contract SharePotPerp {
         Position storage p = _positions[msg.sender][tier];
         if (p.gen != t.gen || p.shares < shares) revert InsufficientShares();
         day = _currentDay();
+        _userWindow(day);
         uint256 b = _bucketFor(msg.sender, day, tier);
         p.shares -= shares;
         Request storage r = requests[msg.sender][day][tier];
@@ -541,6 +606,18 @@ contract SharePotPerp {
         return _tiers.length;
     }
 
+    /// The registered vaults (may request until the cutoff; everyone else stops `userLeadSecs` before it).
+    function vaults() external view returns (address[] memory) {
+        return _vaults;
+    }
+
+    function isVault(address a) public view returns (bool) {
+        for (uint256 i = 0; i < _vaults.length; i++) {
+            if (_vaults[i] == a) return true;
+        }
+        return false;
+    }
+
     function tierInfo(uint8 tier) external view returns (Tier memory) {
         return _tiers[tier];
     }
@@ -618,14 +695,22 @@ contract SharePotPerp {
         if (d != openEpoch) openEpoch = d;
     }
 
+    /// Ordinary users request before `cutoff − userLeadSecs` of the day their request goes into; the vaults until the
+    /// cutoff. A late user is refused (never moved to the next day).
+    function _userWindow(uint256 day) internal view {
+        uint64 lead = userLeadSecs;
+        if (lead != 0 && block.timestamp + lead >= epochs[day].cutoff && !isVault(msg.sender)) revert UserWindowClosed();
+    }
+
+    /// The treasury and the registered vaults pay no fee (their requests go into the fee-free bucket).
     function _bucketFor(address user, uint256 day, uint256 tier) internal returns (uint256) {
-        bool exempt = user == treasury;
+        bool exempt = user == treasury || isVault(user);
         Request storage r = requests[user][day][tier];
         if (!r.used) {
             r.used = true;
             r.exempt = exempt;
         } else if (r.exempt != exempt) {
-            revert BucketMismatch(); // the treasury changed mid-day
+            revert BucketMismatch(); // the treasury or the vault list changed mid-day
         }
         return exempt ? 1 : 0;
     }

@@ -401,6 +401,40 @@ export type SharepotPerp = {
       ]
     },
     {
+      "name": "migratePool",
+      "docs": [
+        "Admin: grows a Pool account created before `user_lead_secs` / `vaults` were appended to the current size",
+        "(the admin pays the extra rent) with those fields zero (no user lead, no vaults). Refused (AlreadyMigrated)",
+        "on a pool that already has the current size."
+      ],
+      "discriminator": [
+        55,
+        170,
+        171,
+        123,
+        210,
+        69,
+        39,
+        172
+      ],
+      "accounts": [
+        {
+          "name": "pool",
+          "writable": true
+        },
+        {
+          "name": "admin",
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "systemProgram",
+          "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": []
+    },
+    {
       "name": "propose",
       "discriminator": [
         93,
@@ -1052,6 +1086,19 @@ export type SharepotPerp = {
       ]
     },
     {
+      "name": "poolMigrated",
+      "discriminator": [
+        250,
+        204,
+        24,
+        195,
+        37,
+        253,
+        152,
+        6
+      ]
+    },
+    {
       "name": "proposed",
       "discriminator": [
         216,
@@ -1301,6 +1348,16 @@ export type SharepotPerp = {
       "code": 6028,
       "name": "wrongPool",
       "msg": "account belongs to another pool or program"
+    },
+    {
+      "code": 6029,
+      "name": "userWindowClosed",
+      "msg": "requests for this day are closed: the vaults are deciding their entries (try after the close)"
+    },
+    {
+      "code": 6030,
+      "name": "alreadyMigrated",
+      "msg": "this pool already has the current layout"
     }
   ],
   "types": [
@@ -1440,6 +1497,23 @@ export type SharepotPerp = {
             "name": "admin",
             "fields": [
               "pubkey"
+            ]
+          },
+          {
+            "name": "userLead",
+            "fields": [
+              "i64"
+            ]
+          },
+          {
+            "name": "vaults",
+            "fields": [
+              {
+                "array": [
+                  "pubkey",
+                  2
+                ]
+              }
             ]
           }
         ]
@@ -1932,6 +2006,26 @@ export type SharepotPerp = {
           {
             "name": "vaultBump",
             "type": "u8"
+          },
+          {
+            "name": "userLeadSecs",
+            "docs": [
+              "Ordinary users' requests for a day (entries, cancels, exits) stop this long before its cutoff; the",
+              "`vaults` may still request until the cutoff. 0 = until the cutoff for everyone."
+            ],
+            "type": "i64"
+          },
+          {
+            "name": "vaults",
+            "docs": [
+              "Privileged requesters (the vaults' Authorities); Pubkey::default() = empty slot."
+            ],
+            "type": {
+              "array": [
+                "pubkey",
+                2
+              ]
+            }
           }
         ]
       }
@@ -1952,6 +2046,26 @@ export type SharepotPerp = {
           {
             "name": "id",
             "type": "u64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "poolMigrated",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "pool",
+            "type": "pubkey"
+          },
+          {
+            "name": "fromLen",
+            "type": "u32"
+          },
+          {
+            "name": "toLen",
+            "type": "u32"
           }
         ]
       }
