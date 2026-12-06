@@ -162,7 +162,7 @@ function orderCard(s: St) {
       ${scenarioChart(S, k, kFull, net > 0n ? (Number(net) / 1e8) * price(s) : 0)}
       ${why && !actsLong ? `<div class="note pwarn">${esc(why)}</div>` : ""}${ext.previewAlt(s, t, net)}
       <div class="ptiles sm">${tile(pt("ord.funding"), funding)}${tile(pt("ord.zero"), zero)}${tile(pt("ord.fee"), pt("ord.feeVal", { pct: pct(s.feeBps / 1e4, 1), n: tok(fee, 8), tok: s.pool.tokenSymbol }))}</div>
-      ${s.open ? `<div class="note">${esc(pt("ord.priceShort", { time: fmtTime(s.open.cutoff) }))}${!locked && ext.deadlineNote(s.open.cutoff, Date.now() / 1000, s.pool) ? `<br>${esc(ext.deadlineNote(s.open.cutoff, Date.now() / 1000, s.pool))}` : ""}</div>${Math.abs(k) > 1.05 ? `<details class="pdecay"${decayOpen ? " open" : ""}><summary>${esc(pt("ord.decayShort"))} ⓘ</summary><div class="note">${esc(pt("ord.decay"))}</div></details>` : ""}` : ""}
+      ${s.open ? `<div class="note">${esc(pt("ord.priceShort", { time: ext.closeTime(s) ?? fmtTime(s.open.cutoff) }))}${!locked && ext.deadlineNote(s.open.cutoff, Date.now() / 1000, s.pool) ? `<br>${esc(ext.deadlineNote(s.open.cutoff, Date.now() / 1000, s.pool))}` : ""}</div>${Math.abs(k) > 1.05 ? `<details class="pdecay"${decayOpen ? " open" : ""}><summary>${esc(pt("ord.decayShort"))} ⓘ</summary><div class="note">${esc(pt("ord.decay"))}</div></details>` : ""}` : ""}
     </div>
     ${locked && s.open ? `<div class="note pwarn">${esc(lockWords(s).note)}</div>` : ""}
     ${over ? `<div class="note warn">${esc(pt("ord.tooBig"))}</div>` : ""}
@@ -263,7 +263,7 @@ function bind() {
     msgs.enter = esc(pt("ord.sending")); render();
     h = await session.write({ address: P, abi, functionName: "requestDeposit", args: [t.i, a] });
     amountStr = "";
-    return esc(pt("ord.sent", { time: fmtTime(s.open!.cutoff) })) + txLink(h);
+    return esc(pt("ord.sent", { time: ext.closeTime(s) ?? fmtTime(s.open!.cutoff) })) + txLink(h);
   });
   document.querySelectorAll<HTMLInputElement>("input[data-exitamt]").forEach((i) => (i.oninput = () => { exitStr[Number(i.dataset.exitamt)] = i.value; }));
   const exit = (tier: number, all: boolean) => run("pos", async () => {
@@ -280,7 +280,7 @@ function bind() {
     }
     const h = await session!.write!({ address: P, abi, functionName: "requestRedeem", args: [tier, shares] });
     rememberExit(s.pool, session!.address, s.open!.day); exitStr[tier] = "";
-    return esc(pt("pos.exitSent", { time: fmtTime(s.open!.cutoff) })) + txLink(h);
+    return esc(pt("pos.exitSent", { time: ext.closeTime(s) ?? fmtTime(s.open!.cutoff) })) + txLink(h);
   });
   document.querySelectorAll<HTMLButtonElement>("button[data-exit]").forEach((b) => (b.onclick = () => exit(Number(b.dataset.exit), false)));
   document.querySelectorAll<HTMLButtonElement>("button[data-exitall]").forEach((b) => (b.onclick = () => exit(Number(b.dataset.exitall), true)));

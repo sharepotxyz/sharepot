@@ -81,6 +81,9 @@ const demoMargin = (st: St) => Math.min(MARGIN, Math.floor((st.pool.demo?.daySec
 /** A demo day still at its idle cutoff (nobody has asked anything of it): the replay job moves its close to about
  *  daySecs after the first request (server/solana-perp/replay.mjs onDemandPlan). */
 const demoIdle = (d: { daySecs: number }, cutoff: number) => cutoff - chainNow() > d.daySecs + 60;
+/** The close an entry or exit fills at, in the order card and the sent messages: on an idle demo day, "this demo day
+ *  (about 5 min after its first request)" rather than the idle cutoff it will not reach. Null: the open day's time. */
+export const closeTime = (st: St) => (st.pool.demo && st.open && demoIdle(st.pool.demo, st.open.cutoff) ? pt("demo.closeAt", { len: demoDay(st.pool.demo) }) : null);
 /** The pool card's next-close tile: on an idle demo day, "On demand" instead of a countdown to the idle cutoff. */
 export const nextCloseTile = (st: St, _now: number) =>
   st.pool.demo && st.open && demoIdle(st.pool.demo, st.open.cutoff) ? { value: pt("demo.idle"), sub: pt("demo.idleSub", { len: demoDay(st.pool.demo) }), sub2: "" } : null;

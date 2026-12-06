@@ -242,8 +242,8 @@
  "ord.amtNeg": "The amount can't be negative.",
  "ord.amtNotNum": "Enter a number like 10 or 10.5.",
  "mk.proposed": "{date} close proposed: token value {price}, settles {time} unless disputed",
- "wait.dispute.in": "The close's token value {px} is on-chain, in its {h}-hour dispute window (a wrong value can be thrown out); you enter automatically when it ends at {time}, nothing to do.",
- "wait.dispute.out": "The close's token value {px} is on-chain, in its {h}-hour dispute window (a wrong value can be thrown out); you are out when it ends at {time}, then withdraw it here.",
+ "wait.dispute.in": "The close's token value {px} is on-chain, in its dispute window ({h}) (a wrong value can be thrown out); you enter automatically when it ends at {time}, nothing to do.",
+ "wait.dispute.out": "The close's token value {px} is on-chain, in its dispute window ({h}) (a wrong value can be thrown out); you are out when it ends at {time}, then withdraw it here.",
  "va.err.negative": "The amount can't be negative.",
  "va.err.zero": "Enter an amount above zero.",
  "va.err.decimals": "At most {n} decimal places.",
@@ -295,5 +295,6 @@
  "demo.hrs": "{n} h",
  "demo.idle": "On demand",
  "demo.idleSub": "about {len} after the first request",
- "demo.idleNote": "Closes about {len} after its first request (otherwise {time})"
+ "demo.idleNote": "Closes about {len} after its first request (otherwise {time})",
+ "demo.closeAt": "this demo day (about {len} after its first request)"
 }
