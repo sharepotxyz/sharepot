@@ -7,9 +7,13 @@
 # activity, CSP), with scripted users and members: the stable vault enters the most crowded pool first after the
 # streak (one NAV for all pools), the stock vault enters Long 2x where shorts are crowded (never both in), a user is
 # refused in the gap while the vaults act, a member's withdrawal is paid right after the close, an exit from the
-# retired pool is still settled (and the job leaves the pool once it is empty). Keys are anvil's public test mnemonic;
-# alerts go to a spool; nothing leaves this host. Own ports (anvil 56545, site 56543), leaves nothing running.
-# Results in $E2E_DIR (default /tmp/bvault-e2e): results.json and every process's log. ~5 minutes.
+# retired pool is still settled (and the job leaves the pool once it is empty); then (days 10–11) the platform's top-ups
+# (`seed --top-up`: dry run, sent, never twice, USDC and stock, the stable vault, refusals) and the keeper on a network
+# entry of its own read from a settings file (Base Sepolia's thresholds: streaks counted again at 3 %, a lead that shows
+# first in the queue waits a close, then the stock vault fills the long side within 1x, the stable vault out). Keys are
+# anvil's public test mnemonic; alerts go to a spool; nothing leaves this host. Own ports (anvil 56545, site 56543),
+# leaves nothing running. Results in $E2E_DIR (default /tmp/bvault-e2e): results.json and every process's log. ~7
+# minutes on an idle host (25 under a heavy load).
 #   bash scripts/base-vault-e2e.sh
 #   E2E_EVM_DIR=<another checkout's evm/> bash scripts/base-vault-e2e.sh   (the contracts of a given commit)
 set -euo pipefail

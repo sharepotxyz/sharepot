@@ -58,7 +58,7 @@ async function warp(ts) { const now = await chainNow(); if (ts <= now) return; a
 const children = [];
 process.on("exit", () => { for (const c of children) { try { process.kill(-c.pid, "SIGTERM"); } catch {} } });
 const env0 = { ...process.env, EVM_CHAIN: "anvil", EVM_CHAINS: path.join(DIR, "chains.json"), EVM_RPC: RPC, TELEGRAM_CONFIG: "/nonexistent", NOTIFY_STATE: path.join(DIR, "notify-state.json"), CLUSTER: "anvil" };
-for (const k of Object.keys(env0)) if (/^(VAULT|DESK)_/.test(k)) delete env0[k];
+for (const k of Object.keys(env0)) if (/^(VAULT|DESK)_/.test(k) || k === "EVM_VAULT_SETTINGS") delete env0[k];
 function runOnce(name, args, env = {}) {
   const r = spawnSync("node", args, { cwd: REPO, env: { ...env0, ...env }, encoding: "utf8", timeout: 180_000 });
   const text = (r.stdout ?? "") + (r.stderr ?? "");
@@ -114,7 +114,8 @@ async function main() {
   }
   // ---------------------------------------------------------------- the fake calendar (session i closes at T0 + 6 h × i)
   // day 8: META +32 %, and it stays there on day 9 (a lasting move: fix review FR-C1)
-  const closes = { NVDA: [100, 101, 102, 101.5, 102.5, 103, 103.5, 104, 104.5], TSLA: [200, 202, 201, 203, 204, 205, 204, 206, 207], META: [300, 297, 300, 303, 300, 302, 301, 400, 402] };
+  // days 10 and 11: the platform's top-ups and Base Sepolia's thresholds (TSLA shorts crowded by a large Hedge)
+  const closes = { NVDA: [100, 101, 102, 101.5, 102.5, 103, 103.5, 104, 104.5, 105, 105.5], TSLA: [200, 202, 201, 203, 204, 205, 204, 206, 207, 208, 209], META: [300, 297, 300, 303, 300, 302, 301, 400, 402, 403, 404] };
   const dateOf = (i) => new Date(Date.parse("2030-01-01T12:00:00Z") + i * 864e5).toISOString().slice(0, 10);
   fs.writeFileSync(fakeFile, JSON.stringify({ start: T0, daySecs: DAY, base: "2030-01-01", closes: Object.fromEntries(Object.entries(closes).map(([s, xs]) => [s, Object.fromEntries(xs.map((x, k) => [dateOf(k + 1), x]))])) }));
   const C = (i) => T0 + i * DAY;
@@ -432,6 +433,70 @@ async function main() {
     keeperAlerts().some((a) => /the stock vault's close of META is no longer held/.test(a.title) && /a later close|acked, or released by itself/.test(a.body)) && Number(g9.refDay) >= 8,
     `guard ${g9.ref}/${g9.refDay} || ${d9.k.text.split("\n").filter((l) => /META|stable|guard/.test(l)).slice(-6).join(" | ").slice(0, 700)}`);
   check("the keeper keeps each vault's close guard on the pool's newest trusted close (syncGuard)", /close guard: the reference follows the pool to day \d+'s close/.test(d8.k.text + d9.k.text), (d8.k.text + d9.k.text).split("\n").filter((l) => /guard/.test(l)).slice(-4).join(" | ").slice(0, 500));
+
+  // ---------------------------------------------------------------- days 10 and 11 (2026-12-06, proposal 3): the platform tops
+  // vaults up (base-vault-init.mjs seed --top-up), and the keeper runs on a network entry of its own (Base Sepolia's
+  // thresholds: 3 % ahead after one settled close, out below 1 %) read from a settings file, as on Tokyo under env -i
+  const seedM = (v, abi) => read(v, abi, "member", [A.seed.address]);
+  const topUp = (vault, more = [], yes = false) => init(["seed", "--top-up", "--vault", vault, ...more, "--seed-key", keyFile("seed"), ...(yes ? ["--yes"] : [])]);
+  const tslaV = sv("TSLA"), before10 = await seedM(tslaV, stockAbi);
+  let tu = topUp("TSLA", ["--usdc", "3000"]);
+  check("seed --top-up: a dry run names the vault, the amount, the close it is priced at and the room it gives; sends nothing",
+    tu.code === 0 && /would: TSLA stock vault 0x[0-9a-fA-F]{40}: the seed adds \$3,000 \(priced at the close of /.test(tu.text) && /TSLA day 10\)/.test(tu.text) && /room for ≈ [\d.,]+ TSLAc in Long 2x/.test(tu.text) &&
+    /"result":"dry-run"/.test(tu.text) && (await seedM(tslaV, stockAbi)).depKey === before10.depKey, tu.text.slice(-700));
+  tu = topUp("TSLA", ["--usdc", "3000"], true);
+  const m10 = await seedM(tslaV, stockAbi);
+  // (the deposit books the seed's first, priced one: its shares show in the member record from now on)
+  check("seed --top-up --yes: $3,000 more from the seed into the TSLA stock vault, waiting for day 10's close (it already has shares: the first seed does not do this)",
+    tu.code === 0 && /"result":"sent"/.test(tu.text) && m10.depKey === 10n && m10.depUsdc === 3_000n * USD && m10.shares > 0n && before10.depKey > 0n && before10.depKey < 10n, tu.text.slice(-600));
+  const tu2 = topUp("TSLA", ["--usdc", "3000"], true);
+  check("seed --top-up again before that close: nothing more (a second run never adds twice)", tu2.code === 0 && /already waits for that close/.test(tu2.text) && /"result":"nothing-to-do"/.test(tu2.text) && (await seedM(tslaV, stockAbi)).depUsdc === 3_000n * USD, tu2.text.slice(-500));
+  const tu3 = topUp("NVDA", ["--usdc", "500", "--stock", "5"], true), mN = await seedM(sv("NVDA"), stockAbi);
+  check("seed --top-up into a stock vault with its stock too (its half/half without a desk trade): USDC and NVDAc minted, both deposited", tu3.code === 0 && mN.depUsdc === 500n * USD && mN.depStock === 5n * ONE && mN.depKey === 10n, tu3.text.slice(-500));
+  const tu4 = topUp("stable", ["--usdc", "100"], true), mS = await seedM(STABLE, stableAbi);
+  check("seed --top-up into the stable vault: priced at the session of day 10's close", tu4.code === 0 && mS.depUsdc === 100n * USD && mS.depKey === BigInt(C(10)) && /session \d+/.test(tu4.text), tu4.text.slice(-500));
+  const refusedTu = [topUp("stable", ["--usdc", "1", "--stock", "1"]), topUp("AAPL", ["--usdc", "1"]), topUp("TSLA", ["--usdc", "1.0000001"])];
+  check("seed --top-up refuses stock into the stable vault, an unknown vault and a bad amount (exit 2, nothing sent)", refusedTu.every((x) => x.code === 2) && /stock vault only/.test(refusedTu[0].text) && /no vault "AAPL"/.test(refusedTu[1].text), refusedTu.map((x) => x.text.slice(-160)).join(" | "));
+
+  // Base Sepolia's thresholds for this network, from a file (the keeper's environment sets none of them)
+  const netFile = path.join(DIR, "network-settings.json");
+  fs.writeFileSync(netFile, JSON.stringify({ anvil: { VAULT_ENTER_BPS: 300, VAULT_EXIT_BPS: 100, VAULT_STREAK: 1 } }));
+  keeperEnv.EVM_VAULT_SETTINGS = netFile;
+  // carol's large Hedge in TSLA (twice the longs): shorts now crowded after the queue; until the close they were not
+  const p9 = JSON.parse(fs.readFileSync(path.join(keeperData, "perp/anvil", low(STABLE), "vault-plan.json"), "utf8")).pools.find((p) => p.symbol === "TSLA");
+  const hedgeN = Math.ceil((2 * Number(p9.others.long)) / 1e8);
+  await enter(A.carol, "TSLA", "hedge", hedgeN);
+  k = keeper();
+  check("the keeper takes this network's thresholds from the file and counts every pool's streaks again at 3 % (they were counted at 20 %)",
+    k.code === 0 && /settings: a vault enters once its side is 3% ahead for 1 close in a row and leaves below 1% \(VAULT_ENTER_BPS, VAULT_EXIT_BPS, VAULT_STREAK from network-settings\.json anvil\)/.test(k.text) &&
+    (k.text.match(/counted again from this close at 3% \(the record was counted at 20%\)/g) ?? []).length === 3, k.text.split("\n").filter((l) => /settings|streaks/.test(l)).join(" | ").slice(0, 900));
+  await warp(C(10) - LEAD + 30);
+  k = keeper();
+  plan = JSON.parse(fs.readFileSync(path.join(keeperData, "perp/anvil", low(STABLE), "vault-plan.json"), "utf8"));
+  const g10 = plan.pools.find((p) => p.symbol === "TSLA");
+  const tslaPos10 = await read(tslaV, stockAbi, "position");
+  check("day 10's gap: shorts crowded in TSLA, so the stable vault leaves its hedge (below 1 % on its side); the stock vault waits — the lead shows first in this queue (streak 1: a close later), never both in",
+    g10.final && g10.stable.action === "exit" && /stable TSLA: asked to exit/.test(k.text) && g10.stock.action === "wait" && /shorts ahead \d+% for 0 closes; enters after 1/.test(g10.stock.reason) && tslaPos10.unfilled === 0n,
+    JSON.stringify([g10.streak, g10.others, g10.stable, g10.stock]).slice(0, 700));
+  const room10 = await read(tslaV, stockAbi, "ownUsdc");
+  const d10 = await settleDay(10);
+  const day10 = await read(tslaV, stockAbi, "day", [10n]), st10 = JSON.parse(fs.readFileSync(path.join(keeperData, "perp/anvil", low(STABLE), "vault-streaks.json"), "utf8")).pools[low(pools.TSLA.pool)];
+  const tslaStock10 = await read(tslaV, stockAbi, "stockHeld");
+  check("day 10's close prices the seed's top-ups (TSLA: $3,000, NVDA: $500 + 5 NVDAc, stable: $100); TSLA's stock vault buys its half at the live price within its turnover cap (the deposit's own allowance); TSLA's short streak is 1 at 3 %",
+    day10.priced && day10.depUsdc >= 3_000n * USD && (await read(sv("NVDA"), stockAbi, "day", [10n])).priced && (await read(STABLE, stableAbi, "day", [BigInt(C(10))])).priced &&
+    /TSLA[^\n]*stock: bought [\d.,]+ for \$[\d.,]+ at the live price/.test(d10.k.text) && tslaStock10 > 8n * ONE && st10.short === 1 && st10.enterBps === 300 && !keeperAlerts().some((a) => /TSLA[^]*does not fit/.test(a.title)),
+    `own USDC before ${usd(room10)}, stock ${tok(tslaStock10)}, streak ${JSON.stringify(st10)} || ${d10.k.text.split("\n").filter((l) => /TSLA/.test(l)).slice(-5).join(" | ").slice(0, 700)}`);
+  await warp(C(11) - LEAD + 30);
+  k = keeper();
+  plan = JSON.parse(fs.readFileSync(path.join(keeperData, "perp/anvil", low(STABLE), "vault-plan.json"), "utf8"));
+  const g11 = plan.pools.find((p) => p.symbol === "TSLA"), pos11 = await read(tslaV, stockAbi, "position"), own11 = await read(tslaV, stockAbi, "ownUsdc"), lv10 = await read(pools.TSLA.pool, perpAbi, "lastValue");
+  const L11 = BigInt(g11.others.long), S11 = BigInt(g11.others.short), T11 = L11 + S11, vstar = (() => { const n = T11 * T11 + T11 * (S11 - L11); let x = n, y = (x + 1n) / 2n; while (y < x) { x = y; y = (x + n / x) / 2n; } return x - T11; })();   // T(√(1+r) − 1), floor √ by Newton from above
+  check("day 11's gap: the TSLA stock vault fills the long side with V* (about half the lead), more than the seed's first $1,000 could, within 1x; the stable vault stays out (never both in)",
+    g11.final && g11.stock.action === "enter" && pos11.unfilled > 0n && pos11.unfilled === BigInt(g11.stock.amount) && (pos11.unfilled === vstar || /capped/.test(g11.stock.reason)) && pos11.unfilled > 3n * ONE &&
+    pos11.unfilled * lv10 / 10n ** 10n <= own11 * 105n / 100n && ["stay-out", "wait"].includes(g11.stable.action) && (await read(STABLE, stableAbi, "position", [pools.TSLA.pool])).unfilled === 0n,
+    `${tok(pos11.unfilled)} (V* ${tok(vstar)}) worth ${usd(pos11.unfilled * lv10 / 10n ** 10n)} vs own ${usd(own11)}; ${JSON.stringify([g11.stock, g11.stable]).slice(0, 500)}`);
+  const d11 = await settleDay(11);
+  check("day 11's close fills it: the TSLA stock vault is in Long 2x", (await read(tslaV, stockAbi, "position")).tokLo > 3n * ONE && d11.k.code === 0, d11.k.text.slice(-400));
 
   // ---------------------------------------------------------------- the keeper's own record
   const klog = fs.readFileSync(path.join(DIR, "keeper.log"), "utf8");
