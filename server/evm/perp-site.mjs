@@ -9,8 +9,10 @@
 //   /api/health               chain, the pools, faucet on/off, the caller's country as Cloudflare reports it
 //   /api/days?s=SYM|pool=0x…  every scheduled day of that pool: its close, the token value proposed and settled, what
 //                             moved, the funding paid, the transactions, and a summary of the price evidence
-//   /api/evidence/SYM/:day    the evidence file itself, byte for byte: its sha256 is the hash recorded on-chain
-//                             (/api/evidence/:day = the first pool's, the address it had when there was one pool)
+//   /api/evidence/0x…/:day    the evidence file itself, byte for byte: its sha256 is the hash recorded on-chain; by the
+//                             pool's address (any pool, retired too: each pool numbers its own days from 1), or
+//                             /api/evidence/SYM/:day for the live pool of SYM, /api/evidence/:day for the first live
+//                             pool (server/evidence-route.mjs)
 //   /api/activity/:address    one wallet's entries, cancels, exits, bookings and withdrawals in every pool (from the event index)
 //   /vault                    the vaults' page (bvault.html, or perp-vault.html; served only once the build has it)
 //   /api/vault-plan           the vault keeper's plan for every pool's current day (server/evm-vault/run.mjs writes
@@ -51,6 +53,7 @@ import { STABLE_VAULT, USDC, VAULTS_ON, VAULTS_DEPLOY_BLOCK, vaultList, stableVa
 import { notify } from "../notify.mjs";
 import { memberRowsToDrop } from "../vault-index.mjs";
 import { publicGap } from "../evm-vault/status.mjs";
+import { evidenceTarget } from "../evidence-route.mjs";
 
 const PORT = Number(process.env.PORT ?? 5043);
 const STATIC = path.resolve(process.env.STATIC_DIR ?? new URL("../../web/dist-base", import.meta.url).pathname);
@@ -272,7 +275,9 @@ function evidenceSummary(S, day) {
   const f = evidenceFile(S, day); if (!fs.existsSync(f)) return null;
   try {
     const d = JSON.parse(fs.readFileSync(f, "utf8")), last = d.sessions?.[d.sessions.length - 1] ?? {};
-    return { sessions: (d.sessions ?? []).map((s) => ({ date: s.date, close: s.close, prevClose: s.prevClose, prevDate: s.prevDate, dividend: s.dividend, movePpm: s.movePpm ?? null, nasdaq: s.crossCheck?.agreed ?? null, nasdaqClose: s.crossCheck?.close ?? null, nasdaqNote: s.crossCheck?.note ?? null })),
+    return { sessions: (d.sessions ?? []).map((s) => ({ date: s.date, close: s.close, prevClose: s.prevClose, prevDate: s.prevDate, dividend: s.dividend, movePpm: s.movePpm ?? null, nasdaq: s.crossCheck?.agreed ?? null, nasdaqClose: s.crossCheck?.close ?? null, nasdaqNote: s.crossCheck?.note ?? null,
+      // how the close was made official (from 2026-12-03: Yahoo and Alpaca's SIP close on one cent), as on Solana
+      official: s.official?.rule ?? null, alpacaClose: s.official?.alpaca?.agreed === true ? s.official.alpaca.close ?? null : null })),
       close: last.close ?? null, chainlink: d.chainlink?.diffBps != null ? { diffBps: d.chainlink.diffBps, price: Number(d.chainlink.price) / 1e8, updatedAt: d.chainlink.updatedAt, feed: d.chainlink.feed } : null,
       sources: (d.evidence ?? []).map((e) => String(e.source ?? "").split("?")[0]).filter((u) => /^https:\/\//.test(u)) };
   } catch { return null; }
@@ -529,12 +534,12 @@ const server = http.createServer(async (req, res) => {
       const S = siteFor(url); if (!S) return json(res, 404, { error: `no such pool (${LIVE.map((x) => x.pool.symbol).join(", ")}, or ?pool=<address>)` });
       chargeRead(req); return json(res, 200, await days(S), { "cache-control": "public, max-age=15, s-maxage=15" });
     }
-    const ev = p.match(/^\/api\/evidence\/(?:([A-Za-z]{1,6})\/)?(\d{1,6})$/);
+    const ev = evidenceTarget(p, { bySymbol: BY_SYMBOL, byAddress: BY_ADDRESS, first: LIVE[0], isAddress: isAddr });
     if (ev) {
-      const S = ev[1] ? BY_SYMBOL.get(ev[1].toUpperCase()) : LIVE[0];
-      if (!S) return json(res, 404, { error: "no pool for that symbol" });
+      const S = ev.site;
+      if (!S) return json(res, 404, { error: "no such pool (a live pool's symbol, or any pool's address)" });
       chargeRead(req);
-      const f = evidenceFile(S, Number(ev[2]));
+      const f = evidenceFile(S, ev.day);
       if (!fs.existsSync(f)) return json(res, 404, { error: "no evidence for that day yet" });
       res.writeHead(200, { "content-type": "application/json", "cache-control": "public, max-age=3600", ...SEC });
       return res.end(fs.readFileSync(f));   // the exact bytes that were hashed: re-encoding them would break the check

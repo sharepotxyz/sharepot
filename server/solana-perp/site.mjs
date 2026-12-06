@@ -8,7 +8,8 @@
 //   /api/days?s=SYM|pool=…    every scheduled day of a pool: its close, the value proposed and settled, what moved, the
 //                             funding, the transactions, a summary of the price evidence (the previous close, the
 //                             close, the dividend, the move, the confirming sources: evidenceSummary)
-//   /api/evidence/SYM/:day    the evidence file byte for byte: its sha256 is the hash recorded on-chain
+//   /api/evidence/<pool>/:day the evidence file byte for byte: its sha256 is the hash recorded on-chain; by the pool's
+//                             address (the history page asks this way) or its symbol (server/evidence-route.mjs)
 //   /api/activity/:address    one wallet's entries, cancels, exits, bookings and withdrawals in every pool
 //   /api/vault-plan?s=SYM|pool=…  the vault keeper's plan for the current day (server/solana-vault/keeper.mjs writes
 //                             DATA_DIR/perp/<chain>/<pool>/vault-plan.json), as written; null when missing or older than
@@ -58,6 +59,7 @@ import { cancelGross } from "./cancel-fee.mjs";
 import { sendSigned } from "../tx.mjs";
 import { memberRowsToDrop } from "../vault-index.mjs";
 import { notify } from "../notify.mjs";
+import { evidenceTarget } from "../evidence-route.mjs";
 
 const PORT = Number(process.env.PORT ?? 5045);
 const STATIC = path.resolve(process.env.STATIC_DIR ?? new URL("../../web/dist-solana-perp", import.meta.url).pathname);
@@ -495,12 +497,12 @@ const server = http.createServer(async (req, res) => {
       const S = siteFor(url); if (!S) return json(res, 404, { error: `no such pool (${SITES.map((x) => x.pool.symbol).join(", ")}, or ?pool=<address>)` });
       chargeRead(req); return json(res, 200, await days(S), { "cache-control": "public, max-age=15, s-maxage=15" });
     }
-    const ev = p.match(/^\/api\/evidence\/(?:([A-Za-z]{1,6})\/)?(\d{1,6})$/);
+    const ev = evidenceTarget(p, { bySymbol: BY_SYMBOL, byAddress: BY_ADDRESS, first: SITES[0], isAddress: isB58 });
     if (ev) {
-      const S = ev[1] ? BY_SYMBOL.get(ev[1].toUpperCase()) : SITES[0];
-      if (!S) return json(res, 404, { error: "no pool for that symbol" });
+      const S = ev.site;
+      if (!S) return json(res, 404, { error: "no such pool (a pool's symbol or address)" });
       chargeRead(req);
-      const f = evidenceFile(S, Number(ev[2]));
+      const f = evidenceFile(S, ev.day);
       if (!fs.existsSync(f)) return json(res, 404, { error: "no evidence for that day yet" });
       res.writeHead(200, { "content-type": "application/json", "cache-control": "public, max-age=3600", ...SEC });
       return res.end(fs.readFileSync(f));

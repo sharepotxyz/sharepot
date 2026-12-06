@@ -93,10 +93,10 @@ a.btn.primary{background:var(--accent);border-color:var(--accent);color:#fff;fon
 @media(max-width:900px){.tb-right>.pchainbox{display:none}}
 .pchainbox .pchainmenu{left:auto;right:0;width:max-content;max-width:226px}
 .pchaingrid{display:flex;flex-wrap:wrap;gap:6px}
-.pchain{display:inline-flex;align-items:center;justify-content:center;width:36px;height:36px;border-radius:10px;font-size:20px;color:var(--fg)}
+.pchain{display:inline-flex;align-items:center;gap:8px;min-height:40px;padding:0 12px 0 9px;border-radius:10px;font-size:20px;color:var(--fg)}
+.pchain>span{font-size:14px;font-weight:600}
 .pchain.on{background:var(--accent-bg);box-shadow:inset 0 0 0 1.5px #0052ff}
 a.pchain:hover{background:var(--surface2);text-decoration:none}
-.pchain.rh{color:#00c805}
 /* language: a globe with its menu (narrow screens: in ☰) */
 .plangbox{position:relative}
 .piconbtn{display:inline-flex;align-items:center;justify-content:center;width:36px;height:36px;padding:0;font-size:19px;color:var(--fg)}
@@ -122,6 +122,15 @@ code.mono{font-size:12.5px;background:var(--surface2);padding:1px 5px;border-rad
 .pdayh{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px}.pdayh h2{margin:0}
 .pevid{margin-top:12px;padding-top:12px;border-top:1px solid var(--line);display:grid;gap:8px}
 .ptx{margin-top:8px}
+/* a stock's older pools on /history, each folded */
+.pold{margin-top:26px;padding-bottom:8px}.pold>h2{margin:0 0 4px}.pold>.note{margin:0 0 10px;max-width:760px}
+.pold1{border:1px solid var(--line);border-radius:14px;background:var(--surface);padding:0 14px;margin-top:10px}
+.pold1>summary{cursor:pointer;min-height:48px;display:flex;align-items:center;gap:4px 12px;flex-wrap:wrap;padding:8px 0;list-style:none}
+.pold1>summary::-webkit-details-marker{display:none}.pold1>summary::before{content:"▸";color:var(--dim);width:10px}.pold1[open]>summary::before{content:"▾"}
+.pold1[open]>summary{border-bottom:1px solid var(--line);margin-bottom:12px}
+.pold1>.phist>.note:first-child{margin:0}
+.pold-jump{margin:10px 0 14px}
+.pday{scroll-margin-top:76px}   /* #day-N lands below the sticky top bar */
 
 /* my activity */
 .ptbl{overflow-x:auto}

@@ -7,51 +7,103 @@ Put a stock token in — NVDA, TSLA or META, as Coinbase-style tokenized stocks 
 the side that lost moves stock tokens to the side that won, and the crowded side pays the thin side a small funding.
 Nobody borrows, so nobody is ever liquidated; everything goes in and comes out as the stock token itself.
 
+Say you hold 10 NVDAc and NVDA reports soon. Put them in Hedge before the close: if NVDA falls 14 % at the next close
+you take back about 11.6 NVDAc, if it rises 10 % about 9.1 — the same dollars either way, for the part of your entry
+that holders of Long 2x on the other side match (the site shows that part before you sign; fees and funding aside).
+When one side runs well ahead, a vault can take part of the thin side and earn the funding (see *Who is on the other
+side*); on this testnet the money in the vaults is ours so far, and the site labels it.
+
 Try it in two minutes, no wallet extension needed: open the site, pick *Test wallet (in this browser)*, get free test
 tokens on the Faucet page, then enter a tier. Every close the pools settled on, with the sha256 of its price evidence,
-is on <https://base.sharepot.xyz/history> — press *Check* and your browser re-hashes the evidence itself.
+is on <https://base.sharepot.xyz/history> — press *Check* and your browser re-hashes the evidence itself. NVDA's
+−14 % close of 20 Nov is in the first NVDA pool:
+<https://base.sharepot.xyz/history?pool=0x834412789E5D585f4835670909f64Aaf6dacAC5F#day-3>.
 
-## Built during the Quest Period (Nov 5 – Dec 5, 2026)
+## Built during the Quest Period (Nov 5 – Dec 12, 2026)
 
-New for this season (the first commit of it is `ff8850e`, 2026-11-17):
+New for this season (the first commit of it is `ff8850e`, 2026-11-17; 131 commits since, to 2026-12-06; 72
+of them touch the Base contracts, servers or site, the others a Solana version of the same pools made for another
+hackathon):
 
-- **The pool contract** — [`evm/src/SharePotPerp.sol`](evm/src/SharePotPerp.sol), tested in
-  [`evm/test/SharePotPerp.t.sol`](evm/test/SharePotPerp.t.sol); the test stock token
-  [`evm/src/MockStock.sol`](evm/src/MockStock.sol); deployment [`evm/script/DeployPerp.s.sol`](evm/script/DeployPerp.s.sol).
-- **Three pools on Base Sepolia** (below), source verified on Sourcify.
+- **The pool contract** — [`evm/src/SharePotPerp.sol`](evm/src/SharePotPerp.sol), now version 3. Version 1
+  (2026-11-17) is the pool itself; version 2 (2026-12-03) adds a *user lead* (ordinary users' requests stop 20 minutes
+  before each bell, so the listed vaults act on the day's final queue) and a list of vaults; version 3 (2026-12-04)
+  lets the listed vaults in and out fee-free and sends every fee to the platform's fee account. Tested in
+  [`evm/test/SharePotPerp.t.sol`](evm/test/SharePotPerp.t.sol) and
+  [`evm/test/SharePotPerpV2.t.sol`](evm/test/SharePotPerpV2.t.sol); the test stock token, also the test USDC
+  (6 decimals), is [`evm/src/MockStock.sol`](evm/src/MockStock.sol); deployment
+  [`evm/script/DeployPerp.s.sol`](evm/script/DeployPerp.s.sol) and [`evm/script/DeployVaults.s.sol`](evm/script/DeployVaults.s.sol).
+- **The vaults** — [`evm/src/StockVault.sol`](evm/src/StockVault.sol), one per pool (USDC and/or the stock, at most
+  1x: it enters the pool's Long 2x when shorts are crowded), and [`evm/src/StableVault.sol`](evm/src/StableVault.sol),
+  one for NVDA, TSLA and META (USDC, 0x the stock: it buys a stock and holds it in that pool's Hedge when longs are
+  crowded), on [`VaultBase.sol`](evm/src/VaultBase.sol), [`VaultMath.sol`](evm/src/VaultMath.sol) and
+  [`VaultPools.sol`](evm/src/VaultPools.sol). Anyone can deposit; a vault earns the funding the crowded side pays.
+  Spec and audit trail: [`evm/VAULT-SPEC.md`](evm/VAULT-SPEC.md); attack, invariant and fuzz tests in
+  `evm/test/Vault*.t.sol`. Their keeper and desk: [`server/evm-vault/`](server/evm-vault).
+- **On Base Sepolia** (below): three version 3 pools with a stock vault each, the stable vault and the test USDC; the
+  six older pools (versions 1 and 2) stay open for their holders' exits.
 - **The close job** — [`server/evm/perp.mjs`](server/evm/perp.mjs): schedules NYSE sessions, proposes each close with
   the hash of its evidence, settles after the dispute window. Its `verify` mode runs on a second host with a
   reject-only *guardian* key and rejects any close it cannot reproduce.
-- **The site** — `web/perp*.html`, `web/src/perp-*.ts`, served with a small API by
-  [`server/evm/perp-site.mjs`](server/evm/perp-site.mjs) (daily closes and their evidence, a wallet's activity, a
-  test-ETH faucet).
+- **The site** — `web/perp*.html`, `web/src/perp-*.ts`, `web/src/bvault*.ts`, served with a small API by
+  [`server/evm/perp-site.mjs`](server/evm/perp-site.mjs) (daily closes and their evidence, a wallet's activity, the
+  vaults, a test-ETH faucet).
 - **Demo bots** that keep both sides of the testnet pools populated; the site labels every one of them as ours.
+- **Tests** — 191 Foundry tests (`forge test`; 17 of them for the earlier SharePot.sol), the servers'
+  Node tests, and the end-to-end runs under *Run it*.
 
 Reused from our earlier SharePot (further down this page): the official-close module
-[`server/prices.mjs`](server/prices.mjs) (Yahoo + Nasdaq, the NYSE calendar), the EVM wallet layer and the alerting
-helpers.
+[`server/prices.mjs`](server/prices.mjs) (Yahoo and Nasdaq, the NYSE calendar; Alpaca's consolidated tape was added to
+it this season), the EVM wallet layer and the alerting helpers.
 
 ## Contracts (Base Sepolia, chain 84532)
 
-| Stock | Pool | Token |
+The live pools (version 3), each with its stock vault; every link opens the contract on Sourcify.
+
+| Stock | Pool | Stock vault | Token |
+|---|---|---|---|
+| NVDA | [`0xa5f0CF6aDCE0d99AE716C108F5df2BFEB85f4e45`](https://repo.sourcify.dev/84532/0xa5f0CF6aDCE0d99AE716C108F5df2BFEB85f4e45) | [`0x07714ef7701935749d5FD88795c619f7D35d2567`](https://repo.sourcify.dev/84532/0x07714ef7701935749d5FD88795c619f7D35d2567) | [`0xdFe9b139A9DA77Fe3de7Bc4656443c934b497915`](https://repo.sourcify.dev/84532/0xdFe9b139A9DA77Fe3de7Bc4656443c934b497915) (NVDAc, test token) |
+| TSLA | [`0xA75b457A5b12e4482a165a07594a146BdcB95Dc0`](https://repo.sourcify.dev/84532/0xA75b457A5b12e4482a165a07594a146BdcB95Dc0) | [`0x964Eb92e0eAf820Eb80BDF0775737035664cCBeb`](https://repo.sourcify.dev/84532/0x964Eb92e0eAf820Eb80BDF0775737035664cCBeb) | [`0x1cC48bc9193f92aF35B254f4e0DE3fECD68712D6`](https://repo.sourcify.dev/84532/0x1cC48bc9193f92aF35B254f4e0DE3fECD68712D6) (TSLAc, test token) |
+| META | [`0x7eB0828E562ae905973874935Cfb9F6abB387841`](https://repo.sourcify.dev/84532/0x7eB0828E562ae905973874935Cfb9F6abB387841) | [`0x3115115Ae899f8B5b33cD515336A2438a34ea2aF`](https://repo.sourcify.dev/84532/0x3115115Ae899f8B5b33cD515336A2438a34ea2aF) | [`0x1E5C148E8953839C5fCa7C28223978ea874049DD`](https://repo.sourcify.dev/84532/0x1E5C148E8953839C5fCa7C28223978ea874049DD) (METAc, test token) |
+
+The stable vault (one for all three pools): [`0x95b859d826C3aa65fCB43AC58841D961C5a65A92`](https://repo.sourcify.dev/84532/0x95b859d826C3aa65fCB43AC58841D961C5a65A92).
+The test USDC the vaults take: [`0xBa04Eee2fD9a255C261BCD344D7Fd0654C961807`](https://repo.sourcify.dev/84532/0xBa04Eee2fD9a255C261BCD344D7Fd0654C961807).
+
+Retired pools (exit only: nobody can enter; their holders withdraw as before, and their closes stay on the history page):
+
+| Stock | Version 1 (18 Nov – 4 Dec) | Version 2 (4 Dec) |
 |---|---|---|
-| NVDA | [`0x834412789E5D585f4835670909f64Aaf6dacAC5F`](https://repo.sourcify.dev/84532/0x834412789E5D585f4835670909f64Aaf6dacAC5F) | [`0xdFe9b139A9DA77Fe3de7Bc4656443c934b497915`](https://repo.sourcify.dev/84532/0xdFe9b139A9DA77Fe3de7Bc4656443c934b497915) (NVDAc, test token) |
-| TSLA | [`0x859fAcbA35D439Bce7701b176A85065bAE2eB287`](https://repo.sourcify.dev/84532/0x859fAcbA35D439Bce7701b176A85065bAE2eB287) | [`0x1cC48bc9193f92aF35B254f4e0DE3fECD68712D6`](https://repo.sourcify.dev/84532/0x1cC48bc9193f92aF35B254f4e0DE3fECD68712D6) (TSLAc, test token) |
-| META | [`0x326C7f39F768112851867C580d6dA89B99B49a40`](https://repo.sourcify.dev/84532/0x326C7f39F768112851867C580d6dA89B99B49a40) | [`0x1E5C148E8953839C5fCa7C28223978ea874049DD`](https://repo.sourcify.dev/84532/0x1E5C148E8953839C5fCa7C28223978ea874049DD) (METAc, test token) |
+| NVDA | [`0x834412789E5D585f4835670909f64Aaf6dacAC5F`](https://repo.sourcify.dev/84532/0x834412789E5D585f4835670909f64Aaf6dacAC5F) | [`0xFd98BAa2B8B3E13D4d35df774a9B76e6c6954A75`](https://repo.sourcify.dev/84532/0xFd98BAa2B8B3E13D4d35df774a9B76e6c6954A75) |
+| TSLA | [`0x859fAcbA35D439Bce7701b176A85065bAE2eB287`](https://repo.sourcify.dev/84532/0x859fAcbA35D439Bce7701b176A85065bAE2eB287) | [`0x203FB32eeE50cF6378703880d2F2AA3913765287`](https://repo.sourcify.dev/84532/0x203FB32eeE50cF6378703880d2F2AA3913765287) |
+| META | [`0x326C7f39F768112851867C580d6dA89B99B49a40`](https://repo.sourcify.dev/84532/0x326C7f39F768112851867C580d6dA89B99B49a40) | [`0xc4cCf2BD6F3D2eD56A0EAE75CE00dFA3382264f3`](https://repo.sourcify.dev/84532/0xc4cCf2BD6F3D2eD56A0EAE75CE00dFA3382264f3) |
 
 ## How a day works
 
-1. **Before the bell** (16:00 New York) you request an entry or an exit; it fills at that day's close. An entry can be
-   taken back until the bell (the 0.1 % entry fee is kept).
-2. **About 30 minutes after the bell** the operator proposes the close with the sha256 of its price evidence: Yahoo's
+1. **Until 20 minutes before the bell** (15:40 New York on a full day) you request an entry or an exit; it fills at
+   that day's close. An entry can be taken back until then (the 0.1 % entry fee is kept). The pool's listed vaults may
+   still request until the bell, so they act on the day's final queue.
+2. **About 30 minutes after the bell** the operator proposes the day's value — the last value moved by the stock's
+   total return (the close, plus any dividend going ex that day) — with the sha256 of its price evidence: Yahoo's
    final close, matched to the cent by Alpaca's consolidated-tape (SIP) daily close and, once Nasdaq has published it,
    by Nasdaq's official close; the day's dividend (an amount added back on its ex-date, or none) must be confirmed by
-   two of Yahoo, Alpaca and Nasdaq; Chainlink's feed for the stock **on Base mainnet** must be within 1 %. Without
-   Alpaca the close waits for Nasdaq. The operator can never propose a move over 50 % in a day.
+   two of Yahoo, Alpaca and Nasdaq; Chainlink's feed for the stock **on Base mainnet**, times the issuer's multiplier
+   read from the real token there, must be within 1 %. Without Alpaca the close waits for Nasdaq. The operator can
+   never propose a move over 50 % in a day.
 3. **For 6 hours** the close can be disputed: an independent host recomputes it on every run and rejects it on-chain if
    it differs, or if a source published later contradicts it.
 4. **Settlement**: the matched part of each side moves by its tier's multiple of the stock's move; the crowded side pays
    funding to the thin side. A tier can lose at most what it holds; it never goes negative.
+
+## Who is on the other side
+
+Holders who want the opposite exposure: Long 2x on one side, Hedge, Short 1x and Short 2x on the other. Only the
+matched part moves (the smaller side's exposure); the rest of the crowded side simply holds the stock token that day,
+and the entry preview shows how much of yours would be matched before you sign. When one side runs well ahead, the
+vaults can step in: a stock vault enters its pool's Long 2x when shorts are crowded, the stable vault buys the stock
+and enters Hedge when longs are crowded, and they earn the funding the crowded side pays. They follow their keeper's
+plan (`server/evm-vault/`, shown on the site before each close), fill only part of a gap, sized for that funding and
+within their own limits (their size, a daily turnover cap); on this testnet the money in them is the platform's so
+far, labelled as such on the site, like the demo bots.
 
 ## Read the pool from your own code
 
@@ -60,16 +112,17 @@ the Hedge tier, or a bot can read them directly. Tiers: `0` Long 2x, `1` Hedge, 
 amounts have 8 decimals; leverage and funding are in basis points (`16732` = 1.6732x long, `-20000` = 2x short).
 
 ```bash
-POOL=0x834412789E5D585f4835670909f64Aaf6dacAC5F   # the NVDA pool
+POOL=0xa5f0CF6aDCE0d99AE716C108F5df2BFEB85f4e45   # the NVDA pool
 RPC=https://sepolia.base.org
-WALLET=0x96490AB6A9A20bc342D06157Fb25fb9C24d035c3   # one of our labelled demo bots, in the Hedge tier
+WALLET=0x96490AB6A9A20bc342D06157Fb25fb9C24d035c3   # one of our labelled demo bots, in the Hedge tier (Dec 6)
 
 SHARES=$(cast call $POOL "sharesOf(address,uint8)(uint256)" $WALLET 1 --rpc-url $RPC | awk '{print $1}')
 cast call $POOL "sharesToTokens(uint8,uint256)(uint256)" 1 $SHARES --rpc-url $RPC   # its NVDAc in the Hedge tier
 cast call $POOL "effectiveLeverageBps(uint8)(int256)" 0 --rpc-url $RPC              # Long 2x right now, matched part included
 cast call $POOL "fundingRateBps()(int256)" --rpc-url $RPC                           # > 0: longs pay shorts
 cast call $POOL "exposures()(uint256,uint256,uint256)" --rpc-url $RPC               # long, short, matched
-cast call $POOL "lastValue()(uint256)" --rpc-url $RPC                               # the last settled close, 8 decimals
+cast call $POOL "lastValue()(uint256)" --rpc-url $RPC                               # the last settled value, 8 decimals
+cast call $POOL "vaults()(address[])" --rpc-url $RPC                                # the vaults listed in this pool
 ```
 
 The same from a web app, with [viem](https://viem.sh) and the ABI in [`evm/abi/SharePotPerp.json`](evm/abi/SharePotPerp.json):
@@ -79,7 +132,7 @@ import { createPublicClient, http } from "viem";
 import { baseSepolia } from "viem/chains";
 import abi from "./evm/abi/SharePotPerp.json" with { type: "json" };
 const wallet = "0x96490AB6A9A20bc342D06157Fb25fb9C24d035c3";   // any address
-const pool = "0x834412789E5D585f4835670909f64Aaf6dacAC5F";
+const pool = "0xa5f0CF6aDCE0d99AE716C108F5df2BFEB85f4e45";
 const client = createPublicClient({ chain: baseSepolia, transport: http() });
 const shares = await client.readContract({ address: pool, abi, functionName: "sharesOf", args: [wallet, 1] });
 const tokens = await client.readContract({ address: pool, abi, functionName: "sharesToTokens", args: [1, shares] });
@@ -87,20 +140,34 @@ const tokens = await client.readContract({ address: pool, abi, functionName: "sh
 
 ## Run it
 
+Foundry and Node 22.
+
 ```bash
-# contracts: 53 tests
-cd evm && forge install foundry-rs/forge-std --no-git && forge test
-# the close job end to end on a local anvil chain (Foundry + Node 22; reads real closes from Yahoo, Nasdaq and Chainlink)
-bash scripts/perp-e2e.sh
+# contracts: 191 tests
+(cd evm && forge install foundry-rs/forge-std --no-git && forge test)
+# the servers' and the site's packages, once (viem …; the ledger check bundles a page module)
+(cd server && npm ci) && (cd web && npm ci)
+# offline, 5–10 minutes, nothing leaves the machine (69 checks): on a local anvil chain, a version 1 pool then retired,
+# the three version 3 pools, the test USDC and the vaults; the real daily job and its verifier on a fake fast calendar;
+# the vault keeper and its desk; the site and its API
+bash scripts/base-vault-e2e.sh
+# the /me ledger checked against a real pool on anvil (offline)
+bash scripts/perp-ledger-e2e.sh
 ```
+
+`scripts/perp-e2e.sh` replays the real NVDA and TSLA closes of 2–5 Nov 2026, read live; it needs a source that still
+confirms those days to the cent (an Alpaca paper data key in `ALPACA_ENV_FILE`; Nasdaq no longer serves them), and
+without one it stops at once and says so.
 
 ## Trust model, stated plainly
 
 The **operator** key schedules the trading days and proposes each close (never a move over 50 %). The **guardian** key,
 on another host, can only reject a proposal. The **admin** key can pause new requests, change the fee and funding rate
-within hard caps, and propose a close itself (the way out for a real day past 50 %); on a mainnet launch it would be a
-multisig with a timelock. The site does not let visitors in the United States transact. This is a testnet build: the
-tokens have no value.
+within hard caps (1 % each), set the user lead (up to an hour) and the list of vaults, change the treasury, raise the
+operator's daily move cap, replace or remove the guardian, propose a close itself (the way out for a real day past
+50 %) and settle a proposal at once. It can also set the dispute window to any length: `setDisputeWindow` has no
+lower or upper bound. On a mainnet launch the admin would be a multisig with a timelock. The site does not let
+visitors in the United States transact. This is a testnet build: the tokens have no value.
 
 ---
 
