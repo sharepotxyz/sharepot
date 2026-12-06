@@ -1,82 +1,124 @@
-# SharePot Perp — a perpetual pool for SPY on Solana
+# SharePot Perp — keep your SPY, lock its dollar value
 
-**Solana Perps and Prediction Markets hackathon · live on Solana devnet: <https://solana.sharepot.xyz>**
+**A daily-settled perpetual pool for SPY on Solana · Solana Perps and Prediction Markets hackathon · live on devnet:
+<https://solana.sharepot.xyz>**
 
-Put SPY in — as the xStocks token SPYx — and choose what it does: **lock its dollar value** (Hedge), go **up to 3x
-long**, or go **short**. Once a day, at the official close, the side that lost moves SPYx to the side that won, and the
-crowded side pays the thin side a small funding. Nobody borrows, so nobody is ever liquidated; everything goes in and
-comes out as SPYx itself.
+The Fed announces its decision on Wednesday, December 9. You hold SPY in your Solana wallet as SPYx, the xStocks
+token, and you don't want to sell it and buy it back later.
 
-Try it in two minutes, no wallet extension needed: open the site, pick *Test wallet (browser)*, get free test tokens
-on the Faucet page, then enter a tier (or connect a Solana wallet such as Phantom, Solflare or Backpack). Every close the pool settled on, with
-the sha256 of its price evidence, is on <https://solana.sharepot.xyz/history> — press *Check* and your browser
-re-hashes the evidence itself.
+In SharePot you put the SPYx in **Hedge** by 15:40 New York the day before: you keep the token, and from that close its
+dollar value is locked on the part someone takes the other side of. The same pool offers **up to 3x long** or a
+**short** with no margin account; once a day, at SPY's close, the side that lost moves SPYx to the side that won, and
+nobody is liquidated, because nobody borrows.
 
-## Who it is for
+Try it in two minutes, no wallet extension needed: pick *Test wallet (browser)*, get test tokens on the Faucet page and
+enter a tier (or connect Phantom, Solflare or Backpack). To see a whole cycle without waiting for a close, open
+[one of our demo bots](https://solana.sharepot.xyz/me?address=4Mxota9YUgSCADx7Wr4a5kksPTLrYYaqeyh2JiF6AqyR) (entry,
+settled closes, exit, withdrawal, each with its transaction) or the [daily closes](https://solana.sharepot.xyz/history),
+where *Check* re-hashes each day's price evidence in your browser.
 
-- **Someone holding SPY who is worried about the next few days and does not want to sell.** Put SPYx in *Hedge*: its
-  dollar value is locked while you keep the token, and while more people are long than hedged, the longs pay you
-  funding every day. It is the old "hold the stock, short the perp, earn funding" trade, in one deposit.
-- **Someone who wants 2x or 3x SPY without a margin account.** Like a leveraged ETF (SSO, UPRO), the multiple resets at
-  every close; unlike a perp exchange there is no liquidation price, no margin call, and an intraday wick does nothing.
-  The most you can lose is what you put in.
+## Who is on the other side
+
+When the longs are the crowd (people who want 2x or 3x SPY), the hedger is on the thin side: matched in full, and paid
+funding by the crowded side (0.1 % a day × the imbalance, on the matched part). When one side has been 20 % ahead for
+3 closes, a [vault](https://solana.sharepot.xyz/vault) fills the thin side: on devnet the stock vault entered Long 2x
+with 1.198 SPYx at the 4 December close, when shorts were crowded.
+
+On devnet today the shorts are the crowd: about 79 % of the short side, Hedge included, is matched at the next close,
+and it pays the funding (read 2026-12-06). The site shows your matched share before you enter.
+
+Seven wallets are our demo bots (six trade in the pool, one only uses the vaults), labelled as ours on the site and not
+counted as users; the two vaults and the platform's fee account hold positions too. Three other wallets have used it: two
+are test wallets of our own security review (both cancelled their entries), one entered 3 SPYx in Hedge and 1 in Long
+3x on 2 December.
+
+## Why not Phoenix or Hyperliquid
+
+They serve traders: Phoenix's [SPY perp](https://docs.phoenix.trade/phoenix/real-world-assets/market-specs.md) on
+Solana and trade[XYZ]'s [S&P 500 perp](https://press.spglobal.com/2026-03-18-S-P-Dow-Jones-Indices-Licenses-S-P-500-R-to-Trade-XYZ-for-Perpetual-Contracts-on-Hyperliquid)
+on Hyperliquid (since 2026-03-18) are traded on margin (on Phoenix: USDC, SOL or cbBTC) and liquidate. SharePot is for
+someone who already holds SPYx and wants to keep it: SPYx in, SPYx out, one settlement a day at the close, no
+liquidation.
+
+[SHIFT](https://shiftrwa.gitbook.io/shift_education/tokenized-stocks-trade.md)'s SPX3L / SPX3S on Jupiter are never
+liquidated either, but they are fixed 3x tokens that track daily-reset leveraged ETFs, with no Hedge that keeps your
+SPYx. (Read 2026-12-06.)
 
 ## Why on Solana
 
-- **SPY is here.** An index fund trades on-chain as SPYx on Solana (about $2.8M of Jupiter liquidity when we built
-  this). Our Base version had to use single stocks: the 358 Coinbase stock tokens on Base were all individual
-  companies when we checked (2026-11-16).
-- **The token's own rules are readable on-chain.** SPYx is a Token-2022 mint whose *Scaled UI Amount* multiplier
-  carries reinvested dividends; the pool values a day as *official close × that multiplier*, so a dividend is never a
-  fake move.
-- **A day settles in one cheap transaction** that touches five tier accounts, never the users' positions — anyone can
-  send it once the dispute window is over.
+- **SPY is here.** The index fund trades on-chain as SPYx: about 95,900 SPYx (≈ $70M at SPY's 4 December close), 1,157
+  accounts holding at least one, read from the mainnet mint on 2026-12-06. Our Base version had to use single stocks:
+  the 358 Coinbase stock tokens on Base were all individual companies when we checked (2026-11-16).
+- **The collateral and the payout are SPYx itself**, moved with Token-2022 `transfer_checked`; the program refuses to
+  open a pool on a mint with an active transfer hook.
+- **Programs compose.** The vaults are a second program that holds positions in the pool through CPI, signed by a PDA.
+  A day settles in one transaction that anyone can send after the dispute window, with the sha256 of its price
+  evidence on-chain.
 
 ## Built during the hackathon (Dec 1–8, 2026)
 
-All of the Solana pool was written after the hackathon opened: the first commit, `9efa152`, is from
-2026-12-01 15:43 UTC.
+The mechanism was first built in Solidity on Base Sepolia for another hackathon (first commit 2026-11-17, the
+[`base-perp`](https://github.com/sharepotxyz/sharepot/tree/base-perp) branch). The Solana programs are a rewrite in Rust
+made during this hackathon: the first commit, `9efa152`, is from 2026-12-01 15:43 UTC (4,532 of its 7,799 lines are the
+generated IDL).
 
-- **The program** — [`programs/sharepot-perp`](programs/sharepot-perp) (Anchor 1.2): five tiers including **Long 3x**
-  (new — the Base version stops at 2x), per-tier share accounting so a settlement never iterates over users, entries
-  and exits as requests filled at the close, gains and funding only on the matched part of each side, losses capped at
-  what a tier holds, every product through a 256-bit `mul_div`, Token-2022 `transfer_checked`, and a refusal to open a
-  pool on a mint with an active transfer hook. Tests: [`src/engine/tests.rs`](programs/sharepot-perp/src/engine/tests.rs)
-  (55, including a 200-seed solvency fuzz) and [`tests/sharepot-perp.ts`](tests/sharepot-perp.ts) on a local
-  validator. We broke the money logic on purpose 15 ways; the tests caught every one.
-- **The daily job and an independent verifier** — [`server/solana-perp/perp.mjs`](server/solana-perp/perp.mjs):
-  schedules NYSE sessions (half days included), proposes *close × SPYx multiplier* once Yahoo's final close and
-  Nasdaq's official close agree to the cent, settles after the dispute window. Its `verify` mode runs on a second host
-  with a reject-only *guardian* key. It also handles a closure the calendar did not know about (both sources must
-  agree the day never traded), alerts on a schedule that does not match the real sessions, stops itself if the RPC
-  hangs, and gives the admin a rescue for a day that could not be priced in time.
-- **The site** — <https://solana.sharepot.xyz> ([`web/src/sperp-*.ts`](web/src), [`server/solana-perp/site.mjs`](server/solana-perp/site.mjs)):
-  every position says what it actually is right now ("you chose Short 1x, 20 % matched, so you are 0.6x long"), with
-  the funding, the matched share, the move that would zero it and the close an order will use. A one-click devnet
-  faucet; our six demo bots are labelled as ours and not counted as users.
-- **An end-to-end run** — [`scripts/solana-perp-e2e.sh`](scripts/solana-perp-e2e.sh): a local validator, a fake
-  calendar, the real job, verifier, site and a browser wallet — entry, close, exit, withdrawal, a wrong close rejected
-  by the guardian, a day with no close rescued — 33 checks.
-- **A security review before launch** — white-box, reliability and black-box passes on this code. Fixed this week:
-  a closure that froze the next day ([`b9bcf77`](https://github.com/sharepotxyz/sharepot/commit/b9bcf77)), silent schedule faults and a job with no
-  deadline (same), the faucet open to cross-site requests and IPv6 rotation ([`edffeef`](https://github.com/sharepotxyz/sharepot/commit/edffeef),
-  `b9bcf77`), a wrong fee shown for a cancelled entry (`edffeef`), no tool for a day past its skip deadline
-  ([`64b21d5`](https://github.com/sharepotxyz/sharepot/commit/64b21d5)). What is still open is listed under *Trust model* below.
+- **12-01 · The pool program** — [`programs/sharepot-perp`](programs/sharepot-perp) (Anchor 1.2): five tiers including
+  **Long 3x** (Base stops at 2x), per-tier share accounting so a settlement never iterates over users, requests filled
+  at the close, gains and funding only on the matched part, losses capped at what a tier holds, every product through
+  a 256-bit `mul_div`. Tests: 62 native ones, mostly in [`src/engine/tests.rs`](programs/sharepot-perp/src/engine/tests.rs) (one a
+  200-seed solvency fuzz), and [`tests/sharepot-perp.ts`](tests/sharepot-perp.ts) on a local validator.
+- **12-01 · The daily job and an independent verifier** — [`server/solana-perp/perp.mjs`](server/solana-perp/perp.mjs):
+  schedules NYSE sessions (half days included), proposes each value with the sha256 of its evidence and settles after
+  the dispute window; its `verify` mode runs on a second host with a reject-only *guardian* key.
+- **12-01 · The site** — <https://solana.sharepot.xyz> ([`web/src/sperp-*.ts`](web/src),
+  [`server/solana-perp/site.mjs`](server/solana-perp/site.mjs)): every position says what it actually is right now
+  ("you chose Short 1x, 20 % matched, so you are 0.6x long"), a one-click devnet faucet, our demo bots labelled.
+- **12-02 · The vaults** — [`programs/sharepot-vault`](programs/sharepot-vault) (on devnet since 12-03), the keeper
+  [`server/solana-vault`](server/solana-vault) and the [vault page](https://solana.sharepot.xyz/vault). The stable
+  vault (USDC in, 0x SPY) fills the short side through Hedge when longs are crowded; the stock vault (USDC or SPYx in,
+  0.5x–1x SPY) fills the long side through Long 2x when shorts are crowded. Deposits and withdrawals are priced at the
+  close and withdrawals are paid in USDC; the keeper runs on a separate host as its own user, and the program lets it
+  move a vault's money only between the vault's own accounts and its one tier ([details](https://solana.sharepot.xyz/docs#vaults)).
+- **12-02 · A user deadline** 20 minutes before the bell; in those minutes only the vaults act, on the final queue.
+- **12-04 · Value by SPY's total return** (from the 4 December close; see *How a day works*), and **fees to the
+  platform**: the 0.1 % fee goes to the platform's fee account, and the vaults, listed in the pool, pay none.
+- **End-to-end runs** — [`scripts/solana-perp-e2e.sh`](scripts/solana-perp-e2e.sh) and
+  [`scripts/solana-vault-e2e.sh`](scripts/solana-vault-e2e.sh): a local validator, a fake fast calendar, the real job,
+  verifier, keeper, site and a browser wallet.
+- **Security reviews before each launch** — the pool (12-01), the vaults (12-02/03), then each change to prices and
+  fees: white-box, reliability and black-box passes. What they found, what was fixed and what is still open:
+  [SECURITY.md](SECURITY.md).
 
-**What existed before, and what it shares.** SharePot started in September 2026 as daily four-range pools on Solana
-devnet (documented on the [`main`](https://github.com/sharepotxyz/sharepot/tree/main) branch). The same perp-pool design first shipped on Base Sepolia on
-2026-11-18 as a Solidity contract for another hackathon ([`base-perp`](https://github.com/sharepotxyz/sharepot/tree/base-perp) branch). This week's
-Solana program is a new implementation in Rust; the job, verifier and site reuse that codebase's price pipeline
-(`server/prices.mjs`) and page layout (`web/src/perp-*.ts`) with a new Solana data layer.
+**Not part of this entry.** The repo also holds SharePot's earlier daily pools on Solana (September 2026, the
+[`main`](https://github.com/sharepotxyz/sharepot/tree/main) branch) and the Base version (`evm/`, `server/evm/`,
+`server/evm-vault/`, `scripts/base-*`), built for other hackathons. The Solana site reuses the Base site's price
+pipeline (`server/prices.mjs`, `server/total-return.mjs`) and page layout (`web/src/perp-*.ts`).
 
 ## On devnet
 
 | | Address |
 |---|---|
-| Program | [`HyjRRsY22B6WBYqUH44ztH2J77E7kMNQ4A24rYcVzQ7X`](https://explorer.solana.com/address/HyjRRsY22B6WBYqUH44ztH2J77E7kMNQ4A24rYcVzQ7X?cluster=devnet) |
+| Pool program | [`HyjRRsY22B6WBYqUH44ztH2J77E7kMNQ4A24rYcVzQ7X`](https://explorer.solana.com/address/HyjRRsY22B6WBYqUH44ztH2J77E7kMNQ4A24rYcVzQ7X?cluster=devnet) |
+| Vault program | [`6ijx8wEhvUx9DymkaWMe77DH9o4UjDpeQD2RWymL9MGd`](https://explorer.solana.com/address/6ijx8wEhvUx9DymkaWMe77DH9o4UjDpeQD2RWymL9MGd?cluster=devnet) |
 | SPY pool | [`7EfW9acZvE9NQWLYop2dcgdDLxp8um7QdRPXuTd9Vc7A`](https://explorer.solana.com/address/7EfW9acZvE9NQWLYop2dcgdDLxp8um7QdRPXuTd9Vc7A?cluster=devnet) |
+| Stable vault | [`BAC2YbXwYysPWTSA7uDpSiZ6VMwDKpQCvGY2tvyNRwTx`](https://explorer.solana.com/address/BAC2YbXwYysPWTSA7uDpSiZ6VMwDKpQCvGY2tvyNRwTx?cluster=devnet) |
+| Stock vault | [`ECz1peQ3P28yD5aPsmvbgTSP1nvkwFjtDMT48S2AEC3A`](https://explorer.solana.com/address/ECz1peQ3P28yD5aPsmvbgTSP1nvkwFjtDMT48S2AEC3A?cluster=devnet) |
+| Platform fee account | [`Ak3jhQYWcLa61EiuzhxLXTGBckF1Tdb1cTYiTW6pS9jN`](https://explorer.solana.com/address/Ak3jhQYWcLa61EiuzhxLXTGBckF1Tdb1cTYiTW6pS9jN?cluster=devnet) |
 | SPYx (test mint with the xStocks extension set) | [`DbY2ecsnpseWWtfCFeChGN88CruVqxx9mZ1s7NcySgFx`](https://explorer.solana.com/address/DbY2ecsnpseWWtfCFeChGN88CruVqxx9mZ1s7NcySgFx?cluster=devnet) |
-| Value priced from mainnet SPYx | [`XsoCS1TfEyfFhfvj8EtZ528L3CaKBDBRqRapnBbDF2W`](https://explorer.solana.com/address/XsoCS1TfEyfFhfvj8EtZ528L3CaKBDBRqRapnBbDF2W) |
+| SPYx on mainnet (reference) | [`XsoCS1TfEyfFhfvj8EtZ528L3CaKBDBRqRapnBbDF2W`](https://explorer.solana.com/address/XsoCS1TfEyfFhfvj8EtZ528L3CaKBDBRqRapnBbDF2W) |
+
+**Check the deployed programs.** `solana program dump <program id> out.so -u devnet && sha256sum out.so` (read
+2026-12-06):
+
+| Program | sha256 of the deployed bytes | Size |
+|---|---|---|
+| Pool `HyjRRs…` | `7f160cad09ed4e648a4e1d9bdb85eb23ac429e1565b84cd72b0bc60b122319b3` | 441,096 bytes |
+| Vault `6ijx8w…` | `7d286b14f59c647cad24c973f7f628709e7a17fb738cda08afd667c6adfacd9a` | 683,552 bytes |
+
+Rebuilding gives the same bytes: a fresh clone of this branch, built with anchor-cli 1.2.0 and solana-cli 4.2.2 (its
+cargo-build-sbf reports 4.1.0, platform-tools v1.54) by `anchor build -p sharepot_perp && anchor build -p
+sharepot_vault`, matched both hashes byte for byte (`sha256sum target/deploy/*.so`). We checked this on our own build
+machine on 2026-12-06, not on another one; the binaries hold no path from that machine.
 
 | Tier | What you hold, fully matched | In-pool multiple |
 |---|---|---|
@@ -91,35 +133,53 @@ holds SPYx; the site says so for every position.
 
 ## How a day works
 
-1. **Before the bell** (16:00 New York, 13:00 on half days) you request an entry or an exit; it fills at that day's
-   close. An entry can be taken back until the bell (the 0.1 % entry fee is kept).
-2. **After the bell** the job proposes *close × SPYx multiplier* with the sha256 of its evidence, once Yahoo and
-   Nasdaq agree to the cent (Nasdaq publishes after the after-hours session). The operator cannot move the value more
-   than 50 % from the last settled one.
+1. **Until 15:40 New York** (20 minutes before the bell; 12:40 on half days) you request an entry or an exit; it fills
+   at that day's close. An entry can be taken back until then (the 0.1 % fee is kept). In the last 20 minutes only the
+   vaults act.
+2. **About 7 hours after the bell** the job proposes the new value with the sha256 of its evidence: the last value
+   moved by SPY's total return that day, i.e. the official close plus any dividend going ex that day (Yahoo's
+   *adjusted close*). Yahoo and Alpaca must agree on the close to the cent, and two sources must agree on the dividend
+   or that there is none; Yahoo posts it only in its end-of-day update, and Nasdaq keeps no SPY dividend history, hence
+   the 7 hours. The operator cannot move the value more than 50 % in a day.
 3. **For 6 hours** the value can be disputed: a second host recomputes it and rejects it on-chain if it differs.
 4. **Settlement**: the matched part of each side moves by its tier's multiple of SPY's move; the crowded side pays the
    thin side funding of 0.1 % a day × (long − short) / (long + short), on the matched part only. A tier can lose at
    most what it holds; it never goes negative, and nobody owes anything.
 
+Until the 4 December close the value was the close × SPYx's multiplier. We dropped it because the issuer moves that
+multiplier on a dividend's payment date, weeks after the ex-date (SPYx's last change took effect on 2026-10-31, read
+from the mainnet mint), so the dividend showed up as a fake drop and a late jump.
+
 ## Run it
 
+Needs Rust, the Solana CLI (Agave 4.x), Anchor CLI 1.2.0 and Node 22. Every key the scripts use is a throwaway one for a
+local validator (see [`scripts/local-wallet.sh`](scripts/local-wallet.sh)).
+
 ```bash
-anchor build -p sharepot_perp
-bash scripts/test-perp-local.sh            # 55 engine tests, then a run on a fresh local validator (~4 min)
-node --test server/solana-perp/*.test.mjs  # the job, the site and the price rules (24 tests)
-bash scripts/solana-perp-e2e.sh            # end to end with a browser wallet on a local validator (~14 min, 33 checks)
+npm ci && (cd server && npm ci) && (cd web && npm ci)
+anchor build -p sharepot_perp && anchor build -p sharepot_vault   # a "Program ID mismatch" notice is expected: no keypair
+(cd server && node --test solana-perp/*.test.mjs solana-vault/*.test.mjs)   # the job, site, prices, keeper (95 tests)
+bash scripts/test-perp-local.sh     # 62 native tests, then the program on a fresh local validator
+bash scripts/test-vault-local.sh    # 77 vault + 62 perp native tests, then both programs on a local validator
+npm i --no-save puppeteer           # the end-to-end runs drive a browser wallet (puppeteer downloads a Chrome)
+bash scripts/solana-perp-e2e.sh     # end to end on a local validator (~15 min)
+bash scripts/solana-vault-e2e.sh    # the vaults end to end (~16 min)
 ```
 
 ## Trust model, stated plainly
 
 The **operator** key schedules the trading days, proposes each value (never a move over 50 %) and skips a day that
 never traded. The **guardian** key, on another host, can only reject a proposal. The **admin** key can pause new
-requests (an entry can still be taken back), change the fee and funding within hard caps, propose a value itself and settle at once (the way out for a
-stuck day), and is the program's upgrade authority. Our own review lists what has to change before any mainnet
-launch: the admin and the upgrade authority as separate multisigs with a timelock; the operator no longer able to
-append days that are not sessions or skip a real one after its close (today both are only detected and alerted);
-monitoring of the SPYx issuer's controls (pause, freeze, permanent delegate, a transfer hook it could switch on later),
-which apply to the pool's vault like to any holder. This is a devnet build: the tokens have no value.
+requests (an entry can still be taken back), change the fee and funding within hard caps, propose a value itself and
+settle at once (the way out for a stuck day), and is the programs' upgrade authority. The vault **keeper** can only move
+a vault's money between the vault's own accounts, its one tier and our test desk, within a price bound. Our own review
+lists what has to change before any mainnet launch: the admin and the upgrade authority as separate multisigs with a
+timelock; the operator no longer able to append days that are not sessions or skip a real one after its close (today
+both are only detected and alerted); monitoring of the SPYx issuer's controls (pause, freeze, permanent delegate, a
+transfer hook it could switch on later), which apply to the pool's vault like to any holder. This is a devnet build:
+the tokens have no value.
+
+The security reviews, what they found, what was fixed and what is still open: [SECURITY.md](SECURITY.md).
 
 Open-source components: Anchor, `@coral-xyz/anchor`, `@solana/web3.js`, `@solana/spl-token`, Wallet Standard, Vite
 (see `Cargo.toml` and `package.json`). No third-party program code.
