@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Tokyo root crontab, every 2 minutes: the SharePot vaults keeper on Solana devnet. This host holds other projects'
-# real-money keys, so the keeper does NOT run as root (audit 2026-12-02 fix review FR-5): it runs as the unprivileged
-# system user `vaultkeeper`, whose home /srv/vault-keeper holds everything it may touch — the reviewed app copy (app/,
+# Tokyo root crontab, every 2 minutes: the SharePot vaults keeper on Solana devnet. The keeper does NOT run as root
+# (audit 2026-12-02 fix review FR-5: the keeper user must not be able to read any other key on the host): it runs as the
+# unprivileged system user `vaultkeeper`, whose home (KEEPER_HOME) holds everything it may touch — the reviewed app copy (app/,
 # root-owned, read-only to it), its keys (keys/: the keeper's and the desk's and the devnet RPC URL, 600, its own; set
 # up by scripts/solana-vault-keeper-setup.sh), its data (data/) and its alert spool (spool/). It never gets root's ssh
 # key, the Telegram config, the faucet key or any access to /root. This wrapper, as root:
@@ -13,9 +13,13 @@
 #      (scripts/solana-vault-publish.py, which opens nothing through a link and passes no text through a shell);
 #   3. alerts itself (through the notifier) when it cannot run the keeper, its lock is stuck or the keeper left
 #      processes behind.
-# Installed by hand (deploy/solana-vault.md): this file and solana-vault-publish.py go to /root/stocklana/, the line of
+# Installed by hand (deploy/solana-vault.md): this file and solana-vault-publish.py go to the operator folder, the line of
 # deploy/crontab-solana-vault.txt to root's crontab. It logs to LOG itself (trimmed to its last 5 MB past 20 MB) and
-# prints no key and no RPC URL. The *_BIN / KEEPER_* / SITE_* / PUBLISH_* variables exist for its sandbox test only.
+# prints no key and no RPC URL. The *_BIN / KEEPER_* / SITE_* / PUBLISH_* / ROOT_* variables exist for its sandbox test only.
+# This host's paths are not in the repo: the keeper's home, its node runtime, the secrets folder and the site's ssh login
+# and key come from the operator's env file (root's own, outside the repo: deploy/ops-env.md); without them it refuses
+# (and alerts). Its log, lock, staging folder and notifier are in the operator folder (SHAREPOT_OPS_DIR; without the
+# file, the folder this wrapper is installed in).
 # Round 3 (fix review R3-2/3/4/5/7): the keeper's process gets nothing of root's — not the lock's fd, not root's
 # environment (env -i wraps the whole command, `timeout` included) — runs in its own cgroup scope with memory, task and
 # CPU limits (systemd-run; prlimit when there is no systemd), and anything of the keeper user still alive after the
@@ -23,17 +27,24 @@
 # here, as root, with the faucet key the keeper user no longer holds (server/solana-vault/desk-restock.mjs).
 set -uo pipefail
 NET=devnet CHAIN=solana-devnet
-U=${KEEPER_USER:-vaultkeeper} H=${KEEPER_HOME:-/srv/vault-keeper}
-NODE=${KEEPER_NODE:-/opt/node22/bin/node}
-LOG=${KEEPER_LOG:-/root/stocklana/logs/vault-keeper-solana-devnet.log}
-LOCK=${KEEPER_LOCK:-/root/stocklana/locks/vault-keeper-solana-devnet.lock}
-OUT=${PUBLISH_DIR:-/root/stocklana/vault-publish}
-PUB=${PUBLISH_PY:-$(dirname "$(readlink -f "$0")")/solana-vault-publish.py}
+OPS_ENV=${SHAREPOT_OPS_ENV:-/etc/sharepot/ops.env} OPS_ENV_BAD=
+if [ -e "$OPS_ENV" ]; then
+  if [ -f "$OPS_ENV" ] && [ -O "$OPS_ENV" ] && [ -z "$(find "$OPS_ENV" -maxdepth 0 -perm /022 2>/dev/null)" ]; then . "$OPS_ENV"
+  else OPS_ENV_BAD="$OPS_ENV is not a file of root's own that only root can write: not read"; fi
+fi
+HERE=$(dirname "$(readlink -f "$0")"); OPS=${SHAREPOT_OPS_DIR:-$HERE}
+U=${KEEPER_USER:-vaultkeeper} H=${KEEPER_HOME:-${SHAREPOT_SOLANA_KEEPER_HOME:-}}
+NODE=${KEEPER_NODE:-${SHAREPOT_KEEPER_NODE_DIR:+$SHAREPOT_KEEPER_NODE_DIR/bin/node}}
+LOG=${KEEPER_LOG:-$OPS/logs/vault-keeper-solana-devnet.log}
+LOCK=${KEEPER_LOCK:-$OPS/locks/vault-keeper-solana-devnet.lock}
+OUT=${PUBLISH_DIR:-$OPS/vault-publish}
+PUB=${PUBLISH_PY:-$HERE/solana-vault-publish.py}
 RUNUSER=${RUNUSER_BIN:-/usr/sbin/runuser} SYSRUN=${SYSTEMD_RUN_BIN:-/usr/bin/systemd-run} PKILL=${PKILL_BIN:-/usr/bin/pkill}
-NOTIFY=${NOTIFY_BIN:-/root/stocklana/tg-notify.sh}
-SITE=${SITE_HOST:-sharepot@207.180.222.242} SITE_KEY=${SITE_KEY:-/root/.ssh/sharepot_ops} SITE_DIR=${SITE_DIR:-data}
+NOTIFY=${NOTIFY_BIN:-$OPS/tg-notify.sh}
+SITE=${SITE_HOST:-${SHAREPOT_SITE_HOST:-}} SITE_KEY=${SITE_KEY:-${SHAREPOT_SITE_KEY:-}} SITE_DIR=${SITE_DIR:-data}
 SCP=${SCP_BIN:-scp} SSH=${SSH_BIN:-ssh}
-D=${ROOT_SECRETS:-/root/stocklana/secrets/devnet} ROOT_RPC=${ROOT_RPC_FILE:-/root/stocklana/secrets/devnet-rpc}
+SEC=${SHAREPOT_SECRETS_DIR:-}
+D=${ROOT_SECRETS:-${SEC:+$SEC/devnet}} ROOT_RPC=${ROOT_RPC_FILE:-${SEC:+$SEC/devnet-rpc}}
 mkdir -p "$(dirname "$LOG")" "$(dirname "$LOCK")"
 exec >>"$LOG" 2>&1
 if [ "$(stat -c %s "$LOG" 2>/dev/null || echo 0)" -gt 20000000 ]; then tail -c 5000000 "$LOG" > "$LOG.tmp" && mv -f "$LOG.tmp" "$LOG"; exec >>"$LOG" 2>&1; fi
@@ -49,7 +60,11 @@ if ! flock -n 9; then
 fi
 date +%s > "$LOCK.started"
 # the wrapper's own trouble goes straight to the notifier (throttled there per key)
-refuse() { say "$1; not running"; alert "the keeper cannot run" "$1 (the root cron wrapper on Tokyo refused to start it; see /root/stocklana/logs/vault-keeper-$CHAIN.log)" refuse; exit 2; }
+refuse() { say "$1; not running"; alert "the keeper cannot run" "$1 (the root cron wrapper on Tokyo refused to start it; see $LOG)" refuse; exit 2; }
+[ -z "$OPS_ENV_BAD" ] || refuse "$OPS_ENV_BAD"
+need() { [ -n "$2" ] || refuse "$1 is not set (this host's paths come from $OPS_ENV: deploy/ops-env.md)"; }
+need SHAREPOT_SOLANA_KEEPER_HOME "$H"; need SHAREPOT_KEEPER_NODE_DIR "$NODE"; need SHAREPOT_SITE_HOST "$SITE"; need SHAREPOT_SITE_KEY "$SITE_KEY"
+need SHAREPOT_SECRETS_DIR "$D"; need SHAREPOT_SECRETS_DIR "$ROOT_RPC"
 id -u "$U" >/dev/null 2>&1 || refuse "no user $U (run scripts/solana-vault-keeper-setup.sh)"
 [ -x "$NODE" ] || refuse "no node runtime at $NODE (run scripts/solana-vault-keeper-setup.sh)"
 [ -f "$H/app/server/solana-vault/keeper.mjs" ] && [ -f "$H/app/idl/sharepot_vault.json" ] && [ -f "$H/app/server/solana-perps.json" ] || refuse "no keeper code in $H/app (deploy-solana-perp.sh copies the reviewed code there)"

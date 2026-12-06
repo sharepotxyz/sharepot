@@ -8,6 +8,7 @@
 // Metric tag = "<SYMBOL>.close:<YYYY-MM-DD>" (the New York session being predicted); thresholds are in ppm.
 import fs from "node:fs";
 import path from "node:path";
+import os from "node:os";
 import { createHash } from "node:crypto";
 import anchor from "@coral-xyz/anchor";
 import { Connection, Keypair, PublicKey } from "@solana/web3.js";
@@ -51,7 +52,7 @@ const { AnchorProvider, Program, BN, Wallet } = anchor;
 const CLUSTER = process.env.CLUSTER ?? "devnet";
 const RPC = process.env.CLUSTER_RPC ?? "http://127.0.0.1:8899";
 const DATA = process.env.DATA_DIR ?? path.join(process.cwd(), "data");
-const SECRETS = process.env.SHAREPOT_SECRETS ?? path.join("/root/stocklana/secrets", CLUSTER);
+const SECRETS = process.env.SHAREPOT_SECRETS ?? path.join(os.homedir(), "secrets", CLUSTER);   // the VPS: ~/secrets/<cluster>
 const DRY = process.env.DRY_RUN === "1";
 const ONLY = (process.env.STEPS ?? "propose,finalize,settle").split(",");
 const loadKp = (f) => Keypair.fromSecretKey(Uint8Array.from(JSON.parse(fs.readFileSync(f, "utf8"))));

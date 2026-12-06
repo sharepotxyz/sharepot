@@ -19,7 +19,7 @@ ssh key to the web server or the Telegram config (audit 2026-12-02 fix review FR
 
 Nothing here prints a key or the RPC URL. Exit 0 always (a publishing problem alerts; it never fails the cron run).
 Usage: python3 -I solana-vault-publish.py --home H --net devnet --out DIR --config FILE --site user@host --key FILE
-       [--site-dir data] [--scp scp] [--ssh ssh] [--notify /root/stocklana/tg-notify.sh] [--timeout 10]
+       --notify FILE [--site-dir data] [--scp scp] [--ssh ssh] [--timeout 10]   (--notify: the host's notifier)
 
 The Base keeper (scripts/base-vault-keeper-cron.sh, server/evm-vault; its own user and home) is published by the same
 code with `--kind evm --net base-sepolia --chain base-sepolia --config <app>/server/evm/chains.json`:
@@ -161,14 +161,14 @@ def main():
     ap.add_argument("--site-dir", default="data")
     ap.add_argument("--scp", default="scp")
     ap.add_argument("--ssh", default="ssh")
-    ap.add_argument("--notify", default="/root/stocklana/tg-notify.sh")
+    ap.add_argument("--notify", default="")   # the host's notifier (the wrappers pass it); none: bad arguments
     ap.add_argument("--timeout", type=int, default=10)
     ap.add_argument("--kind", default="solana", choices=["solana", "evm"])
     ap.add_argument("--chain", default=None)
     ap.add_argument("--spool", default="alerts.jsonl")
     a = ap.parse_args()
     if not re.fullmatch(r"[a-z][a-z0-9-]*", a.net) or not re.fullmatch(r"[a-z_][a-z0-9_-]*@[A-Za-z0-9.-]+", a.site) or not re.fullmatch(r"[A-Za-z0-9._/-]+", a.site_dir) or ".." in a.site_dir.split("/") \
-            or not re.fullmatch(r"alerts[a-z0-9-]*\.jsonl", a.spool) or (a.chain is not None and not re.fullmatch(r"[a-z][a-z0-9-]*", a.chain)):
+            or not re.fullmatch(r"alerts[a-z0-9-]*\.jsonl", a.spool) or (a.chain is not None and not re.fullmatch(r"[a-z][a-z0-9-]*", a.chain)) or not a.notify:
         log("bad arguments")
         return 0
     chain = a.chain or f"solana-{a.net}"

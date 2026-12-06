@@ -17,7 +17,6 @@
   "foot": "為 Solana 黑客松做的 devnet 版本：代幣沒有價值，也不是投資建議。",
   "foot.base": "Base 上的 SharePot Perp",
   "foot.issuer": "<b>發行商權限。</b>發行商可以暫停或凍結代幣，包括這個池子。不開放給美國人士。",
-  "nav.chainsTitle": "其他鏈上的 SharePot：Base 上的永續池、Robinhood Chain 上的每日四格池",
   "h.waitingNote": "已經收盤；等 Yahoo 收盤價確定、第二個來源跟它一致到分，而且兩個來源對當天的配息（或沒有配息）一致，代幣價值就會上鏈（通常是收盤後大約 7 小時）。",
   "h.nasdaqNone": "Nasdaq 還沒公布：Alpaca 的收盤價跟 Yahoo 一致到分（兩者都在證據檔裡）",
   "loading": "正在從 Solana 讀取池子…",

@@ -26,7 +26,7 @@
 // goes ex on a skipped day the move spans (the held Telegram names it).
 // A day that cannot be priced must be skipped before the next day's cutoff (the contract refuses later); past that,
 // `PERP_SYMBOL=SPY PERP_ADMIN_KEY_FILE=<admin key> perp.mjs admin-rescue <day>` (by hand, Tokyo: the wrapper
-// /root/stocklana/solana-perp-admin-propose.sh rescue SPY <day>) carries the last settled value over and settles at once;
+// solana-perp-admin-propose.sh rescue SPY <day>) carries the last settled value over and settles at once;
 // the next day's move then starts from that day's close (that day's own move is not caught up, as on Base).
 // `perp.mjs status` prints each pool's state.
 // Both the job and `verify` also check the whole on-chain schedule ahead (every unsettled day's cutoff must be its
@@ -110,7 +110,7 @@ function failStreak(pool, dataRoot, mode, err) {
   if (!st?.since) st = { since: now };
   st.last = noUrl(err);
   writeAtomic(f, JSON.stringify(st));
-  if (now - st.since >= FAIL_ALERT_SECS) notify(`${title(pool)}: ${mode} failing for ${Math.round((now - st.since) / 60)} min`, `${st.last}\n(看 log:VPS ~/logs/perp-${CHAIN_KEY}.log 或東京 /root/stocklana/logs/verify-cron-solana-perp.log)`, `perp-failing-${mode}-${pool.label}`, 360);
+  if (now - st.since >= FAIL_ALERT_SECS) notify(`${title(pool)}: ${mode} failing for ${Math.round((now - st.since) / 60)} min`, `${st.last}\n(看 log:VPS ~/logs/perp-${CHAIN_KEY}.log 或東京 logs/verify-cron-solana-perp.log)`, `perp-failing-${mode}-${pool.label}`, 360);
 }
 
 // ---------------------------------------------------------------- the schedule
@@ -426,7 +426,7 @@ export function armDeadline(mode, secs = RUN_DEADLINE_SECS) {
     log(null, `FAILED: ${mode} still running after its ${secs} s deadline (PERP_RUN_DEADLINE_SECS) — stopping; the next tick starts over from the chain`);
     try {
       notify(`Perp ${CHAIN_KEY}: ${mode} stopped at its ${secs >= 120 ? `${Math.round(secs / 60)} min` : `${secs} s`} deadline`,
-        `A ${mode} run was still going after ${secs} s and stopped itself (exit 3); cron starts the next one. Usually the RPC is not answering (a send waits for its confirmation). Each run that hits the deadline logs it; this alert repeats every 6 h at most.\n(看 log:VPS ~/logs/perp-${CHAIN_KEY}.log 或東京 /root/stocklana/logs/verify-cron-solana-perp.log)`,
+        `A ${mode} run was still going after ${secs} s and stopped itself (exit 3); cron starts the next one. Usually the RPC is not answering (a send waits for its confirmation). Each run that hits the deadline logs it; this alert repeats every 6 h at most.\n(看 log:VPS ~/logs/perp-${CHAIN_KEY}.log 或東京 logs/verify-cron-solana-perp.log)`,
         `perp-deadline-${CHAIN_KEY}-${mode}`, 360);
       await notifyFlush();
     } finally { process.exit(3); }

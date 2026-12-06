@@ -1,10 +1,22 @@
+import fs from "node:fs";
+
 // The Base vault keeper's settings, read from its environment and checked before anything runs — the same rule as the
 // Solana keeper's (server/solana-vault/config.mjs, audit 2026-12-02 reliability 清單外-6): every value a plain number
 // inside its range, every `VAULT_*` / `DESK_*` name one somebody reads (a misspelt name would leave the default in force
-// without a word), and the alerts' network the keeper's own chain. Pure: no chain, no keys; keeper.mjs turns the errors
+// without a word), and the alerts' network the keeper's own chain. No chain, no keys; keeper.mjs turns the errors
 // into a log line, an alert and exit 1. The thresholds have the Solana keeper's names and defaults (one set of rules,
 // server/evm/VAULT-INTERFACE.md); what differs is the chain's: key files hold hex keys, the keeper pays fees in ETH,
 // desk trades carry the keeper's EIP-712 authorization with a short deadline (VAULT_AUTH_SECS).
+//
+// A network's own values (2026-12-06): network-settings.json, keyed by EVM_CHAIN, sits between the defaults and the
+// environment (environment > the network's file > default). On Tokyo the keeper runs under `env -i` with only its paths
+// (scripts/base-vault-keeper-cron.sh), so the file — in the reviewed app copy deploy-base.sh puts in
+// the keeper user's home (app/), root-owned, read-only to the keeper user — is how a network's thresholds reach it: Base
+// Sepolia fills the thin side sooner than the defaults (which stay the mainnet's). Only thresholds and limits may be
+// there: never a key file or the push target (the host's). A name or value it may not have stops the keeper like a bad
+// environment variable. The file is read by readNetworkSettings (fs only: no chain, no keys); parseConfig stays pure.
+export const NETWORK_FILE = new URL("./network-settings.json", import.meta.url).pathname;
+const HOST_ONLY = new Set(["VAULT_KEEPER_KEY_FILE", "VAULT_DESK_KEY_FILE", "VAULT_PUSH_HOST", "VAULT_PUSH_KEY", "VAULT_PUSH_DIR"]);
 export const KEEPER_SETTINGS = Object.freeze({
   // name: [default, kind, min, max] — kind "int" (digits only), "num" (a plain decimal), "str", "file" (a path)
   VAULT_KEEPER_KEY_FILE: [null, "file"], VAULT_DESK_KEY_FILE: [null, "file"],
@@ -36,21 +48,47 @@ const OTHERS = new Set(["VAULT_P", "VAULT_KEEPER_STALE_SECS", "VAULT_EVENTS_MAX"
 
 const camel = (k) => k.replace(/^(VAULT|DESK)_/, (m, p) => (p === "DESK" ? "desk_" : "")).toLowerCase().replace(/_([a-z])/g, (m, c) => c.toUpperCase());
 
+/**
+ * The network's own values from network-settings.json (`file`; EVM_VAULT_SETTINGS names another one, for the tests):
+ * { values: { NAME: value }, source: "network-settings.json base-sepolia" | null, errors }. No file, or no entry for
+ * `chain`: no values (the defaults stand). A file that is not JSON, or an entry that is not an object of names, is an
+ * error (the keeper does not run on half its settings).
+ */
+export function readNetworkSettings(chain, file = process.env.EVM_VAULT_SETTINGS || NETWORK_FILE) {
+  const name = String(file).split("/").pop();
+  let text;
+  try { text = fs.readFileSync(file, "utf8"); } catch (e) { return { values: {}, source: null, errors: e?.code === "ENOENT" ? [] : [`${name} cannot be read (${e?.code ?? e?.message})`] }; }
+  let all;
+  try { all = JSON.parse(text); } catch { return { values: {}, source: null, errors: [`${name} is not JSON`] }; }
+  const v = all?.[chain];
+  if (v == null) return { values: {}, source: null, errors: [] };
+  if (typeof v !== "object" || Array.isArray(v)) return { values: {}, source: null, errors: [`${name} ${chain} is not an object of settings`] };
+  return { values: v, source: `${name} ${chain}`, errors: [] };
+}
+
 /** { cfg, errors }: cfg has every setting under its camel-case name (vaultKeeperKeyFile → keeperKeyFile …) plus the
- *  strategy's own field names (enterBps … as BigInt); errors lists each problem in plain words. */
-export function parseConfig(env = process.env) {
-  const errors = [], raw = {};
+ *  strategy's own field names (enterBps … as BigInt); errors lists each problem in plain words. `net` =
+ *  readNetworkSettings(…): its values stand where the environment sets nothing. cfg.fromNetwork lists the names they
+ *  set (cfg.networkSource says from where). */
+export function parseConfig(env = process.env, net = null) {
+  const errors = [...(net?.errors ?? [])], raw = {}, fromNetwork = [];
+  const nv = net?.values ?? {}, src = net?.source ?? "network-settings.json";
+  for (const name of Object.keys(nv)) {
+    if (!(name in KEEPER_SETTINGS)) errors.push(`${name} in ${src} is not a setting anyone reads (a typo?)`);
+    else if (HOST_ONLY.has(name)) errors.push(`${name} in ${src}: key files and the push target are the host's, never the network file's`);
+  }
   for (const [name, [dflt, kind, min, max]] of Object.entries(KEEPER_SETTINGS)) {
-    const s = env[name];
+    let s = env[name], label = name;
+    if ((s == null || s === "") && nv[name] != null && !HOST_ONLY.has(name)) { s = typeof nv[name] === "number" || typeof nv[name] === "string" ? String(nv[name]) : JSON.stringify(nv[name]); label = `${name} (${src})`; fromNetwork.push(name); }
     if (s == null || s === "") { raw[name] = dflt; continue; }
     if (kind === "int" || kind === "num") {
       const ok = kind === "int" ? /^\d+$/.test(s) : /^\d+(\.\d+)?$/.test(s);
       const n = Number(s);
-      if (!ok || !Number.isFinite(n)) { errors.push(`${name}=${JSON.stringify(s).slice(0, 40)} is not ${kind === "int" ? "a whole number" : "a number"}`); continue; }
-      if (n < min || n > max) { errors.push(`${name}=${s} is outside ${min}..${max}`); continue; }
+      if (!ok || !Number.isFinite(n)) { errors.push(`${label}=${JSON.stringify(s).slice(0, 40)} is not ${kind === "int" ? "a whole number" : "a number"}`); continue; }
+      if (n < min || n > max) { errors.push(`${label}=${s} is outside ${min}..${max}`); continue; }
       raw[name] = n;
     } else if (kind === "str") {
-      if (!/^[A-Za-z0-9@._/:-]+$/.test(s)) { errors.push(`${name} has characters it may not have`); continue; }
+      if (!/^[A-Za-z0-9@._/:-]+$/.test(s)) { errors.push(`${label} has characters it may not have`); continue; }
       raw[name] = s;
     } else raw[name] = s;
   }
@@ -58,6 +96,8 @@ export function parseConfig(env = process.env) {
     if (!/^(VAULT|DESK)_/.test(name) || name in KEEPER_SETTINGS || OTHERS.has(name)) continue;
     errors.push(`${name} is not a setting anyone reads (a typo?); known: ${Object.keys(KEEPER_SETTINGS).filter((k) => k.slice(0, 6) === name.slice(0, 6)).join(", ")}`);
   }
+  // the two thresholds together (the blind review of proposal 3, trap 2): an entry threshold lowered alone, to the exit's
+  // or below, would stop every run here — lower VAULT_EXIT_BPS with it (and keep a gap between them: no flapping)
   if (raw.VAULT_EXIT_BPS != null && raw.VAULT_ENTER_BPS != null && raw.VAULT_EXIT_BPS >= raw.VAULT_ENTER_BPS) errors.push(`VAULT_EXIT_BPS (${raw.VAULT_EXIT_BPS}) must be below VAULT_ENTER_BPS (${raw.VAULT_ENTER_BPS})`);
   if (raw.VAULT_PUSH_HOST != null) {
     if (!/^[a-z_][a-z0-9_-]*@[A-Za-z0-9.-]+$/.test(raw.VAULT_PUSH_HOST)) errors.push("VAULT_PUSH_HOST must be user@host");
@@ -69,6 +109,7 @@ export function parseConfig(env = process.env) {
   const chain = env.EVM_CHAIN ?? "base-sepolia";
   if (env.CLUSTER !== chain) errors.push(`CLUSTER=${env.CLUSTER ?? "(unset)"} but EVM_CHAIN=${chain}: the alerts would be labelled and throttled as the wrong network (set CLUSTER=${chain})`);
   const cfg = Object.fromEntries(Object.entries(raw).map(([k, v]) => [camel(k), v]));
+  Object.assign(cfg, { fromNetwork, networkSource: fromNetwork.length ? src : null });
   // the strategy's names and units (../solana-vault/strategy.mjs DEFAULTS)
   if (!errors.length) {
     Object.assign(cfg, { enterBps: BigInt(raw.VAULT_ENTER_BPS), exitBps: BigInt(raw.VAULT_EXIT_BPS), streakCloses: raw.VAULT_STREAK, topUpBps: BigInt(raw.VAULT_TOPUP_BPS),

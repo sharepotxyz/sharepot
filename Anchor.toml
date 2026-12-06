@@ -20,6 +20,8 @@ url = "https://api.apr.dev"
 
 [provider]
 cluster = "localnet"
+# the localnet admin key is in the operator's secrets folder (deploy/ops-env.md): scripts/test-local.sh and the other
+# local scripts pass it as ANCHOR_WALLET; for `anchor test`, add --provider.wallet <that file>
 wallet = "~/.config/solana/id.json"
 
 [scripts]

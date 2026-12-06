@@ -2,7 +2,9 @@
 
 Branch `alpaca-prices`. Nothing here is deployed by the branch itself: the lead runs these steps, in this order.
 No command below prints a key. The key is only ever named by path, copied through stdin, and checked by name and
-length.
+length. Host-specific values are placeholders, defined in the operator's environment, not in this repo
+(deploy/ops-env.md): `$VPS` (the site host's ssh login), `$SSH_KEY` (root's ssh key for it), `$SECRETS` (the secrets
+folder on Tokyo), `$OPS` (the operator folder on Tokyo), `$KEEPER_HOME` (the vault keeper user's home).
 
 ## What changes
 
@@ -73,17 +75,18 @@ dividend; the verifier then recomputed 151.96942373 and rejected (02:43Z); the j
 ## Where the key lives
 
 The owner's Alpaca **paper** account, market data only (live endpoints refuse it):
-`/root/stocklana/secrets/alpaca-data.env` on Tokyo, 600, two lines `ALPACA_KEY_ID=` and `ALPACA_SECRET_KEY=`.
+`$SECRETS/alpaca-data.env` on Tokyo, 600, two lines `ALPACA_KEY_ID=` and `ALPACA_SECRET_KEY=`.
 
 | Who reads it | Path (`ALPACA_ENV_FILE`) | How it gets there |
 |---|---|---|
-| Base perp job (VPS, user `sharepot`) | `/home/sharepot/secrets/alpaca-data.env` (600) | step 1 |
+| Base perp job (VPS, user `sharepot`) | `$S/secrets/alpaca-data.env` in the site user's home (600; `$S` as in its crontab) | step 1 |
 | Solana perp job (VPS, user `sharepot`) | same file | step 1 |
-| Tokyo verifiers (root): `verify-cron-perp.sh`, `verify-cron-solana-perp.sh`; admin wrappers `perp-admin-propose.sh`, `solana-perp-admin-propose.sh` | `/root/stocklana/secrets/alpaca-data.env` (the original) | step 3 |
-| Vault keeper (Tokyo, user `vaultkeeper`, empty environment) | `/srv/vault-keeper/keys/alpaca-data.env` (vaultkeeper 600) | step 4 (setup script) |
+| Tokyo verifiers (root): `verify-cron-perp.sh`, `verify-cron-solana-perp.sh`; admin wrappers `perp-admin-propose.sh`, `solana-perp-admin-propose.sh` | `$SECRETS/alpaca-data.env` (the original) | step 3 |
+| Vault keeper (Tokyo, user `vaultkeeper`, empty environment) | `$KEEPER_HOME/keys/alpaca-data.env` (vaultkeeper 600) | step 4 (setup script) |
 
-**Never** `/root/panel/.env`: that is another project's LIVE trading key. Do not copy it, do not point
-`ALPACA_ENV_FILE` at it.
+**Only this file**: never point `ALPACA_ENV_FILE` at any other key file and never copy another one (a live trading key
+id is refused anyway, above). The keeper users must not be able to read any other key on the host (the setup
+scripts' deny list, deploy/ops-env.md).
 
 ## Steps, in order
 
@@ -96,16 +99,16 @@ Paste the code blocks as they are: the heredoc terminators must start their line
 ### 0. Check the source file (names and lengths only)
 
 ```bash
-python3 -I -c "import sys;[print(l.split('=',1)[0],len(l.split('=',1)[1].strip())) for l in open(sys.argv[1]) if '=' in l]" /root/stocklana/secrets/alpaca-data.env
+python3 -I -c "import sys;[print(l.split('=',1)[0],len(l.split('=',1)[1].strip())) for l in open(sys.argv[1]) if '=' in l]" "$SECRETS/alpaca-data.env"
 # expect: ALPACA_KEY_ID 26 / ALPACA_SECRET_KEY 44
 ```
 
 ### 1. VPS: copy the key (through stdin, never on a command line) and check it arrived whole
 
 ```bash
-ssh -i /root/.ssh/sharepot_ops sharepot@207.180.222.242 'umask 077; mkdir -p ~/secrets && cat > ~/secrets/alpaca-data.env && chmod 600 ~/secrets/alpaca-data.env' < /root/stocklana/secrets/alpaca-data.env
-sha256sum < /root/stocklana/secrets/alpaca-data.env | cut -c1-8
-ssh -i /root/.ssh/sharepot_ops sharepot@207.180.222.242 'sha256sum < ~/secrets/alpaca-data.env | cut -c1-8; stat -c "%a %U" ~/secrets/alpaca-data.env'
+ssh -i "$SSH_KEY" "$VPS" 'umask 077; mkdir -p ~/secrets && cat > ~/secrets/alpaca-data.env && chmod 600 ~/secrets/alpaca-data.env' < "$SECRETS/alpaca-data.env"
+sha256sum < "$SECRETS/alpaca-data.env" | cut -c1-8
+ssh -i "$SSH_KEY" "$VPS" 'sha256sum < ~/secrets/alpaca-data.env | cut -c1-8; stat -c "%a %U" ~/secrets/alpaca-data.env'
 # the two 8-character fingerprints must be equal; "600 sharepot"
 ```
 
@@ -117,7 +120,7 @@ intact and they never add a second line. deploy/crontab-perp.txt and deploy/cron
 they should read afterwards.
 
 ```bash
-ssh -i /root/.ssh/sharepot_ops sharepot@207.180.222.242 'bash -s' <<'REMOTE'
+ssh -i "$SSH_KEY" "$VPS" 'bash -s' <<'REMOTE'
 set -euo pipefail
 command -v python3 >/dev/null
 crontab -l > ~/crontab.bak.alpaca-$(date +%Y%m%d-%H%M%S)
@@ -145,12 +148,13 @@ One line after each wrapper's `SECOND_SOURCE_GRACE_SECS` export (backups first; 
 changes on Tokyo: the cron lines call these wrappers.
 
 ```bash
-cd /root/stocklana && for f in verify-cron-perp.sh verify-cron-solana-perp.sh perp-admin-propose.sh solana-perp-admin-propose.sh; do cp -p "$f" "$f.bak-alpaca"; done
-python3 - <<'PY'
-import re
-LINE = "# Alpaca's paper data key (market data only): the official close asks its SIP daily bar (deploy/alpaca.md)\nexport ALPACA_ENV_FILE=/root/stocklana/secrets/alpaca-data.env\n"
+cd "$OPS" && for f in verify-cron-perp.sh verify-cron-solana-perp.sh perp-admin-propose.sh solana-perp-admin-propose.sh; do cp -p "$f" "$f.bak-alpaca"; done
+OPS="$OPS" SECRETS="$SECRETS" python3 - <<'PY'
+import os, re
+OPS, SECRETS = os.environ["OPS"], os.environ["SECRETS"]
+LINE = f"# Alpaca's paper data key (market data only): the official close asks its SIP daily bar (deploy/alpaca.md)\nexport ALPACA_ENV_FILE={SECRETS}/alpaca-data.env\n"
 for f in ["verify-cron-perp.sh", "verify-cron-solana-perp.sh", "perp-admin-propose.sh", "solana-perp-admin-propose.sh"]:
-    p = "/root/stocklana/" + f; t = open(p).read()
+    p = OPS + "/" + f; t = open(p).read()
     if "ALPACA_ENV_FILE=" in t: continue
     m = re.findall(r"^export SECOND_SOURCE_GRACE_SECS=.*\n", t, re.M)
     assert len(m) == 1, (f, len(m))
@@ -164,12 +168,14 @@ And the Base admin wrapper writes a dividend override where Tokyo's verifier rea
 `DATA_DIR` export; see "When a dividend is disputed" below):
 
 ```bash
-cd /root/stocklana && python3 - <<'PY'
-p = "/root/stocklana/perp-admin-propose.sh"; t = open(p).read()
-old = "export DATA_DIR=/root/stocklana/perp-admin-data\n"
+cd "$OPS" && OPS="$OPS" python3 - <<'PY'
+import os
+OPS = os.environ["OPS"]
+p = OPS + "/perp-admin-propose.sh"; t = open(p).read()
+old = f"export DATA_DIR={OPS}/perp-admin-data\n"
 if "PERP_DIVIDEND_ALSO_DATA_DIRS" not in t:
     assert t.count(old) == 1
-    t = t.replace(old, old + "# a dividend override (PERP_DIVIDEND + PERP_DIVIDEND_REASON) also goes to the verifier's data folder (deploy/alpaca.md)\nexport PERP_DIVIDEND_ALSO_DATA_DIRS=/root/stocklana/verify-data\n", 1)
+    t = t.replace(old, old + f"# a dividend override (PERP_DIVIDEND + PERP_DIVIDEND_REASON) also goes to the verifier's data folder (deploy/alpaca.md)\nexport PERP_DIVIDEND_ALSO_DATA_DIRS={OPS}/verify-data\n", 1)
     open(p, "w").write(t)
 PY
 bash -n perp-admin-propose.sh && grep -c '^export PERP_DIVIDEND_ALSO_DATA_DIRS=' perp-admin-propose.sh
@@ -185,14 +191,13 @@ Proposed change to `scripts/solana-vault-keeper-setup.sh` (not made on this bran
 +#     keys/                     root:vaultkeeper 750   copies of the keeper and desk keys, the devnet RPC URL and
 +#                                                      Alpaca's paper data key (the desk's second live price), each
 @@ after: copy "$RPC_SRC" devnet-rpc || ok=1
-+# Alpaca's paper data key, market data only (deploy/alpaca.md); never the live trading key in /root/panel/.env
-+copy /root/stocklana/secrets/alpaca-data.env alpaca-data.env || ok=1
-@@ the "what the keeper user must not reach" list
--for f in /root/.ssh/sharepot_ops /root/secrets/telegram.json /root/stocklana/secrets/devnet/faucet.json /root/stocklana/secrets/devnet/perp-guardian.json /root/stocklana/secrets/devnet-deployer.json /root/stocklana/secrets/devnet/vault-keeper.json; do
-+for f in /root/.ssh/sharepot_ops /root/secrets/telegram.json /root/stocklana/secrets/devnet/faucet.json /root/stocklana/secrets/devnet/perp-guardian.json /root/stocklana/secrets/devnet-deployer.json /root/stocklana/secrets/devnet/vault-keeper.json /root/stocklana/secrets/alpaca-data.env /root/panel/.env; do
++# Alpaca's paper data key, market data only (deploy/alpaca.md); never any other key
++copy "$SEC/alpaca-data.env" alpaca-data.env || ok=1
 ```
 
-and to `scripts/solana-vault-keeper-cron.sh` (the keeper's `env -i` list), which is then copied to `/root/stocklana/`
+The keeper user's deny list (the operator env's `SHAREPOT_SOLANA_KEEPER_DENY_READ`, deploy/ops-env.md) gains
+`$SECRETS/alpaca-data.env` (the keeper reads its own copy only) and the host's other keys. And
+`scripts/solana-vault-keeper-cron.sh` (the keeper's `env -i` list), which is then copied to the operator folder (`$OPS`)
 as deploy/solana-vault.md says:
 
 ```diff
@@ -202,13 +207,13 @@ as deploy/solana-vault.md says:
 
 Not added to the wrapper's "refuse" loop on purpose: without the key the keeper still runs (closes, payouts, plans);
 only desk trades stop, with "no second live price: Alpaca unavailable (no Alpaca key …)" in the plan. Then, as root:
-`bash scripts/solana-vault-keeper-setup.sh` → expect `key copy: /srv/vault-keeper/keys/alpaca-data.env (copied)` and
-`ok: vaultkeeper cannot read /root/panel/.env`.
+`bash scripts/solana-vault-keeper-setup.sh` → expect `key copy: $KEEPER_HOME/keys/alpaca-data.env (copied)` and an
+`ok: vaultkeeper cannot read …` line for every path of the deny list.
 
 ### 5. Merge `alpaca-prices` into `main` and deploy the code (in the quiet window)
 
 `deploy-base.sh`, then `deploy-solana-perp.sh`. Each syncs the VPS app and refreshes Tokyo's `verify-app` within
-seconds; the Solana one also refreshes `/srv/vault-keeper/app`. The job and its verifier thus switch rules together.
+seconds; the Solana one also refreshes `$KEEPER_HOME/app`. The job and its verifier thus switch rules together.
 (A verifier on new code without the key only waits for Nasdaq: slower, never a reject of a right value. A Solana
 verifier on old code would not confirm a 21:30Z proposal until Nasdaq publishes — which is why both go together.)
 `server/fixtures/` (test data, ~35 KB) is synced along with `server/`; harmless.
@@ -219,9 +224,9 @@ verifier on old code would not confirm a 21:30Z proposal until Nasdaq publishes 
   after the bell (21:30Z in winter, 20:30Z in summer, 18:30Z on a winter half day), not ~01:00Z.
 * The evidence: `curl -s https://base.sharepot.xyz/api/evidence/NVDA/<day> | python3 -c "import json,sys;d=json.load(sys.stdin);print(d['sessions'][-1]['official'], d.get('dividends'))"`
   → `rule: yahoo+alpaca-sip`, `agreed: true`, Alpaca's close on Yahoo's cent.
-* Tokyo `/root/stocklana/logs/verify-cron-perp.log` and `verify-cron-solana-perp.log`: `verified` a few minutes after
+* Tokyo `$OPS/logs/verify-cron-perp.log` and `verify-cron-solana-perp.log`: `verified` a few minutes after
   each proposal.
-* **Must pass:** vault keeper log `/root/stocklana/logs/vault-keeper-solana-devnet.log` shows `desk +x.xx%` in the gap
+* **Must pass:** vault keeper log `$OPS/logs/vault-keeper-solana-devnet.log` shows `desk +x.xx%` in the gap
   lines of the first session after the deploy. `desk … no price: … no Alpaca key …` means step 4 was missed: without
   the key the desk never trades (members who left and are owed a sale alert after 2 h).
 * A line saying `Alpaca unavailable (no Alpaca key …)`: the key is not where that process looks (steps 1–4); the
@@ -238,7 +243,7 @@ The "held" Telegram says so ("only a human can decide this day's dividend") and 
 amount at the issuer (its dividend announcement: amount and ex-date), then on Tokyo:
 
 ```bash
-PERP_DIVIDEND=0.25 PERP_DIVIDEND_REASON="NVDA declared \$0.25 on 2026-11-17, ex 2026-12-02 (investor.nvidia.com)" /root/stocklana/perp-admin-propose.sh NVDA 10
+PERP_DIVIDEND=0.25 PERP_DIVIDEND_REASON="NVDA declared \$0.25 on 2026-11-17, ex 2026-12-02 (investor.nvidia.com)" "$OPS/perp-admin-propose.sh" NVDA 10
 ```
 
 It recomputes the day with that dividend (the close still needs its two sources), refuses if the move is past the
@@ -247,16 +252,16 @@ and the time into `dividends.json` in its own data folder and in Tokyo's verifie
 step 3), proposes with the admin key, and puts the evidence file (`dividends: [{ source: "human", amount, reason }]`)
 on the site. The verifier then recomputes the same value; the dispute window and the settle run as on any day.
 `PERP_DIVIDEND=0` records "no dividend". A skip does not help a dividend dispute: the next day's move spans the day
-and asks for the same dividend. The wrapper runs from `/root/stocklana/repo`, so this needs the merged code.
+and asks for the same dividend. The wrapper runs from `$OPS/repo`, so this needs the merged code.
 
-Solana, the same with its wrapper (it runs the reviewed copy in `/root/stocklana/verify-app`):
+Solana, the same with its wrapper (it runs the reviewed copy in `$OPS/verify-app`):
 
 ```bash
-PERP_DIVIDEND=1.95 PERP_DIVIDEND_REASON="SPY declared \$1.95, ex 2026-12-18 (ssga.com)" /root/stocklana/solana-perp-admin-propose.sh SPY 15
+PERP_DIVIDEND=1.95 PERP_DIVIDEND_REASON="SPY declared \$1.95, ex 2026-12-18 (ssga.com)" "$OPS/solana-perp-admin-propose.sh" SPY 15
 ```
 
 `solana-perp-admin-propose.sh` needs one line for Tokyo's verifier to see the override (not in the repo; add it after
-its `export DATA_DIR=` line): `export PERP_DIVIDEND_ALSO_DATA_DIRS=/root/stocklana/verify-data`. Without it the
+its `export DATA_DIR=` line): `export PERP_DIVIDEND_ALSO_DATA_DIRS=<the operator folder>/verify-data`. Without it the
 verifier recomputes without the human's amount, cannot match, and rejects the proposal in its window's last hour.
 
 ### 7. Rollback
@@ -270,8 +275,8 @@ Tokyo).
 With Node 22 (the system `/usr/bin/node` is 18 and cannot load `solana-perp/chain.mjs`'s JSON import):
 
 ```bash
-PATH=/root/stocklana/tools/node22/bin:$PATH node --test server/official-close.test.mjs server/solana-perp/value.test.mjs server/solana-perp/sources.test.mjs server/solana-vault/desk-price.test.mjs
+PATH=$OPS/tools/node22/bin:$PATH node --test server/official-close.test.mjs server/solana-perp/value.test.mjs server/solana-perp/sources.test.mjs server/solana-vault/desk-price.test.mjs
 ```
 
-Recorded responses in `server/fixtures/prices/`, no network. Proposed for `/root/stocklana/security-check.sh`'s server
+Recorded responses in `server/fixtures/prices/`, no network. Proposed for `$OPS/security-check.sh`'s server
 test list (not changed by this branch; it already puts Node 22 first in PATH): those four files.

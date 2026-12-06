@@ -3,7 +3,7 @@ pragma solidity ^0.8.24;
 
 import "./VaultAudit2.t.sol";
 
-/// The second-round review of the audit fixes (2026-12-03, /root/ops/audit/sharepot-base/20261203-1241/fix-review):
+/// The second-round review of the audit fixes (2026-12-03, audit archive sharepot-base/20261203-1241/fix-review):
 /// the reviewers' PoCs (security C1-C5, reliability c01-c04 and FR-K4/C6) as tests that fail on the reviewed code
 /// (8dfe567) and pass now. They check behaviour only (no new getter), so they also build against that code; the
 /// mutation runner's naive-* groups (evm/mutation/mutations.py N27-N35) put each old line back.

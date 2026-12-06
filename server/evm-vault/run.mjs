@@ -74,7 +74,7 @@ const ok = (x) => !!x && !x.error;
 const wallNow = () => Math.floor(Date.now() / 1000);
 const low = (a) => String(a).toLowerCase();
 const strs = (o) => Object.fromEntries(Object.entries(o).map(([k, v]) => [k, typeof v === "bigint" ? v.toString() : v]));
-const LOG_HINT = `(log: /root/stocklana/logs/vault-keeper-${CHAIN_KEY}.log on the keeper host)`;
+const LOG_HINT = `(log: logs/vault-keeper-${CHAIN_KEY}.log in the operator folder on the keeper host)`;
 const chainNow = async () => Number((await withRetry(() => publicClient.getBlock({ blockTag: "latest" }), 4, "getBlock")).timestamp);
 export const dataDir = (dataRoot) => { const d = path.join(dataRoot, "perp", CHAIN_KEY, low(STABLE_VAULT)); fs.mkdirSync(d, { recursive: true }); return d; };
 
@@ -148,7 +148,7 @@ export async function inflightCheck(dataRoot, wallets = []) {
     if (since >= CFG.inflightSecs) stuck.push({ from: x0.from, nonce: x0.nonce, ageSecs: since, label: root });
     if (!known || age < CFG.inflightSecs) continue;
     const w = mine.get(from), what = `${root} from ${x0.from} (nonce ${x0.nonce})`;
-    const human = (why) => notify(`${title()}: a stuck transaction needs a human`, `${what} has been unmined for ${Math.round(age / 60)} min and the keeper will not outbid it further: ${why}. Nothing more is sent from that key until that nonce is used. Steps: (1) if the key's ETH is low, send Base ETH to ${x0.from}; the keeper's cap then rises with it (${CFG.maxFeeBalanceBps / 100} % of the balance, at most VAULT_MAX_FEE_GWEI ${CFG.maxFeeGwei}) and it tries again by itself. (2) Or, on Tokyo as root, cancel it at a fee you choose: cd /root/stocklana/repo && EVM_CHAIN=${CHAIN_KEY} EVM_RPC_FILE=/root/stocklana/secrets/${CHAIN_KEY}-rpc node scripts/base-vault-init.mjs unstick --key /root/stocklana/secrets/evm/base-vault-${roleOf.get(from) ?? "<keeper|desk>"}.key --nonce ${x0.nonce} --max-fee-gwei <gwei> (prints what it would send; add --yes to send). ${LOG_HINT}`, `vault-stuck-human-${CHAIN_KEY}-${from.slice(0, 10)}-${x0.nonce}`, 360);
+    const human = (why) => notify(`${title()}: a stuck transaction needs a human`, `${what} has been unmined for ${Math.round(age / 60)} min and the keeper will not outbid it further: ${why}. Nothing more is sent from that key until that nonce is used. Steps: (1) if the key's ETH is low, send Base ETH to ${x0.from}; the keeper's cap then rises with it (${CFG.maxFeeBalanceBps / 100} % of the balance, at most VAULT_MAX_FEE_GWEI ${CFG.maxFeeGwei}) and it tries again by itself. (2) Or, on Tokyo as root, cancel it at a fee you choose ($OPS, $SECRETS: the operator env, deploy/ops-env.md): cd $OPS/repo && EVM_CHAIN=${CHAIN_KEY} EVM_RPC_FILE=$SECRETS/${CHAIN_KEY}-rpc node scripts/base-vault-init.mjs unstick --key $SECRETS/evm/base-vault-${roleOf.get(from) ?? "<keeper|desk>"}.key --nonce ${x0.nonce} --max-fee-gwei <gwei> (prints what it would send; add --yes to send). ${LOG_HINT}`, `vault-stuck-human-${CHAIN_KEY}-${from.slice(0, 10)}-${x0.nonce}`, 360);
     if (!w) { notify(`${title()}: a transaction of an unknown sender has been unmined for ${Math.round(age / 60)} min`, `${what}: not the keeper's or the desk's key now, so it is not replaced. ${LOG_HINT}`, `vault-stuck-${CHAIN_KEY}-${x0.from.slice(0, 10)}-${x0.nonce}`, 360); continue; }
     let n = null;
     try {
@@ -545,7 +545,9 @@ export function loadStreaks(dataRoot) {
 async function updateStreaks(S, all, dataRoot) {
   for (const P of S.pools) {
     if (P.error) continue;
-    const k = low(P.pool.address), prev = all.pools[k] ?? { day: 0, long: 0, short: 0 };
+    // counted at another entry threshold (a network's settings changed, or a record from before they were kept): from
+    // the latest settled close again (strategy.streakFrom)
+    const k = low(P.pool.address), stored = all.pools[k], prev = K.streakFrom(stored, CFG) ?? { day: 0, long: 0, short: 0 };
     if (P.st.lastSettled <= prev.day) continue;
     const slots = slotsOf(S, P);
     if (slots.some((x) => x?.error)) continue;   // others need both vaults' holdings: next run
@@ -554,9 +556,10 @@ async function updateStreaks(S, all, dataRoot) {
     const settledDays = eps.filter((e) => e?.state === State.Settled).map((e) => e.day);
     const hs = await Promise.all(slots.map((x) => (x ? holdingsOf(x, null) : null)));
     const { long, short } = K.othersSettled(P.st, slots.map((x, i) => x && { tier: x.tierIdx, now: hs[i].now }).filter(Boolean));
-    const next = { ...K.updateStreaks(prev, { lastSettled: P.st.lastSettled, settledDays, L: long, S: short }, CFG), r: K.ratio(long, short), at: S.now };
+    const next = { ...K.updateStreaks(prev, { lastSettled: P.st.lastSettled, settledDays, L: long, S: short }, CFG), enterBps: Number(CFG.enterBps), r: K.ratio(long, short), at: S.now };
     all.pools[k] = next;
-    log(P.pool.symbol, `streaks after day ${P.st.lastSettled}: longs ahead ${next.long}, shorts ahead ${next.short} (r ${(next.r * 100).toFixed(1)}%)`);
+    const again = stored && prev !== stored ? ` — counted again from this close at ${Number(CFG.enterBps) / 100}% (the record was counted at ${stored.enterBps != null ? `${stored.enterBps / 100}%` : "an earlier threshold"})` : "";
+    log(P.pool.symbol, `streaks after day ${P.st.lastSettled}: longs ahead ${next.long}, shorts ahead ${next.short} (r ${(next.r * 100).toFixed(1)}%)${again}`);
   }
   writeAtomic(streakFile(dataRoot), JSON.stringify(all));
   return all;
@@ -687,7 +690,8 @@ export async function planAll(S, streaks, exits, { prices = null } = {}) {
     const queue = K.queueOfEvm(st.tiers, triples.map(([d, i, b]) => ({ i, depIn: bs.get(`${d}:${i}:${b}`).depIn })), exits.get(low(P.pool.address)) ?? []);
     const hs = await Promise.all(slots.map((x) => (ok(x) ? holdingsOf(x, cur) : null)));
     const others = K.othersAfterQueue(st, queue, slots.map((x, i) => ok(x) && { tier: x.tierIdx, after: hs[i].after }).filter(Boolean));
-    rows.push({ P, cur, slots, hs, others, L: others.long, S: others.short, value: st.lastValue, streak: streaks.pools[low(P.pool.address)] ?? { long: 0, short: 0 }, queue, dec: [null, null], fin: [null, null] });
+    // (a record counted at another entry threshold drives nothing: `plan` reads the streaks without counting them)
+    rows.push({ P, cur, slots, hs, others, L: others.long, S: others.short, value: st.lastValue, streak: K.streakFrom(streaks.pools[low(P.pool.address)], CFG) ?? { long: 0, short: 0 }, queue, dec: [null, null], fin: [null, null] });
   }
   // the stable vault's shared NAV, the leavers at this session and its room
   let shared = null;

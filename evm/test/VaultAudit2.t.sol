@@ -3,7 +3,7 @@ pragma solidity ^0.8.24;
 
 import "./VaultFixture.sol";
 
-/// The pre-launch audit of the Base vaults (2026-12-03, /root/ops/audit/sharepot-base/20261203-1241): its findings
+/// The pre-launch audit of the Base vaults (2026-12-03, audit archive sharepot-base/20261203-1241): its findings
 /// as tests that fail on the code it audited and pass now (the mutation runner's "naive-*" groups put each old line
 /// back: evm/mutation/mutations.py N17-N26).
 abstract contract AuditBase is VaultFixture {

@@ -375,7 +375,7 @@ async function main() {
 
   // ---------------------------------------------------------------- the vault page in a browser, against the real keeper
   // puppeteer is not a dependency of the repo (it downloads a Chrome): `npm i --no-save puppeteer`, or PUPPETEER_FROM=<a file in a project that has it>
-  const puppeteer = createRequire(process.env.PUPPETEER_FROM || import.meta.url)("puppeteer");
+  const puppeteer = createRequire(process.env.PUPPETEER_FROM || process.env.SHAREPOT_PUPPETEER_FROM || import.meta.url)("puppeteer");
   const browser = await puppeteer.launch({ headless: "new", args: ["--no-sandbox"] });
   const errors = [];
   for (const [w, lang] of [[1280, "en"], [375, "zh-TW"]]) {

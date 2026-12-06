@@ -17,7 +17,6 @@
  "foot": "Devnet build for a Solana hackathon: tokens have no value, not investment advice.",
  "foot.base": "SharePot Perp on Base",
  "foot.issuer": "<b>Issuer controls.</b> The issuer can pause or freeze the token, this pool included. Not offered to US persons.",
- "nav.chainsTitle": "SharePot on other chains: the perpetual pools on Base, the daily four-range pools on Robinhood Chain",
  "h.waitingNote": "The bell has rung; the value goes on-chain once Yahoo's close is final, a second source matches it to the cent and two sources agree on the day's dividend or that there is none (usually about 7 hours after the bell).",
  "h.nasdaqNone": "Nasdaq had not published yet: Alpaca's closing price matched Yahoo's to the cent (both are in the evidence)",
  "loading": "Reading the pool from Solana…",

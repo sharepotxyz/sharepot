@@ -3,17 +3,20 @@
 # perp program loaded, then the 12-03 layout migration on another fresh validator (the old program loaded
 # upgradeable, upgraded in place to the current build). Own ports and ledger, so it can run beside
 # scripts/test-local.sh; PERP_PORT_BASE (default 18000) moves all its ports, PERP_LEDGER / PERP_LOG its ledger and
-# log (so a second checkout can run it at the same time), WALLET the local key (default: a throwaway one, see
-# scripts/local-wallet.sh). Leaves nothing running.
+# log (so a second checkout can run it at the same time), WALLET the local key (scripts/local-wallet.sh). Ledger and
+# log go to the operator folder when this host has one, else under $TMPDIR. Leaves nothing running.
 # Build first: anchor build -p sharepot_perp (the old program is built by scripts/build-perp-v1.sh if missing)
 set -euo pipefail
-# our host's tool directories; on any other machine they do not exist and PATH is as you have it
-export PATH=/root/stocklana/tools/node22/bin:/root/.cargo/bin:/root/.local/share/solana/install/active_release/bin:$PATH
+# this host's paths when its operator env file is there (deploy/ops-env.md); a machine without one needs none
+. "$(dirname "$0")/ops-env.sh"; ops_env
+export PATH=${SHAREPOT_OPS_DIR:+$SHAREPOT_OPS_DIR/tools/node22/bin:}$HOME/.cargo/bin:$HOME/.local/share/solana/install/active_release/bin:$PATH
 cd "$(dirname "$0")/.."
 PROGRAM_ID=HyjRRsY22B6WBYqUH44ztH2J77E7kMNQ4A24rYcVzQ7X
 . scripts/local-wallet.sh
-LEDGER=${PERP_LEDGER:-${TMPDIR:-/tmp}/sharepot-ledger-perp-test}
-LOG=${PERP_LOG:-${TMPDIR:-/tmp}/sharepot-validator-perp.log}
+WORK=${SHAREPOT_OPS_DIR:-${TMPDIR:-/tmp}/sharepot}
+LEDGER=${PERP_LEDGER:-$WORK/ledger-perp-test}
+LOG=${PERP_LOG:-$WORK/logs/validator-perp.log}
+mkdir -p "$(dirname "$LOG")"
 BASE=${PERP_PORT_BASE:-18000}
 RPC_PORT=$((BASE + 899))
 RPC=http://127.0.0.1:$RPC_PORT

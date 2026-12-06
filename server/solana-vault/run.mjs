@@ -76,7 +76,7 @@ const fmtUsd = (raw) => "$" + (Number(raw) / 1e6).toLocaleString("en-US", { mini
 const range = (a, b) => { const out = []; for (let d = a; d <= b; d++) out.push(d); return out; };
 const ok = (V) => !!V && !V.error;
 const wallNow = () => Math.floor(Date.now() / 1000);
-const LOG_HINT = `(log: /root/stocklana/logs/vault-keeper-${CHAIN_KEY}.log on the keeper host)`;
+const LOG_HINT = `(log: logs/vault-keeper-${CHAIN_KEY}.log in the operator folder on the keeper host)`;
 
 // ---------------------------------------------------------------- time budgets
 const RUN = { startedAt: Date.now(), deadlineSecs: 100, pools: [], dataRoot: null, gapDay: new Map(), step: "starting", inflight: null, sends: 0 };

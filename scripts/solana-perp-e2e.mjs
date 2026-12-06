@@ -14,7 +14,7 @@ import {
 } from "@solana/spl-token";
 
 // puppeteer is not a dependency of the repo (it downloads a Chrome): `npm i --no-save puppeteer`, or PUPPETEER_FROM=<a file in a project that has it>
-const puppeteer = createRequire(process.env.PUPPETEER_FROM || import.meta.url)("puppeteer");
+const puppeteer = createRequire(process.env.PUPPETEER_FROM || process.env.SHAREPOT_PUPPETEER_FROM || import.meta.url)("puppeteer");
 const { BN, AnchorProvider, Program, Wallet } = anchor;
 const DIR = process.env.E2E_DIR, RPC = process.env.E2E_RPC, PORT = Number(process.env.E2E_PORT), REPO = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
 const SITE = `http://127.0.0.1:${PORT}`;

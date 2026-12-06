@@ -313,3 +313,15 @@ test("health: the vault keeper's last run (it publishes vault-status.json from i
   fs.writeFileSync(f, "{ torn");
   assert.equal((await health()).ok, false);
 });
+
+test("evidence: by the pool's address (what the history page asks) and by its symbol, the same bytes; another address 404", async () => {
+  const doc = '{"symbol":"SPY","date":"2026-12-04","note":"bytes as hashed"}';   // served as written, never re-encoded
+  fs.writeFileSync(path.join(dataPool(), "evidence-1.json"), doc);
+  const get = async (p) => { const r = await fetch(base + p); return { status: r.status, body: await r.text() }; };
+  const byAddr = await get(`/api/evidence/${poolAddr.toBase58()}/1`), bySym = await get("/api/evidence/SPY/1"), bare = await get("/api/evidence/1");
+  assert.equal(byAddr.status, 200); assert.equal(byAddr.body, doc);
+  assert.equal(bySym.body, doc); assert.equal(bare.body, doc);
+  assert.equal((await get(`/api/evidence/${poolAddr.toBase58()}/2`)).status, 404, "a day without a file");
+  assert.equal((await get(`/api/evidence/${Keypair.generate().publicKey.toBase58()}/1`)).status, 404, "an address that is not one of the pools");
+  assert.equal((await get("/api/evidence/QQQ/1")).status, 404);
+});

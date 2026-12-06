@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Tokyo root crontab, every 2 minutes: the SharePot vaults keeper on Base Sepolia (server/evm-vault/keeper.mjs). The
 # same pattern as the Solana keeper's wrapper (scripts/solana-vault-keeper-cron.sh, audit 2026-12-02 fix review FR-5 and
-# round 3): this host holds other projects' real-money keys, so the keeper runs as an unprivileged system user — its OWN
-# one, `vaultkeeper-base`, not the Solana keeper's `vaultkeeper` (audit 2026-12-03 whitebox-app #1: one user for both
-# chains let a compromise of either keeper read the other chain's keeper and desk keys). Its home /srv/vault-keeper-base
-# holds everything it may touch: the reviewed app copy (app/, root-owned, read-only to it), its keys (keys/:
+# round 3): the keeper user must not be able to read any other key on the host, so the keeper runs as an unprivileged
+# system user — its OWN one, `vaultkeeper-base`, not the Solana keeper's `vaultkeeper` (audit 2026-12-03 whitebox-app #1:
+# one user for both chains let a compromise of either keeper read the other chain's keeper and desk keys). Its home
+# (KEEPER_HOME) holds everything it may touch: the reviewed app copy (app/, root-owned, read-only to it), its keys (keys/:
 # base-vault-keeper.key, base-vault-desk.key, base-sepolia-rpc if a private RPC exists, alpaca-data.env — set up by
 # scripts/base-vault-keeper-setup.sh), its data (data/) and its alert spool (spool/alerts.jsonl). It never gets root's ssh
 # key, the Telegram config, the seed's or the deployer's key, the Solana keeper's files, or any access to /root. This
@@ -12,8 +12,8 @@
 #   1. runs the keeper as that user with an empty environment (env -i, the RPC URL read from a file) under `timeout`, in
 #      its own cgroup scope with limits, then kills whatever of that user is still running;
 #   2. then, as root: tops the desk up (server/evm-vault/desk-restock.mjs: the mock USDC and the mock stocks are
-#      public-mint, capped per call; the mints are sent from the platform seed key, /root/stocklana/secrets/evm/
-#      base-vault-seed.key, never the deployer's), validates what the keeper wrote and publishes it to the site's data
+#      public-mint, capped per call; the mints are sent from the platform seed key, evm/base-vault-seed.key in the
+#      secrets folder, never the deployer's), validates what the keeper wrote and publishes it to the site's data
 #      dir on the VPS with root's ssh key, and forwards (a few of) the keeper's alerts to Telegram through this host's
 #      notifier (scripts/solana-vault-publish.py --kind evm: no link is followed, no text passes through a shell);
 #   3. alerts itself (through the notifier) when it cannot run the keeper, its lock is stuck, the keeper left processes
@@ -21,22 +21,33 @@
 #      recorded it (no vault-status.json / failing-vault.json written during the run) — audit 2026-12-03 R7: a keeper
 #      that dies before it can record anything is still heard. An exit 1 the keeper recorded is its own to alert (its
 #      failing streak, VAULT_FAIL_ALERT_SECS): never a second alert for the same cause here (fix review K5).
-# Installed by hand (deploy/base-vault.md): this file and solana-vault-publish.py go to /root/stocklana/, the line of
+# Installed by hand (deploy/base-vault.md): this file and solana-vault-publish.py go to the operator folder, the line of
 # deploy/crontab-base-vault.txt to root's crontab. It logs to LOG itself (trimmed to its last 5 MB past 20 MB) and
 # prints no key and no RPC URL. The *_BIN / KEEPER_* / SITE_* / PUBLISH_* / ROOT_* variables exist for its sandbox test.
+# This host's paths are not in the repo: the keeper's home, its node runtime, the secrets folder and the site's ssh login
+# and key come from the operator's env file (root's own, outside the repo: deploy/ops-env.md); without them it refuses
+# (and alerts). Its log, lock, staging folder and notifier are in the operator folder (SHAREPOT_OPS_DIR; without the
+# file, the folder this wrapper is installed in).
 set -uo pipefail
 NET=base-sepolia CHAIN=base-sepolia
-U=${KEEPER_USER:-vaultkeeper-base} H=${KEEPER_HOME:-/srv/vault-keeper-base}
-NODE=${KEEPER_NODE:-/opt/node22/bin/node}
-LOG=${KEEPER_LOG:-/root/stocklana/logs/vault-keeper-base-sepolia.log}
-LOCK=${KEEPER_LOCK:-/root/stocklana/locks/vault-keeper-base-sepolia.lock}
-OUT=${PUBLISH_DIR:-/root/stocklana/vault-publish-base}
-PUB=${PUBLISH_PY:-$(dirname "$(readlink -f "$0")")/solana-vault-publish.py}
+OPS_ENV=${SHAREPOT_OPS_ENV:-/etc/sharepot/ops.env} OPS_ENV_BAD=
+if [ -e "$OPS_ENV" ]; then
+  if [ -f "$OPS_ENV" ] && [ -O "$OPS_ENV" ] && [ -z "$(find "$OPS_ENV" -maxdepth 0 -perm /022 2>/dev/null)" ]; then . "$OPS_ENV"
+  else OPS_ENV_BAD="$OPS_ENV is not a file of root's own that only root can write: not read"; fi
+fi
+HERE=$(dirname "$(readlink -f "$0")"); OPS=${SHAREPOT_OPS_DIR:-$HERE}
+U=${KEEPER_USER:-vaultkeeper-base} H=${KEEPER_HOME:-${SHAREPOT_BASE_KEEPER_HOME:-}}
+NODE=${KEEPER_NODE:-${SHAREPOT_KEEPER_NODE_DIR:+$SHAREPOT_KEEPER_NODE_DIR/bin/node}}
+LOG=${KEEPER_LOG:-$OPS/logs/vault-keeper-base-sepolia.log}
+LOCK=${KEEPER_LOCK:-$OPS/locks/vault-keeper-base-sepolia.lock}
+OUT=${PUBLISH_DIR:-$OPS/vault-publish-base}
+PUB=${PUBLISH_PY:-$HERE/solana-vault-publish.py}
 RUNUSER=${RUNUSER_BIN:-/usr/sbin/runuser} SYSRUN=${SYSTEMD_RUN_BIN:-/usr/bin/systemd-run} PKILL=${PKILL_BIN:-/usr/bin/pkill}
-NOTIFY=${NOTIFY_BIN:-/root/stocklana/tg-notify.sh}
-SITE=${SITE_HOST:-sharepot@207.180.222.242} SITE_KEY=${SITE_KEY:-/root/.ssh/sharepot_ops} SITE_DIR=${SITE_DIR:-data}
+NOTIFY=${NOTIFY_BIN:-$OPS/tg-notify.sh}
+SITE=${SITE_HOST:-${SHAREPOT_SITE_HOST:-}} SITE_KEY=${SITE_KEY:-${SHAREPOT_SITE_KEY:-}} SITE_DIR=${SITE_DIR:-data}
 SCP=${SCP_BIN:-scp} SSH=${SSH_BIN:-ssh}
-D=${ROOT_SECRETS:-/root/stocklana/secrets/evm} ROOT_RPC=${ROOT_RPC_FILE:-/root/stocklana/secrets/base-sepolia-rpc}
+SEC=${SHAREPOT_SECRETS_DIR:-}
+D=${ROOT_SECRETS:-${SEC:+$SEC/evm}} ROOT_RPC=${ROOT_RPC_FILE:-${SEC:+$SEC/base-sepolia-rpc}}
 mkdir -p "$(dirname "$LOG")" "$(dirname "$LOCK")"
 exec >>"$LOG" 2>&1
 if [ "$(stat -c %s "$LOG" 2>/dev/null || echo 0)" -gt 20000000 ]; then tail -c 5000000 "$LOG" > "$LOG.tmp" && mv -f "$LOG.tmp" "$LOG"; exec >>"$LOG" 2>&1; fi
@@ -50,7 +61,11 @@ if ! flock -n 9; then
   exit 0
 fi
 date +%s > "$LOCK.started"
-refuse() { say "$1; not running"; alert "the keeper cannot run" "$1 (the root cron wrapper on Tokyo refused to start it; see /root/stocklana/logs/vault-keeper-$CHAIN.log)" refuse; exit 2; }
+refuse() { say "$1; not running"; alert "the keeper cannot run" "$1 (the root cron wrapper on Tokyo refused to start it; see $LOG)" refuse; exit 2; }
+[ -z "$OPS_ENV_BAD" ] || refuse "$OPS_ENV_BAD"
+need() { [ -n "$2" ] || refuse "$1 is not set (this host's paths come from $OPS_ENV: deploy/ops-env.md)"; }
+need SHAREPOT_BASE_KEEPER_HOME "$H"; need SHAREPOT_KEEPER_NODE_DIR "$NODE"; need SHAREPOT_SITE_HOST "$SITE"; need SHAREPOT_SITE_KEY "$SITE_KEY"
+need SHAREPOT_SECRETS_DIR "$D"; need SHAREPOT_SECRETS_DIR "$ROOT_RPC"
 id -u "$U" >/dev/null 2>&1 || refuse "no user $U (run scripts/base-vault-keeper-setup.sh)"
 [ -x "$NODE" ] || refuse "no node runtime at $NODE (run scripts/base-vault-keeper-setup.sh)"
 [ -f "$H/app/server/evm-vault/keeper.mjs" ] && [ -f "$H/app/evm/abi/StableVault.json" ] && [ -f "$H/app/server/evm/chains.json" ] || refuse "no Base keeper code in $H/app (deploy-base.sh copies the reviewed code there: deploy/base-vault.md)"
@@ -83,9 +98,9 @@ recorded=$(find "$H/data/perp/$CHAIN" -mindepth 2 -maxdepth 2 -type f \( -name v
 fails=$(cat "$OUT/keeper-fails" 2>/dev/null || echo 0); case "$fails" in ''|*[!0-9]*) fails=0;; esac
 if [ "$rc" = 0 ]; then echo 0 > "$OUT/keeper-fails"; else
   fails=$((fails + 1)); echo "$fails" > "$OUT/keeper-fails"
-  if [ "$rc" = 124 ] || [ "$rc" = 137 ]; then alert "the keeper was killed by its timeout" "The run was still going after 125 s and was killed (exit $rc); its own 100 s deadline did not fire (a blocked event loop?). The next run records it. See /root/stocklana/logs/vault-keeper-$CHAIN.log." killed
-  elif [ "$rc" != 1 ]; then alert "the keeper exited $rc" "Not an exit the keeper gives itself (0 ok, 1 a failure it recorded): it crashed or could not start ($fails failing run(s) in a row). See /root/stocklana/logs/vault-keeper-$CHAIN.log." rc
-  elif [ -z "$recorded" ]; then alert "the keeper failed without recording it" "Exit 1 with no status or failing file written during the run ($fails failing run(s) in a row): it died before it could record anything. See /root/stocklana/logs/vault-keeper-$CHAIN.log." unrecorded
+  if [ "$rc" = 124 ] || [ "$rc" = 137 ]; then alert "the keeper was killed by its timeout" "The run was still going after 125 s and was killed (exit $rc); its own 100 s deadline did not fire (a blocked event loop?). The next run records it. See $LOG." killed
+  elif [ "$rc" != 1 ]; then alert "the keeper exited $rc" "Not an exit the keeper gives itself (0 ok, 1 a failure it recorded): it crashed or could not start ($fails failing run(s) in a row). See $LOG." rc
+  elif [ -z "$recorded" ]; then alert "the keeper failed without recording it" "Exit 1 with no status or failing file written during the run ($fails failing run(s) in a row): it died before it could record anything. See $LOG." unrecorded
   else say "keeper exit 1, recorded by the keeper itself ($fails in a row): its own failing streak alerts"; fi
 fi
 # 2. as root: the desk's top-ups (the seed key stays here), then what the keeper wrote goes to the site and its alerts

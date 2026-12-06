@@ -1,4 +1,4 @@
-//! Regressions of the 2026-12-02 pre-launch audit (/root/ops/audit/sharepot-solana/20261202-2137): every attack the
+//! Regressions of the 2026-12-02 pre-launch audit (audit archive sharepot-solana/20261202-2137): every attack the
 //! audit proved with the World simulator, replayed against the fixed engine, plus the rules added with the fixes.
 //! Tests marked `[old-api]` use only what the World offered before the fixes, so they also run (and fail) against
 //! the pre-fix engine.
@@ -642,7 +642,7 @@ fn fix_9_no_stock_deposit_before_the_first_close() {
 }
 
 // ------------------------------------------------------------------- the audit's own tests, adapted
-// /root/ops/audit/sharepot-solana/20261202-2137/whitebox-chain/audit_tests.rs, same names and output, adapted only
+// audit archive sharepot-solana/20261202-2137/whitebox-chain/audit_tests.rs, same names and output, adapted only
 // where the fixed interface refuses or empties a step the original unwrapped (each change is marked "adapted").
 // They print SAFE/VULNERABLE like the originals (rerun.sh greps them) and fail on VULNERABLE.
 
@@ -920,7 +920,7 @@ fn audit_06_one_x_guard_counts_pending_deposits() {
 }
 
 // ======================================================== fix review, round 2 (2026-12-03)
-// /root/ops/audit/sharepot-solana/20261202-2137/fix-review/{security,reliability}.md. Tests marked [r1-api] use only
+// audit archive sharepot-solana/20261202-2137/fix-review/{security,reliability}.md. Tests marked [r1-api] use only
 // what the World offered after round 1, so they also run (and fail) against the round-1 engine.
 
 // [r1-api]
@@ -1261,7 +1261,7 @@ fn fr_02_turnover_cap_does_not_shrink_with_the_bleed() {
 }
 
 // ======================================================== fix review, round 3 (2026-12-03)
-// /root/ops/audit/sharepot-solana/20261202-2137/fix-review/round3.md R3-1. Tests marked [r2-api] use only what the
+// audit archive sharepot-solana/20261202-2137/fix-review/round3.md R3-1. Tests marked [r2-api] use only what the
 // World offered after round 2, so they also run (and fail) against the round-2 engine.
 
 /// The auditor's cycle (fix-review/round3/r3_flow_pump_final.rs): a $10,000 stock vault (alice); keeper + desk leaked

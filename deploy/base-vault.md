@@ -4,15 +4,19 @@ Phase 2 of evm/VAULT-SPEC.md: three new version 2 pools (NVDA, TSLA, META: user 
 vault per pool, ONE stable vault for all three, the keeper + desk on Tokyo, the site's endpoints. The three live pools
 (`0x8344…AC5F`, `0x859f…B287`, `0x326C…9a40`) become **retired**: the site offers their holders exit and withdrawal
 only, the daily job and the Tokyo verifier keep settling them while they hold anything, the demo bots leave them.
-Everything runs on the Tokyo host from the reviewed `main` checkout (`/root/stocklana/repo`) unless it says VPS. Keys
-are only ever named by path; no command here prints one. `E=/root/stocklana/secrets/evm`, `RPC=https://sepolia.base.org`
-(or the private one in `/root/stocklana/secrets/base-sepolia-rpc`: never echo it).
+Everything runs on the Tokyo host from the reviewed `main` checkout (`$OPS/repo`) unless it says VPS.
+Host-specific values are placeholders, defined in the operator's environment, not in this repo (deploy/ops-env.md):
+`$VPS` (the site host's ssh login), `$SSH_KEY` (root's ssh key for it), `$SECRETS` (the secrets folder), `$OPS` (the
+operator folder), `$KEEPER_HOME` (the Base keeper user's home), `$NODE_DIR` (its node runtime) — `. /etc/sharepot/ops.env`,
+then the one line of deploy/ops-env.md with `KEEPER_HOME=$SHAREPOT_BASE_KEEPER_HOME`. Keys are only ever named by
+path; no command here prints one. `E=$SECRETS/evm`, `RPC=https://sepolia.base.org` (or the private one in
+`$SECRETS/base-sepolia-rpc`: never echo it).
 
 | Host | Runs | Keys |
 |---|---|---|
-| VPS (`sharepot@207.180.222.242`) | the site (pm2 `sharepot-base`), the perp daily job, the demo bots | perp operator, gas faucet, bots — **never** a vault key |
-| Tokyo, user `vaultkeeper-base` | the Base vault keeper + its desk, every 2 min, from `/srv/vault-keeper-base/app` — its own user, home, keys, spool, lock and cgroup scope: the Solana keeper's `vaultkeeper` cannot read its keys, nor it the Solana ones (audit 2026-12-03 whitebox-app #1) | copies in `/srv/vault-keeper-base/keys/`: `base-vault-keeper.key`, `base-vault-desk.key`, `alpaca-data.env` (+ `base-sepolia-rpc` if a private RPC exists) |
-| Tokyo, root | the cron wrapper `/root/stocklana/base-vault-keeper-cron.sh` (runs the keeper as `vaultkeeper-base`, then restocks the desk, publishes, forwards alerts), the perp verifier, the dashboard | the platform seed (desk restocks), the pools' admin, guardian, deployer (as an encrypted keystore for forge), root's ssh key — never readable by `vaultkeeper-base` |
+| VPS (`$VPS`) | the site (pm2 `sharepot-base`), the perp daily job, the demo bots | perp operator, gas faucet, bots — **never** a vault key |
+| Tokyo, user `vaultkeeper-base` | the Base vault keeper + its desk, every 2 min, from `$KEEPER_HOME/app` — its own user, home, keys, spool, lock and cgroup scope: the Solana keeper's `vaultkeeper` cannot read its keys, nor it the Solana ones (audit 2026-12-03 whitebox-app #1) | copies in `$KEEPER_HOME/keys/`: `base-vault-keeper.key`, `base-vault-desk.key`, `alpaca-data.env` (+ `base-sepolia-rpc` if a private RPC exists) |
+| Tokyo, root | the cron wrapper `$OPS/base-vault-keeper-cron.sh` (runs the keeper as `vaultkeeper-base`, then restocks the desk, publishes, forwards alerts), the perp verifier, the dashboard | the platform seed (desk restocks), the pools' admin, guardian, deployer (as an encrypted keystore for forge), root's ssh key — never readable by `vaultkeeper-base` |
 
 Who is who (read from the chain 2026-12-03): the pools' admin `0x22c7…F533` (`$E/perp-admin.key`), operator
 `0xa6E9…Ecd7` (`$E/perp-operator.key`, VPS), the deployer `0x147F…B735` (`$E/deployer.env`: owner of the mock
@@ -35,7 +39,7 @@ from the visitor's wallet, no faucet.
 ## 1. Keys (Tokyo; prints addresses only; they never leave this host)
 
 ```bash
-cd /root/stocklana/repo
+cd $OPS/repo
 node scripts/base-vault-init.mjs keys --keeper-key $E/base-vault-keeper.key --desk-key $E/base-vault-desk.key --seed-key $E/base-vault-seed.key
 ```
 
@@ -45,7 +49,7 @@ The deployer's key reaches forge only as an encrypted keystore (Web3 secret stor
 under `$E`: their PATHS are on the command line, never the key.
 
 ```bash
-cd /root/stocklana/repo
+cd $OPS/repo
 node scripts/base-vault-init.mjs keystore --key $E/deployer.env --out $E/deployer.keystore.json --password-file $E/deployer.keystore.pass   # prints the address
 cd evm
 OPERATOR=$(cast call 0x834412789E5D585f4835670909f64Aaf6dacAC5F 'operator()(address)' --rpc-url "$RPC")
@@ -65,7 +69,7 @@ pool and every vault PROPOSE ADMIN (two steps: setup, step 4, accepts on each). 
 ## 3. Config (dry run first)
 
 ```bash
-cd /root/stocklana/repo
+cd $OPS/repo
 B=evm/broadcast/DeployVaults.s.sol/84532/run-latest.json
 EVM_CHAIN=base-sepolia node scripts/base-vault-init.mjs config --broadcast $B --seed-key $E/base-vault-seed.key          # read it
 EVM_CHAIN=base-sepolia node scripts/base-vault-init.mjs config --broadcast $B --seed-key $E/base-vault-seed.key --yes    # writes server/evm/chains.json
@@ -100,18 +104,18 @@ Base keeper user's home (root-owned, its own: the Solana keeper keeps its own co
 run moved out of the user lead (their `:47` run is in the 15:40–16:00 ET gap, where every request is refused):
 
 ```bash
-if [ -d /srv/vault-keeper-base/app ]; then
-  rsync -a --delete --exclude '*.test.mjs' server/ /srv/vault-keeper-base/app/server/
-  mkdir -p /srv/vault-keeper-base/app/evm /srv/vault-keeper-base/app/idl && rsync -a --delete evm/abi/ /srv/vault-keeper-base/app/evm/abi/ && rsync -a idl/sharepot_perp.json /srv/vault-keeper-base/app/idl/
-  chown -R root:root /srv/vault-keeper-base/app && chmod -R u+rwX,go+rX,go-w /srv/vault-keeper-base/app
-  install -m 0700 scripts/base-vault-keeper-cron.sh /root/stocklana/base-vault-keeper-cron.sh
-  install -m 0600 scripts/solana-vault-publish.py /root/stocklana/solana-vault-publish.py           # now also --kind evm
-  echo "Base vault keeper code on Tokyo updated to this version (/srv/vault-keeper-base/app)"
+if [ -d "$KEEPER_HOME/app" ]; then
+  rsync -a --delete --exclude '*.test.mjs' server/ "$KEEPER_HOME/app/server/"
+  mkdir -p "$KEEPER_HOME/app/evm" "$KEEPER_HOME/app/idl" && rsync -a --delete evm/abi/ "$KEEPER_HOME/app/evm/abi/" && rsync -a idl/sharepot_perp.json "$KEEPER_HOME/app/idl/"
+  chown -R root:root "$KEEPER_HOME/app" && chmod -R u+rwX,go+rX,go-w "$KEEPER_HOME/app"
+  install -m 0700 scripts/base-vault-keeper-cron.sh "$OPS/base-vault-keeper-cron.sh"
+  install -m 0600 scripts/solana-vault-publish.py "$OPS/solana-vault-publish.py"           # now also --kind evm
+  echo "Base vault keeper code on Tokyo updated to this version ($KEEPER_HOME/app)"
 fi
 # BLINE: '17,37 * * * * …perp-bot.mjs…' instead of '17,47' (and the same change in the sharepot crontab on the VPS)
 ```
 
-Then `/root/stocklana/deploy-base.sh`: the site restarts with the three new pools and the vaults (`/api/health`:
+Then `$OPS/deploy-base.sh`: the site restarts with the three new pools and the vaults (`/api/health`:
 `pools` = the new ones, `retiredPools` = the old ones, `vaults`, `usdc`, `userLeadSecs: 1200`), the daily job (VPS,
 unchanged cron line) schedules the new pools and keeps settling the old ones while they hold anything (once one holds
 nothing it schedules no new day, settles the ~2 weeks already scheduled, then leaves it), the Tokyo verifier
@@ -128,6 +132,27 @@ EVM_CHAIN=base-sepolia node scripts/base-vault-init.mjs seed --seed-key $E/base-
 $1,000 of test USDC in the stable vault and in each stock vault, never withdrawn (a vault whose members all leave
 keeps a NAV and a turnover cap; a fall before its exits fill is shared). Done where the seed already has shares or a
 deposit waiting.
+
+### 6a. More of the platform's money in one vault (`seed --top-up`; dry run first)
+
+A vault fills the thin side with V* ≈ half the lead, capped by its room: a stock vault puts at most its stock half into
+Long 2x (1x: its NAV ≈ 2 × what it fills), the stable vault its NAV less a 1 % reserve across all pools. The seed adds
+to ONE vault per call — USDC, and into a stock vault its stock too (the half/half at once, no desk trade before the
+next gap):
+
+```bash
+cd $OPS/repo
+T=(seed --top-up --seed-key $E/base-vault-seed.key)
+EVM_CHAIN=base-sepolia EVM_RPC_FILE=$SECRETS/base-sepolia-rpc node scripts/base-vault-init.mjs "${T[@]}" --vault NVDA --usdc 6250 --stock 45           # read it
+EVM_CHAIN=base-sepolia EVM_RPC_FILE=$SECRETS/base-sepolia-rpc node scripts/base-vault-init.mjs "${T[@]}" --vault NVDA --usdc 6250 --stock 45 --yes
+# the same for --vault TSLA, --vault META, --vault stable (USDC only)
+```
+
+It prints the close the deposit is priced at (before the user deadline, 15:40 New York: that day's close; in the gap:
+the next one), the deadline, and the vault's NAV and room after that close. A second run before that close sends
+nothing (the seed's deposit already waits for it); one while an earlier deposit is unpriced fails (PendingOtherDay).
+The money is the keeper's to use from the gap after that close has settled (~6 h 40 min after the bell) and the
+vault has priced it (its next run). Like the first seed, its shares are the platform's, labelled as ours on the pages.
 
 ## 6b. The old pools' treasury leaves them (after their users; dry run first)
 
@@ -165,25 +190,46 @@ cd $S/apps/sharepot && PERP_SCHEDULE_RETIRED=NVDA-old-8344 ALPACA_ENV_FILE=$S/se
 ## 7. The keeper on Tokyo (once; the order matters)
 
 ```bash
-cd /root/stocklana/repo
+cd $OPS/repo
 # its own user vaultkeeper-base, its home, its keys (prints paths and yes/no only). It must end with every "ok: … cannot
-# read …": root's ssh key, Telegram, the seed, the pools' admin/guardian/operator, the deployer, AND the Solana keeper's
-# keys for vaultkeeper-base and the Base keys for vaultkeeper (neither keeper can read the other chain's keys)
+# read …": every path of the operator env's deny list (root's ssh key, Telegram, the seed, the pools' admin/guardian/
+# operator, the deployer and every other key on the host), AND the Solana keeper's keys for vaultkeeper-base and the
+# Base keys for vaultkeeper (neither keeper can read the other chain's keys)
 bash scripts/base-vault-keeper-setup.sh
-# its code: the rsync block of step 5 (or deploy-base.sh again now that /srv/vault-keeper-base/app exists)
+# its code: the rsync block of step 5 (or deploy-base.sh again now that $KEEPER_HOME/app exists)
 # the site's data dir for the keeper's files exists (the site makes it at start: perp/base-sepolia/<stable vault>)
 SV=$(node -e 'console.log(require("./server/evm/chains.json")["base-sepolia"].stableVault.toLowerCase())')
-ssh -o BatchMode=yes -i /root/.ssh/sharepot_ops sharepot@207.180.222.242 "test -d ~/data/perp/base-sepolia/$SV && echo site data dir ok"
+ssh -o BatchMode=yes -i "$SSH_KEY" "$VPS" "test -d ~/data/perp/base-sepolia/$SV && echo site data dir ok"
 # a dry run as the keeper user: computes and prints the plan, sends and writes nothing
-(cd /srv/vault-keeper-base/app && runuser -u vaultkeeper-base -- env -i HOME=/srv/vault-keeper-base EVM_CHAIN=base-sepolia CLUSTER=base-sepolia DATA_DIR=/srv/vault-keeper-base/data ALPACA_ENV_FILE=/srv/vault-keeper-base/keys/alpaca-data.env /opt/node22/bin/node server/evm-vault/keeper.mjs plan | tail -5)
+(cd "$KEEPER_HOME/app" && runuser -u vaultkeeper-base -- env -i HOME="$KEEPER_HOME" EVM_CHAIN=base-sepolia CLUSTER=base-sepolia DATA_DIR="$KEEPER_HOME/data" ALPACA_ENV_FILE="$KEEPER_HOME/keys/alpaca-data.env" "$NODE_DIR/bin/node" server/evm-vault/keeper.mjs plan | tail -5)
 # one real run through the wrapper, then its log
-/root/stocklana/base-vault-keeper-cron.sh; tail -20 /root/stocklana/logs/vault-keeper-base-sepolia.log
-# the cron line (deploy/crontab-base-vault.txt): back up first, match on the wrapper's full path only
-crontab -l > /tmp/cron.bak && { crontab -l | grep -qF '/root/stocklana/base-vault-keeper-cron.sh' || (crontab -l; grep -v '^#' /root/stocklana/repo/deploy/crontab-base-vault.txt | grep -v '^\s*$') | crontab -; }
+"$OPS/base-vault-keeper-cron.sh"; tail -20 "$OPS/logs/vault-keeper-base-sepolia.log"
+# the cron line (deploy/crontab-base-vault.txt, the operator folder filled in): back up first, match on the wrapper's full path only
+crontab -l > /tmp/cron.bak && { crontab -l | grep -qF "$OPS/base-vault-keeper-cron.sh" || (crontab -l; echo "1-59/2 * * * * $OPS/base-vault-keeper-cron.sh") | crontab -; }
 ```
 
-The root crontab is watched by the sentinel (`/root/ops/crontab/`): one added line is taken into its baseline. The
-Tokyo dashboard (`/root/stocklana/dash/perp.py`) reads `/api/health`'s `vaultKeeper` on its own, as `sperp.py` does for
+### 7b. The keeper's thresholds per network (server/evm-vault/network-settings.json)
+
+The wrapper runs the keeper under `env -i` with its paths only, so a `VAULT_ENTER_BPS=…` in a crontab or a shell never
+reaches it. A network's own thresholds live in `server/evm-vault/network-settings.json`, keyed by `EVM_CHAIN`, and
+travel with the reviewed code: deploy-base.sh's rsync of `server/` into `$KEEPER_HOME/app` (root-owned,
+read-only to `vaultkeeper-base`: the keeper cannot change its own thresholds). Order: environment > the network's
+entry > config.mjs's defaults (20 % ahead for 3 closes in a row, out below 5 %: a network without an entry, mainnet's).
+Base Sepolia since 2026-12-06: `VAULT_ENTER_BPS 300`, `VAULT_EXIT_BPS 100`, `VAULT_STREAK 1` — a vault fills the thin
+side at the gap after the first settled close that shows its side 3 % ahead (and the final queue still does), and
+leaves once that lead is below 1 %. Each run logs what is in force:
+`settings: a vault enters once its side is 3% ahead for 1 close in a row and leaves below 1% (… from network-settings.json base-sepolia)`.
+The streaks are kept with the threshold they were counted at: after a change, the next run counts each pool again from
+its latest settled close (the log adds "counted again from this close at 3%"). Nothing else changes on the host: no
+wrapper, setup or crontab edit. Check after the deploy:
+
+```bash
+(cd "$KEEPER_HOME/app" && runuser -u vaultkeeper-base -- env -i HOME="$KEEPER_HOME" EVM_CHAIN=base-sepolia CLUSTER=base-sepolia DATA_DIR="$KEEPER_HOME/data" ALPACA_ENV_FILE="$KEEPER_HOME/keys/alpaca-data.env" "$NODE_DIR/bin/node" server/evm-vault/keeper.mjs plan | grep -E 'settings:|enters only|ahead')
+grep -E 'settings:|counted again' "$OPS/logs/vault-keeper-base-sepolia.log" | tail -5
+```
+
+The root crontab is watched by the host's crontab sentinel: one added line is taken into its baseline. The
+Tokyo dashboard (`$OPS/dash/perp.py`) reads `/api/health`'s `vaultKeeper` on its own, as `sperp.py` does for
 Solana: a stale or failing keeper, a missed gap, low or unknown ETH, an insolvent vault, the stable vault's sessions
 blocked by a late pool or a stuck transaction turns red and goes to Telegram.
 
@@ -194,12 +240,13 @@ blocked by a late pool or a stuck transaction turns red and goes to Telegram.
   `ageSecs` < 180, `keeperEth`/`deskEth` > 0.005, `missed`/`sessionsBlocked` false, `insolvent` [], `stuckTx` 0
   (`ok` is false when any of those is wrong; `error` is a kind such as `rpc` or `keys`, the message is in the Tokyo log).
 - `curl -s https://base.sharepot.xyz/api/vault-plan` is not `null` within 4 minutes: three pools, streaks, actions.
-- Tokyo `/root/stocklana/logs/vault-keeper-base-sepolia.log`: no `FAILED`; each run ends with `[vault publish] …:
+- Tokyo `$OPS/logs/vault-keeper-base-sepolia.log`: no `FAILED`; each run ends with `[vault publish] …:
   published …` and `[vault wrapper] keeper exit 0`; `[desk restock base-sepolia] desk stocked`.
-- `ps -o user= -C node` while it runs shows `vaultkeeper-base` (the Solana keeper: `vaultkeeper`); `/srv/vault-keeper-base/keys/`
-  has no `base-vault-seed.key`, `/srv/vault-keeper/keys/` no Base key.
+- `ps -o user= -C node` while it runs shows `vaultkeeper-base` (the Solana keeper: `vaultkeeper`); `$KEEPER_HOME/keys/`
+  has no `base-vault-seed.key`, the Solana keeper's (`$SHAREPOT_SOLANA_KEEPER_HOME/keys/`) no Base key.
 - After the first close of the new pools (the evening after the deploy): the vaults' days priced (`/api/vault-events?v=stable`:
-  `Closed`), the stock vaults half/half (`Traded`). After three closes with a side 20 % ahead the vaults act in the gap
+  `Closed`), the stock vaults half/half (`Traded`). Once a side is ahead by the network's threshold for its streak of
+  settled closes (Base Sepolia: 3 % after one close, 7b; the defaults: 20 % for three) the vaults act in the gap
   (20 min before the bell): the log shows the decisions and `desk +x.xx%`; after the cutoff `vaultKeeper[*].lastGap.result`
   is `done` or `none` (`missed` also sends a Telegram).
 - The old pools: `/api/days?pool=0x8344…` still answers; the job's log says `retired and empty …` once one holds nothing.
@@ -227,7 +274,7 @@ blocked by a late pool or a stuck transaction turns red and goes to Telegram.
   last one the node took and 25 % over the chain's fee, never above `VAULT_MAX_FEE_GWEI` (5) nor 10 % of the key's ETH
   (`VAULT_MAX_FEE_BALANCE_BPS`); at that cap it stops and the Telegram "a stuck transaction needs a human" gives the
   steps: ETH to the key (the cap follows its balance and the keeper tries again by itself), or by hand on Tokyo:
-  `cd /root/stocklana/repo && EVM_CHAIN=base-sepolia EVM_RPC_FILE=/root/stocklana/secrets/base-sepolia-rpc node scripts/base-vault-init.mjs unstick --key $E/base-vault-keeper.key --nonce <n> --max-fee-gwei <g>`
+  `cd $OPS/repo && EVM_CHAIN=base-sepolia EVM_RPC_FILE=$SECRETS/base-sepolia-rpc node scripts/base-vault-init.mjs unstick --key $E/base-vault-keeper.key --nonce <n> --max-fee-gwei <g>`
   (prints what it would send; `--yes` sends). Nothing else is sent from that key until the nonce is used.
 - Alerts (Tokyo `tg-notify.sh`, keys per kind): a run failing for 30 min, a failure inside a gap, a missed close, the
   keeper's or the desk's ETH below 0.005, an empty gap, a trade that did not fit the turnover cap (once per vault, pool
@@ -248,7 +295,7 @@ blocked by a late pool or a stuck transaction turns red and goes to Telegram.
 ## Rollback
 
 Vaults off without touching the chain: empty `usdc` and `stableVault` in `server/evm/chains.json`, deploy, remove the
-keeper's line from Tokyo's root crontab (by its full path, `/root/stocklana/base-vault-keeper-cron.sh`; back up first).
+keeper's line from Tokyo's root crontab (by its full path, `$OPS/base-vault-keeper-cron.sh`; back up first).
 The new pools keep running as pools (the site shows them; their user lead stays: `setUserLead(0)` by the admin turns it
 off). To bring the old pools back as live ones, remove their `retired` flags (and the new pools' entries) in the same
 commit. Members' money stays in the vaults: withdrawals keep working on-chain; claims need USDC in the vault (a keeper

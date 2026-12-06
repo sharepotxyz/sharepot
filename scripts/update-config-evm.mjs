@@ -1,6 +1,6 @@
 // Admin: change the EVM pot's config (SharePot.sol updateConfig). Reads the current values, applies key=value
-// overrides, sends; unspecified fields keep their values. The admin key lives on Tokyo (secrets/evm/deployer.env).
-//   EVM_CHAIN=robinhood-testnet EVM_ADMIN_KEY_FILE=/root/stocklana/secrets/evm/deployer.env \
+// overrides, sends; unspecified fields keep their values. The admin key lives on Tokyo (evm/deployer.env in the secrets folder, $SECRETS).
+//   EVM_CHAIN=robinhood-testnet EVM_ADMIN_KEY_FILE=$SECRETS/evm/deployer.env \
 //     node scripts/update-config-evm.mjs disputeWindowSecs=21600 [proposer=0x… treasury=0x… feeBps=300 earlyBirdDiscountBps=100 earlyBirdSecs=21600 minBet=<raw>] [paused=true|false] [newAdmin=0x…]
 //   DRY_RUN=1 prints what it would send.
 import { walletFor, readConfig, send, CHAIN_KEY, explorerTx } from "../server/evm/chain.mjs";

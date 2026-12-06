@@ -3,7 +3,8 @@
 # against a real SharePotPerp on a local anvil chain; the days and checks are in scripts/perp-ledger-e2e.mjs.
 # Exit 0 only when every check holds.   Usage: bash scripts/perp-ledger-e2e.sh   (PERP_LEDGER_SRC=<file> checks another copy)
 set -euo pipefail
-export PATH=/root/stocklana/tools/node22/bin:$HOME/.foundry/bin:$PATH
+. "$(dirname "$0")/ops-env.sh"; ops_env SHAREPOT_OPS_DIR   # this host's paths (deploy/ops-env.md)
+export PATH=$SHAREPOT_OPS_DIR/tools/node22/bin:$HOME/.foundry/bin:$PATH
 R=$(cd "$(dirname "$0")/.." && pwd); D=$(mktemp -d); RPC=http://127.0.0.1:${PERP_LEDGER_E2E_PORT:-8547}
 MN="test test test test test test test test test test test junk"
 K0=$(cast wallet private-key --mnemonic "$MN" --mnemonic-index 0)

@@ -1,10 +1,10 @@
 # SharePot Vaults on Base — contract spec (evm/)
 
 Status: built 2026-12-03 on branch `base-vault`; hardened the same day after the pre-launch audit of the Base vaults
-(`/root/ops/audit/sharepot-base/20261203-1241`, §9: every finding, its fix and its test) and after the second-round
+(audit archive `sharepot-base/20261203-1241`, §9: every finding, its fix and its test) and after the second-round
 review of those fixes (`…/fix-review`, §9b). This is the Base (EVM, Solidity/Foundry) port of the Solana vaults: read
 `programs/sharepot-vault/SPEC.md` first — its design, its invariants and its "Deviations" 1–24 (three audits,
-`/root/ops/audit/sharepot-solana/20261202-2137`) all carry over unless this file says otherwise. Every attack found
+audit archive `sharepot-solana/20261202-2137`) all carry over unless this file says otherwise. Every attack found
 in those audits is ported as a test that fails on the naive version and passes here (`test/VaultAttacks.t.sol`,
 mutation groups N01–N16 below).
 
