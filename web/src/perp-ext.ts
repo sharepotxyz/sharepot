@@ -59,6 +59,8 @@ export const deadlineText = (ts: number) => {
 export const requestEnd = (cutoff: number, pool?: { address: string; retired?: boolean }) => cutoff - (leadOf(pool) ?? 0);
 /** After a close time shown for a close still ahead: until when requests for it are taken ("" = until the bell).
  *  (`_now` is the caller's clock; the deadline is checked on the chain's, see `offset`.) */
+/** The close an entry or exit fills at, when it is not simply the open day's time (sperp-ext: an idle demo day). */
+export const closeTime = (_st: St): string | null => null;
 export const deadlineNote = (cutoff: number, _now: number, pool?: { address: string; retired?: boolean }) => {
   const lead = leadOf(pool);
   if (!lead) return "";

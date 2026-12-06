@@ -242,8 +242,8 @@
   "ord.amtNeg": "數量不能是負的。",
   "ord.amtNotNum": "請輸入像 10 或 10.5 的數字。",
   "mk.proposed": "{date} 收盤的代幣價值 {price} 已送出，沒有異議的話 {time} 對帳",
-  "wait.dispute.in": "這次收盤的代幣價值 {px} 已送上鏈，正在 {h} 小時異議期（價值錯了可以駁回）；{time} 結束後自動進場，不用做任何事。",
-  "wait.dispute.out": "這次收盤的代幣價值 {px} 已送上鏈，正在 {h} 小時異議期（價值錯了可以駁回）；{time} 結束後出場，再回來提領。",
+  "wait.dispute.in": "這次收盤的代幣價值 {px} 已送上鏈，正在異議期（{h}）（價值錯了可以駁回）；{time} 結束後自動進場，不用做任何事。",
+  "wait.dispute.out": "這次收盤的代幣價值 {px} 已送上鏈，正在異議期（{h}）（價值錯了可以駁回）；{time} 結束後出場，再回來提領。",
   "va.err.negative": "數量不能是負的。",
   "va.err.zero": "請輸入大於零的數量。",
   "va.err.decimals": "小數最多 {n} 位。",
@@ -295,5 +295,6 @@
   "demo.hrs": "{n} 小時",
   "demo.idle": "依需求",
   "demo.idleSub": "第一筆請求後約 {len}",
-  "demo.idleNote": "第一筆請求後約 {len} 收盤（沒人使用則在 {time}）"
+  "demo.idleNote": "第一筆請求後約 {len} 收盤（沒人使用則在 {time}）",
+  "demo.closeAt": "這個示範日（第一筆申請後約 {len}）"
 }

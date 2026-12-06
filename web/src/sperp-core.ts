@@ -149,7 +149,7 @@ export function waitWhy(ep: Ep, dir: "in" | "out", now: number, dispute: number)
   if (ep.state === SCHEDULED) return pt("wait.noPrice");
   if (ep.state !== PROPOSED) return "";
   const end = ep.proposedAt + dispute;
-  return now < end ? pt(`wait.dispute.${dir}`, { px: usd(Number(ep.value) / 1e8), h: Math.round(dispute / 3600), time: fmtTime(end) }) : pt(`wait.settling.${dir}`);
+  return now < end ? pt(`wait.dispute.${dir}`, { px: usd(Number(ep.value) / 1e8), h: durText(dispute), time: fmtTime(end) }) : pt(`wait.settling.${dir}`);
 }
 
 const toEp = (d: RDay): Ep => ({ day: d.day, cutoff: d.cutoff, state: d.state, proposedAt: d.proposedAt, value: d.value, rolledTo: d.rolledTo });
