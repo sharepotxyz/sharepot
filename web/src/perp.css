@@ -122,6 +122,14 @@ code.mono{font-size:12.5px;background:var(--surface2);padding:1px 5px;border-rad
 .pdayh{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px}.pdayh h2{margin:0}
 .pevid{margin-top:12px;padding-top:12px;border-top:1px solid var(--line);display:grid;gap:8px}
 .ptx{margin-top:8px}
+/* a stock's older pools on /history, each folded */
+.pold{margin-top:26px;padding-bottom:8px}.pold>h2{margin:0 0 4px}.pold>.note{margin:0 0 10px;max-width:760px}
+.pold1{border:1px solid var(--line);border-radius:14px;background:var(--surface);padding:0 14px;margin-top:10px}
+.pold1>summary{cursor:pointer;min-height:48px;display:flex;align-items:center;gap:4px 12px;flex-wrap:wrap;padding:8px 0;list-style:none}
+.pold1>summary::-webkit-details-marker{display:none}.pold1>summary::before{content:"▸";color:var(--dim);width:10px}.pold1[open]>summary::before{content:"▾"}
+.pold1[open]>summary{border-bottom:1px solid var(--line);margin-bottom:12px}
+.pold1>.phist>.note:first-child{margin:0}
+.pold-jump{margin:10px 0 14px}
 
 /* my activity */
 .ptbl{overflow-x:auto}
