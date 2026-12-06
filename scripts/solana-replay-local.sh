@@ -7,7 +7,8 @@
 # 22045) and ledger (REP_DIR, default /tmp/sperp-replay-local); leaves nothing running. About 8 minutes.
 #   anchor build -p sharepot_perp && scripts/solana-replay-local.sh
 set -euo pipefail
-export PATH=/root/stocklana/tools/node22/bin:/root/.cargo/bin:/root/.local/share/solana/install/active_release/bin:$PATH
+. "$(dirname "$0")/ops-env.sh"; ops_env SHAREPOT_OPS_DIR   # this host's paths (deploy/ops-env.md)
+export PATH=$SHAREPOT_OPS_DIR/tools/node22/bin:$HOME/.cargo/bin:$HOME/.local/share/solana/install/active_release/bin:$PATH
 unset NODE_CHANNEL_FD
 cd "$(dirname "$0")/.."
 PROGRAM_ID=HyjRRsY22B6WBYqUH44ztH2J77E7kMNQ4A24rYcVzQ7X
