@@ -102,9 +102,9 @@ export function budgetAlerted(b) { b.state.alerted = true; writeAtomic(b.file, J
 
 /** Pure: the block ranges to read for exits since the last read. `cursor` = the first block not read yet (null: none
  *  read), `overlap` blocks are read again each time (a public node behind the head answers an empty list for the newest
- *  ones), at most `maxSpan` blocks back from `head` (older blocks, after a long stop, are not read: an exit asked then
+ *  ones: 600 blocks, two minutes of Base Sepolia, are asked again), at most `maxSpan` blocks back from `head` (older blocks, after a long stop, are not read: an exit asked then
  *  closes its day at its idle cutoff instead), in windows of `window`. */
-export function logRanges({ cursor, head, overlap = 200, maxSpan = 50_000, lookback = 3_000, window = 200 }) {
+export function logRanges({ cursor, head, overlap = 600, maxSpan = 50_000, lookback = 3_000, window = 200 }) {
   const from = Math.max(0, cursor == null ? head - lookback : Math.max(cursor - overlap, head - maxSpan));
   const out = [];
   for (let a = from; a <= head; a += window) out.push([a, Math.min(head, a + window - 1)]);

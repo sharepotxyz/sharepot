@@ -93,9 +93,10 @@ test("a day's entries: any bucket of any tier with tokens queued (struct or tupl
 });
 
 test("exit log ranges: from the last block read (less an overlap), a first read looks back a little, a long stop is cut", () => {
-  assert.deepEqual(R.logRanges({ cursor: 1_000, head: 1_150, window: 200 }), { from: 800, ranges: [[800, 999], [1000, 1150]], skipped: 0 });
+  assert.deepEqual(R.logRanges({ cursor: 1_000, head: 1_150, overlap: 200, window: 200 }), { from: 800, ranges: [[800, 999], [1000, 1150]], skipped: 0 });
+  assert.equal(R.logRanges({ cursor: 10_000, head: 10_050 }).from, 9_400, "by default the last 600 blocks (two minutes) are read again");
   assert.equal(R.logRanges({ cursor: null, head: 10_000 }).from, 7_000);
-  const far = R.logRanges({ cursor: 1_000, head: 200_000, maxSpan: 50_000, window: 1_000_000 });
+  const far = R.logRanges({ cursor: 1_000, head: 200_000, overlap: 200, maxSpan: 50_000, window: 1_000_000 });
   assert.equal(far.from, 150_000); assert.equal(far.skipped, 149_200); assert.equal(far.ranges.length, 1);
 });
 
