@@ -34,6 +34,9 @@
 // vault's own events keep their newest VAULT_EVENTS_MAX in a bucket members' requests never count against; members'
 // rows keep their newest VAULT_ROWS_PER_ADDRESS per address, and past VAULT_MEMBER_ROWS_MAX for the vault the longest
 // histories lose their oldest rows first (a flood from many addresses cannot push out a member with a few rows).
+//   /api/replay-file?pool=0x…|s=SYM  a demo replay pool's recorded sessions (server/evm/replay.mjs), byte for byte;
+//                             /api/health `replayPools` lists those pools (indexed and served like the others, each on
+//                             its own: never in `pools`, the vaults, the keeper's health or anything summed across pools)
 //   /api/gas (POST)           {address}: a little test ETH for fees (test networks only)
 //   /api/feedback (POST)      free-text feedback
 // The event index (DATA_DIR/perp/<chain>/<pool>/events.jsonl, one per pool) is kept by this process: every 30 s it reads
@@ -48,7 +51,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { createPublicClient, http as viemHttp } from "viem";
 import { CHAIN_KEY, chainCfg, publicClient, walletFor } from "./chain.mjs";
-import { perpAbi, readEpoch, readState, POOLS, PLACEHOLDERS, poolDir, CAL } from "./perp.mjs";
+import { perpAbi, readEpoch, readState, POOLS, PLACEHOLDERS, REPLAY_POOLS, assertReplayConfig, poolDir, CAL } from "./perp.mjs";
+import { loadFixture } from "../solana-perp/replay.mjs";
 import { STABLE_VAULT, USDC, VAULTS_ON, VAULTS_DEPLOY_BLOCK, vaultList, stableVaultAbi, stockVaultAbi } from "../evm-vault/vchain.mjs";
 import { notify } from "../notify.mjs";
 import { memberRowsToDrop } from "../vault-index.mjs";
@@ -59,6 +63,7 @@ const PORT = Number(process.env.PORT ?? 5043);
 const STATIC = path.resolve(process.env.STATIC_DIR ?? new URL("../../web/dist-base", import.meta.url).pathname);
 const DATA = process.env.DATA_DIR ?? path.join(process.cwd(), "data");
 if (!POOLS.length) throw new Error(`chains.json ${CHAIN_KEY}: no perp pools`);
+assertReplayConfig();   // a demo replay pool's entry that is wrong: fix it rather than serve without it
 // Wallets that are ours, shown as such on the site: the demo bots and the vaults' platform seed (chains.json
 // perpDemoWallets) and the treasury (read from the first live pool; every live pool has the same: the platform's fee
 // account since 2026-12-04; the vaults are fee-free as listed vaults). The contest's rules disqualify presenting them as users.
@@ -149,15 +154,16 @@ const plain = (v) => (typeof v === "bigint" ? v.toString() : typeof v === "strin
 const rowKey = (r) => `${r.tx}:${r.li}`;
 const readJsonl = (f) => (fs.existsSync(f) ? fs.readFileSync(f, "utf8").split("\n").filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean) : []);
 
-/** Everything the site keeps per pool. */
-const SITES = POOLS.map((pool) => {
+/** Everything the site keeps per pool: the live and retired pools, then the demo replay pools (perp.mjs REPLAY_POOLS). */
+const SITES = [...POOLS, ...REPLAY_POOLS].map((pool) => {
   const dir = poolDir(pool, DATA), eventsFile = path.join(dir, "events.jsonl");
   const events = readJsonl(eventsFile);
   return { pool, dir, eventsFile, cursorFile: path.join(dir, "events.cursor"), events, seenKeys: new Set(events.map(rowKey)), lastSyncAt: 0, syncError: "", daysCache: null, daysAt: 0, daysInFlight: null };
 });
-const LIVE = SITES.filter((S) => !S.pool.retired);
+const LIVE = SITES.filter((S) => !S.pool.retired && !S.pool.replay);
+const REPLAYS = SITES.filter((S) => S.pool.replay);
 if (!LIVE.length) throw new Error(`chains.json ${CHAIN_KEY}: every deployed perp pool is retired${PLACEHOLDERS.length ? ` and the new pools (${PLACEHOLDERS.join(", ")}) are placeholders: fill in their addresses first (deploy/base-vault.md)` : ""}`);
-const BY_SYMBOL = new Map(LIVE.map((s) => [s.pool.symbol, s]));
+const BY_SYMBOL = new Map([...LIVE, ...REPLAYS].map((s) => [s.pool.symbol, s]));
 const BY_ADDRESS = new Map(SITES.map((s) => [s.pool.address.toLowerCase(), s]));
 /** The pool a request names: ?pool=<address> (any, retired too), else ?s=<SYMBOL> (a live one), else the first live
  *  one; null when the name is not one of ours. */
@@ -311,6 +317,7 @@ async function readDays(S) {
       evidence: evidenceSummary(S, e.day) });
   }
   S.daysCache = { at: Math.floor(now), symbol: pool.symbol, tokenSymbol: pool.tokenSymbol, pool: pool.address, retired: pool.retired, explorer: chainCfg.explorer, feed: pool.feed, disputeWindowSecs: st.disputeWindowSecs,
+    replay: pool.replay ? REPLAY_LIST.find((r) => r.pool === pool.address) ?? null : null,
     indexedAt: S.lastSyncAt ? Math.floor(S.lastSyncAt / 1000) : null, days: out.reverse() };
   S.daysAt = Date.now();
   return S.daysCache;
@@ -409,7 +416,7 @@ function activity(addr) {
     const mine = S.events.filter((r) => USER_EVENTS.has(r.ev) && r.a.user === a).map((r) => ({ sym: S.pool.symbol, pool, ev: r.ev, ts: r.ts, tx: r.tx, day: Number(r.a.day), tier: Number(r.a.tier),
       amount: r.a.amount ?? null, shares: r.a.shares ?? null, tokens: r.ev === "DepositCancelled" ? r.a.refund ?? null : r.a.tokens ?? null }));
     const sum = (ev, f) => mine.filter((r) => r.ev === ev).reduce((s, r) => s + BigInt(r[f] ?? 0), 0n);
-    pools[pool] = { symbol: S.pool.symbol, retired: S.pool.retired, deposited: sum("DepositRequested", "amount").toString(), withdrawn: (sum("Claimed", "tokens") + sum("DepositCancelled", "tokens")).toString() };
+    pools[pool] = { symbol: S.pool.symbol, retired: S.pool.retired, ...(S.pool.replay ? { replay: true, name: S.pool.name } : {}), deposited: sum("DepositRequested", "amount").toString(), withdrawn: (sum("Claimed", "tokens") + sum("DepositCancelled", "tokens")).toString() };
     rows.push(...mine);
   }
   return { address: a, indexedAt: indexedAt(), pools, rows: rows.sort((x, y) => y.ts - x.ts || y.day - x.day) };
@@ -500,6 +507,11 @@ function serveStatic(req, res, p) {
 // `pools`: the live (version 2) pools; `retiredPools`: the older ones, exit and withdrawal only (VAULT-INTERFACE.md)
 const POOL_LIST = POOLS.filter((p) => !p.retired).map((p) => ({ symbol: p.symbol, tokenSymbol: p.tokenSymbol, pool: p.address, token: p.token, ...(p.stockVault ? { stockVault: p.stockVault } : {}) }));
 const RETIRED_LIST = POOLS.filter((p) => p.retired).map((p) => ({ symbol: p.symbol, tokenSymbol: p.tokenSymbol, pool: p.address, token: p.token, retired: true }));
+// the demo replay pools: what each replays (the recorded file's sessions) and how long its days are
+const replayInfo = (p) => { let fx = null; try { fx = loadFixture(p.replay.fixture); } catch (e) { log(`replay pool ${p.symbol}: ${e.message}`); }
+  return { symbol: p.symbol, name: p.name, tokenSymbol: p.tokenSymbol, pool: p.address, token: p.token, stock: fx?.doc.symbol ?? null, daySecs: p.replay.daySecs, idleSecs: p.replay.idleSecs, file: p.replay.fixture,
+    fileSha256: fx?.sha256 ?? null, sessions: fx?.n ?? null, from: fx?.sessions[1]?.date ?? null, to: fx?.sessions[fx.n]?.date ?? null, verified: false }; };
+const REPLAY_LIST = REPLAY_POOLS.map(replayInfo);
 const VAULTS = VAULTS_ON ? { stable: STABLE_VAULT, stock: vaultList().filter((v) => v.kind === "stock").map((v) => ({ symbol: v.symbol, vault: v.vault, pool: v.pool })) } : null;
 const server = http.createServer(async (req, res) => {
   let url; try { url = new URL(req.url, "http://x"); } catch { res.writeHead(400, { "content-type": "text/plain" }); return res.end("bad request"); }
@@ -509,7 +521,7 @@ const server = http.createServer(async (req, res) => {
     if (p === "/api/health") {
       const keeper = VAULTS ? keeperHealth() : [];
       return json(res, 200, { ok: !keeper.some((k) => k.bad), chain: CHAIN_KEY, chainId: chainCfg.chainId, perp: LIVE[0].pool.address, pools: POOL_LIST, retiredPools: RETIRED_LIST, faucet: !!faucet, demoWallets: DEMO, testWallets: TEST_WALLETS, treasury: TREASURY, country: country(req) || null, blocked: isBlocked(req), indexedAt: indexedAt(), indexBehind: [...SITES, ...VSTORES].some((S) => !!S.syncError),
-        vaults: VAULTS, usdc: USDC, userLeadSecs: USER_LEAD, vaultKeeper: keeper });
+        vaults: VAULTS, usdc: USDC, userLeadSecs: USER_LEAD, vaultKeeper: keeper, replayPools: REPLAY_LIST });
     }
     if (p === "/api/vault-plan") {
       chargeRead(req);
@@ -545,6 +557,14 @@ const server = http.createServer(async (req, res) => {
       if (!fs.existsSync(f)) return json(res, 404, { error: "no evidence for that day yet" });
       res.writeHead(200, { "content-type": "application/json", "cache-control": "public, max-age=3600", ...SEC });
       return res.end(fs.readFileSync(f));   // the exact bytes that were hashed: re-encoding them would break the check
+    }
+    // a demo replay pool's recorded sessions, byte for byte (its sha256 is in every day's evidence: replay.fileSha256)
+    if (p === "/api/replay-file") {
+      const S = siteFor(url);
+      if (!S?.pool.replay) return json(res, 404, { error: `no replay pool by that name (${REPLAY_POOLS.map((x) => x.symbol).join(", ") || "none"})` });
+      chargeRead(req);
+      res.writeHead(200, { "content-type": "application/json", "cache-control": "public, max-age=3600", ...SEC });
+      return res.end(fs.readFileSync(path.resolve(new URL("../..", import.meta.url).pathname, S.pool.replay.fixture)));
     }
     const ac = p.match(/^\/api\/activity\/(0x[0-9a-fA-F]{40})$/);
     if (ac) { chargeRead(req); return json(res, 200, activity(ac[1])); }

@@ -14,6 +14,7 @@ import { spawn } from "node:child_process";
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "perp-site-test-"));
 const LIVE = "0xa5f0cf6adce0d99ae716c108f5df2bfeb85f4e45", OLD = "0x834412789E5D585f4835670909f64Aaf6dacAC5F", TSLA = "0xa75b457a5b12e4482a165a07594a146bdcb95dc0";
+const DEMO = "0x2222222222222222222222222222222222222222";   // the demo replay pool (replayPools)
 const TOKEN = "0xdFe9b139A9DA77Fe3de7Bc4656443c934b497915", TTOKEN = "0x1cC48bc9193f92aF35B254f4e0DE3fECD68712D6";
 const freePort = () => new Promise((r) => { const s = net.createServer().listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => r(p)); }); });
 const dir = (a) => path.join(tmp, "data", "perp", "sitetest", a.toLowerCase());
@@ -27,10 +28,10 @@ test.before(async () => {
     { symbol: "NVDA", tokenSymbol: "NVDAc", pool: LIVE, token: TOKEN, deployBlock: 1 },
     { symbol: "TSLA", tokenSymbol: "TSLAc", pool: TSLA, token: TTOKEN, deployBlock: 1 },
     { symbol: "NVDA", tokenSymbol: "NVDAc", pool: OLD, token: TOKEN, deployBlock: 1, retired: true },
-  ] } }));
+  ], replayPools: [{ symbol: "REPLAY", name: "NVDA replay (demo)", tokenSymbol: "NVDAc", pool: DEMO, token: TOKEN, deployBlock: 1, replay: { fixture: "server/fixtures/nvda-replay.json", daySecs: 300, idleSecs: 86400 } }] } }));
   fs.mkdirSync(path.join(tmp, "static"));
   // day 3 of each NVDA pool: different files (the retired pool's 20 Nov, the live pool's own day 3)
-  for (const [a, body] of [[LIVE, '{"symbol":"NVDA","date":"2026-12-08"}'], [OLD, '{"symbol":"NVDA","date":"2026-11-20","close":125.53}'], [TSLA, '{"symbol":"TSLA","date":"2026-12-08"}']]) {
+  for (const [a, body] of [[LIVE, '{"symbol":"NVDA","date":"2026-12-08"}'], [OLD, '{"symbol":"NVDA","date":"2026-11-20","close":125.53}'], [TSLA, '{"symbol":"TSLA","date":"2026-12-08"}'], [DEMO, '{"symbol":"NVDA","date":"2026-09-15","replay":{"day":3}}']]) {
     fs.mkdirSync(dir(a), { recursive: true }); fs.writeFileSync(path.join(dir(a), "evidence-3.json"), body);
   }
   site = spawn(process.execPath, [new URL("./perp-site.mjs", import.meta.url).pathname], { env: { ...process.env, EVM_CHAINS: path.join(tmp, "chains.json"), EVM_CHAIN: "sitetest", EVM_RPC: rpc, PORT: String(port),
@@ -66,4 +67,22 @@ test("evidence: an address that is not one of the pools, a missing day, an unkno
   assert.equal((await get("/api/evidence/0x0000000000000000000000000000000000000001/3")).status, 404);
   assert.equal((await get(`/api/evidence/${OLD}/4`)).status, 404);
   assert.equal((await get("/api/evidence/AAPL/3")).status, 404);
+});
+
+test("the demo replay pool: listed apart in /api/health (never in pools), its recorded file served byte for byte, its own evidence by address and symbol", async () => {
+  const h = JSON.parse((await get("/api/health")).body);
+  assert.deepEqual(h.pools.map((p) => p.symbol), ["NVDA", "TSLA"], "live pools only");
+  assert.ok(!h.retiredPools.some((p) => p.pool.toLowerCase() === DEMO));
+  assert.equal(h.replayPools.length, 1);
+  const r = h.replayPools[0];
+  assert.deepEqual([r.symbol, r.name, r.pool, r.token, r.stock, r.daySecs, r.idleSecs, r.sessions, r.from, r.to, r.file], ["REPLAY", "NVDA replay (demo)", DEMO, TOKEN, "NVDA", 300, 86400, 60, "2026-09-11", "2026-12-04", "server/fixtures/nvda-replay.json"]);
+  assert.ok(!h.vaultKeeper.some((k) => k.pool === DEMO), "no vault keeper health for it");
+  const file = await get(`/api/replay-file?pool=${DEMO}`);
+  assert.equal(file.status, 200); assert.equal(file.body, fs.readFileSync(new URL("../fixtures/nvda-replay.json", import.meta.url), "utf8"));
+  assert.equal((await get("/api/replay-file?s=REPLAY")).body, file.body);
+  assert.equal((await get("/api/replay-file?s=NVDA")).status, 404, "a live pool has no replay file");
+  assert.equal((await get("/api/replay-file")).status, 404);
+  assert.equal((await get(`/api/evidence/${DEMO}/3`)).body, '{"symbol":"NVDA","date":"2026-09-15","replay":{"day":3}}');
+  assert.equal((await get("/api/evidence/REPLAY/3")).body, '{"symbol":"NVDA","date":"2026-09-15","replay":{"day":3}}');
+  assert.equal((await get("/api/evidence/3")).body, '{"symbol":"NVDA","date":"2026-12-08"}', "the bare day is still the first live pool's");
 });

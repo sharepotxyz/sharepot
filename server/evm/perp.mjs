@@ -100,6 +100,35 @@ export const POOLS = (chainCfg.perps ?? []).filter((p) => isAddr(p.pool) && /^[A
 }));
 /** Pools listed but not deployed yet (placeholders): their symbols, for messages. */
 export const PLACEHOLDERS = (chainCfg.perps ?? []).filter((p) => !isAddr(p.pool) && p.retired !== true).map((p) => p.symbol);
+/** The demo replay pools (chains.json `replayPools`: { symbol, name, tokenSymbol, pool, token, deployBlock, replay:
+ *  { fixture, daySecs, idleSecs } }): a SharePotPerp contract on the same chain and the same test stock token as a live
+ *  pool, whose value moves by a stock's real past total return replayed in order, on a clock that runs on demand
+ *  (server/evm/replay.mjs). Never in POOLS: this job, its verifier, the vaults and their keeper, the dashboards and the
+ *  bots (unless BOT_REPLAY) only see POOLS; the site and `replay.mjs` see these too. `daySecs`: how long after a day's
+ *  first request it closes (300); `idleSecs`: the cutoff of a day nobody has used yet (86400; at least the contract's
+ *  6 h between scheduled cutoffs, at most 29 days). A bad entry is left out and named in REPLAY_ERRORS: the replay job
+ *  and the site refuse to start with one, while this daily job, its verifier and the vault keeper never depend on the
+ *  demo pool's config (a mistake there must not stop the live pools). */
+export const REPLAY_ERRORS = [];
+export const REPLAY_POOLS = (chainCfg.replayPools ?? []).filter((p) => isAddr(p.pool)).flatMap((p) => { try { return [replayPoolOf(p)]; } catch (e) { REPLAY_ERRORS.push(e.message); return []; } });
+function replayPoolOf(p) {
+  const where = `chains.json ${CHAIN_KEY} replay pool ${p.symbol ?? "?"}`;
+  if (!/^[A-Z]{1,6}$/.test(p.symbol ?? "") || !/^[A-Za-z]{1,8}$/.test(p.tokenSymbol ?? "") || !isAddr(p.token)) throw new Error(`${where}: bad symbol, tokenSymbol or token`);
+  if (POOLS.some((q) => q.symbol === p.symbol || q.address.toLowerCase() === p.pool.toLowerCase())) throw new Error(`${where}: a live or retired pool's symbol or address`);
+  if (!POOLS.some((q) => !q.retired && q.token.toLowerCase() === p.token.toLowerCase())) throw new Error(`${where}: its token is not a live pool's token`);
+  const daySecs = Number(p.replay?.daySecs ?? 300), idleSecs = Number(p.replay?.idleSecs ?? 86_400), fixture = String(p.replay?.fixture ?? "");
+  if (!Number.isSafeInteger(daySecs) || daySecs < 10 || !Number.isSafeInteger(idleSecs) || idleSecs < Math.max(2 * daySecs, 6 * 3600 + 60) || idleSecs > 29 * 86_400
+    || !/^[\w./-]+\.json$/.test(fixture) || fixture.includes("..")) throw new Error(`${where}: bad replay settings`);
+  return { symbol: p.symbol, tokenSymbol: p.tokenSymbol, address: p.pool, token: p.token, deployBlock: Number(p.deployBlock ?? 0), feed: null, mainnetToken: null, retired: false,
+    label: p.symbol, stockVault: null, name: String(p.name ?? `${p.symbol} (demo)`).slice(0, 40), replay: { fixture, daySecs, idleSecs } };
+}
+/** Stops a process that serves or runs the demo pools when their config is wrong (the replay job, the site). */
+export function assertReplayConfig() { if (REPLAY_ERRORS.length) throw new Error(REPLAY_ERRORS.join("; ")); }
+/** The replay pools a `replay.mjs` run works on: all, or only PERP_SYMBOL's. */
+export function selectedReplayPools() {
+  const only = (process.env.PERP_SYMBOL ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+  return only.length ? REPLAY_POOLS.filter((p) => only.includes(p.label)) : REPLAY_POOLS;
+}
 
 // ---------------------------------------------------------------- the calendar (real, or a local test's fake one)
 /**
