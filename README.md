@@ -3,7 +3,7 @@
 **A daily-settled perpetual pool for SPY on Solana · Solana Perps and Prediction Markets hackathon · live on devnet:
 <https://solana.sharepot.xyz>**
 
-**Demo video (2:34, a whole cycle on the live site):** <https://x.com/OpjJames/status/2129865455515161060>
+**Demo video (2:35, a whole cycle on the live site):** <https://youtu.be/JdhMoNvq5gs>
 
 The Fed announces its decision on Wednesday, December 9. You hold SPY in your Solana wallet as SPYx, the xStocks
 token, and you don't want to sell it and buy it back later.
