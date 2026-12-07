@@ -17,3 +17,16 @@
 # The independent check runs on the OTHER host (Tokyo, root crontab), with the pool admin's key that lives only there:
 #   3,13,23,33,43,53 * * * * $SHAREPOT_OPS_DIR/verify-cron-perp.sh >> $SHAREPOT_OPS_DIR/logs/verify-cron-perp.log 2>&1   (written out)
 # It recomputes each proposed close and rejects one that differs (the operator above then proposes again).
+#
+# --- demo replay pool ("NVDA replay (demo)", server/evm/replay.mjs) — added by deploy-base-replay.sh start (outside the
+# repo), not by deploy-base.sh: its lines start with "#R " so they stay out of the line above; @VPS_SECRETS@ is the web
+# host's secrets folder, filled in when they are installed. The replay job every minute: each run polls every 10 s for
+# 50 s and runs the demo pool's clock on demand (a day stays open, its cutoff 24 h out, until a request lands in it; then
+# its close is moved to 5 minutes later; each day is proposed right after its close and settles 30 s later) with its own
+# key, the demo pool's admin and operator, never a live pool's; it opens no new day once today's spend passes
+# PERP_REPLAY_DAILY_ETH (one Telegram a day). The demo bots trade the demo pool three times a day (BOT_REPLAY=only,
+# their own state file, the live bots' lock: the same keys must never send at once), then top its long side up so a
+# visitor's Hedge of up to 5 NVDAc is matched (the demo pool has no vaults).
+#R * * * * * cd $S/apps/sharepot && EVM_CHAIN=base-sepolia DATA_DIR=$S/data PERP_REPLAY_OPERATOR_KEY_FILE=@VPS_SECRETS@/evm/base-replay-operator.key PERP_REPLAY_DAILY_ETH=0.002 flock -n $S/locks/perp-replay-base-sepolia.lock timeout -k 10 110 node server/evm/replay.mjs >> $S/logs/perp-replay-base-sepolia.log 2>&1
+#R 23 2,10,18 * * * cd $S/bots && BOTS=6 BOT_REPLAY=only STATE_FILE=$S/bots/perp-replay-state.json ACT_P=0.5 flock -w 300 $S/locks/perp-bots.lock timeout -k 30 240 node $S/bots/perp-bot.mjs >> $S/logs/perp-bots-replay.log 2>&1
+# --- end demo replay pool

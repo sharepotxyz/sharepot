@@ -19,6 +19,25 @@ is on <https://base.sharepot.xyz/history> — press *Check* and your browser re-
 −14 % close of 20 Nov is in the first NVDA pool:
 <https://base.sharepot.xyz/history?pool=0x834412789E5D585f4835670909f64Aaf6dacAC5F#day-3>.
 
+## A whole cycle in about ten minutes: the demo replay pool
+
+A live pool settles once a trading day, so seeing an entry close, settle and come back out takes a day or two. The
+site's **Demo** tab, "NVDA replay (demo)", is a second SharePotPerp contract (the same reviewed version 3 code) on the
+same test NVDAc, whose clock runs on demand: a day stays open until someone uses it, closes about 5 minutes after its
+first entry or exit, and moves by one of NVDA's real daily total returns, replayed in order — the 60 sessions from
+11 September to 4 December 2026, close plus dividend, recorded once from Yahoo in
+[`server/fixtures/nvda-replay.json`](server/fixtures/nvda-replay.json) with the raw response beside it. Each close is
+proposed at once and settled after a 30-second dispute window, then the next day opens: enter, watch the close,
+*Check* its evidence on the history page, exit and withdraw within about ten minutes.
+
+It is labelled as a demo everywhere and never counts in the NVDA pool; the vaults do not trade it. Our demo bots trade
+it three times a day and keep its long side bigger, so a Hedge of up to 5 NVDAc there is fully matched. Its own key
+is its admin and operator (moving a day's close earlier is the admin's `reschedule`, only ever earlier than scheduled)
+and has no role on any live pool; its fees go to the platform like the live pools'. No second server checks it: each
+day's evidence names the session it replayed, so anyone can recompute it from the file. Code:
+[`server/evm/replay.mjs`](server/evm/replay.mjs); end to end on anvil:
+[`scripts/base-replay-local.sh`](scripts/base-replay-local.sh).
+
 ## Built during the Quest Period (Nov 5 – Dec 12, 2026)
 
 New for this season (the first commit of it is `ff8850e`, 2026-11-17; 131 commits since, to 2026-12-06; 72
@@ -49,6 +68,8 @@ hackathon):
   [`server/evm/perp-site.mjs`](server/evm/perp-site.mjs) (daily closes and their evidence, a wallet's activity, the
   vaults, a test-ETH faucet).
 - **Demo bots** that keep both sides of the testnet pools populated; the site labels every one of them as ours.
+- **The demo replay pool** (2026-12-07, above) — [`server/evm/replay.mjs`](server/evm/replay.mjs): NVDA's recorded
+  daily moves on an on-demand clock, its own tab on the site, no contract change.
 - **Tests** — 191 Foundry tests (`forge test`; 17 of them for the earlier SharePot.sol), the servers'
   Node tests, and the end-to-end runs under *Run it*.
 
@@ -68,6 +89,7 @@ The live pools (version 3), each with its stock vault; every link opens the cont
 
 The stable vault (one for all three pools): [`0x95b859d826C3aa65fCB43AC58841D961C5a65A92`](https://repo.sourcify.dev/84532/0x95b859d826C3aa65fCB43AC58841D961C5a65A92).
 The test USDC the vaults take: [`0xBa04Eee2fD9a255C261BCD344D7Fd0654C961807`](https://repo.sourcify.dev/84532/0xBa04Eee2fD9a255C261BCD344D7Fd0654C961807).
+<!-- base-demo-pool -->The demo replay pool (above): its address is `replayPools` in [`server/evm/chains.json`](server/evm/chains.json) once deployed.
 
 Retired pools (exit only: nobody can enter; their holders withdraw as before, and their closes stay on the history page):
 
@@ -153,6 +175,8 @@ Foundry and Node 22.
 bash scripts/base-vault-e2e.sh
 # the /me ledger checked against a real pool on anvil (offline)
 bash scripts/perp-ledger-e2e.sh
+# the demo replay pool's whole cycle on anvil, with its job and the site's API (offline, ~3 minutes)
+bash scripts/base-replay-local.sh
 ```
 
 `scripts/perp-e2e.sh` replays the real NVDA and TSLA closes of 2–5 Nov 2026, read live; it needs a source that still
