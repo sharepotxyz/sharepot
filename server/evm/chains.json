@@ -228,6 +228,21 @@
     "perpLogsConfirm": 3000,
     "usdc": "0xBa04Eee2fD9a255C261BCD344D7Fd0654C961807",
     "stableVault": "0x95b859d826c3aa65fcb43ac58841d961c5a65a92",
-    "vaultsDeployBlock": 67147339
+    "vaultsDeployBlock": 67147339,
+    "replayPools": [
+      {
+        "symbol": "REPLAY",
+        "name": "NVDA replay (demo)",
+        "tokenSymbol": "NVDAc",
+        "pool": "0x8636f6b275f520881285FF69D93B1cdA0BC3b0F8",
+        "token": "0xdFe9b139A9DA77Fe3de7Bc4656443c934b497915",
+        "deployBlock": 68701561,
+        "replay": {
+          "fixture": "server/fixtures/nvda-replay.json",
+          "daySecs": 300,
+          "idleSecs": 86400
+        }
+      }
+    ]
   }
 }

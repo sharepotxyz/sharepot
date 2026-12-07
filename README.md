@@ -89,7 +89,7 @@ The live pools (version 3), each with its stock vault; every link opens the cont
 
 The stable vault (one for all three pools): [`0x95b859d826C3aa65fCB43AC58841D961C5a65A92`](https://repo.sourcify.dev/84532/0x95b859d826C3aa65fCB43AC58841D961C5a65A92).
 The test USDC the vaults take: [`0xBa04Eee2fD9a255C261BCD344D7Fd0654C961807`](https://repo.sourcify.dev/84532/0xBa04Eee2fD9a255C261BCD344D7Fd0654C961807).
-<!-- base-demo-pool -->The demo replay pool (above): its address is `replayPools` in [`server/evm/chains.json`](server/evm/chains.json) once deployed.
+The demo replay pool, *NVDA replay (demo)* (above), on the same NVDAc: [`0x8636f6b275f520881285FF69D93B1cdA0BC3b0F8`](https://repo.sourcify.dev/84532/0x8636f6b275f520881285FF69D93B1cdA0BC3b0F8).
 
 Retired pools (exit only: nobody can enter; their holders withdraw as before, and their closes stay on the history page):
 
