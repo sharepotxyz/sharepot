@@ -90,16 +90,22 @@ export type Pool = PerpPool;
 export const POOLS: Pool[] = PERP.pools.filter((p) => !p.retired);
 /** The retired pools (the v1 pools, from before the vaults): their holders exit and withdraw there, nobody enters. */
 export const RETIRED: Pool[] = PERP.pools.filter((p) => p.retired);
-/** Every pool the site shows: the live ones, then the retired ones (My activity, ?pool=<address>, the docs). */
-export const ALL_POOLS: Pool[] = [...POOLS, ...RETIRED];
+/** The demo replay pools (config.ts PERP.replays, server/evm/replay.mjs): a tab of their own, labelled as a demo
+ *  everywhere, never among POOLS (the texts, the wallet's balances, the faucet, the vaults). */
+export const DEMO_POOLS: Pool[] = PERP.replays;
+/** Every pool the site shows: the live ones, the retired ones, then the demo ones (My activity, ?pool=<address>, the docs). */
+export const ALL_POOLS: Pool[] = [...POOLS, ...RETIRED, ...DEMO_POOLS];
+/** The pools with a tab: the live ones, then the demo ones. */
+const tabPools = () => [...POOLS, ...DEMO_POOLS];
 const poolOf = (x: any, retired: boolean): Pool | null => x && hex(x.pool, 40) && hex(x.token, 40) && /^[A-Z]{1,6}$/.test(x.symbol ?? "") && /^[A-Za-z]{1,8}$/.test(x.tokenSymbol ?? "")
   ? { symbol: x.symbol, tokenSymbol: x.tokenSymbol, address: x.pool, token: x.token, retired: retired || x.retired === true } : null;
 /** The site's word on which pools are live (/api/health `pools`) and which are retired (`retiredPools`; an entry of
  *  `pools` marked `retired` counts as retired too), applied in place: a pool the build knows keeps its object (pages
  *  hold it), a new one is added. Ignored unless at least one live pool is listed. True when anything changed. */
 export function applyPoolLists(live: unknown, retired: unknown): boolean {
-  const L = (Array.isArray(live) ? live : []).map((x) => poolOf(x, false)).filter((p): p is Pool => !!p);
-  const Rt = [...L.filter((p) => p.retired), ...(Array.isArray(retired) ? retired : []).map((x) => poolOf(x, true)).filter((p): p is Pool => !!p)];
+  const isDemo = (p: Pool) => DEMO_POOLS.some((d) => d.address.toLowerCase() === p.address.toLowerCase());   // never a live or retired pool
+  const L = (Array.isArray(live) ? live : []).map((x) => poolOf(x, false)).filter((p): p is Pool => !!p && !isDemo(p));
+  const Rt = [...L.filter((p) => p.retired), ...(Array.isArray(retired) ? retired : []).map((x) => poolOf(x, true)).filter((p): p is Pool => !!p && !isDemo(p))];
   const Lv = L.filter((p) => !p.retired);
   if (!Lv.length) return false;
   const known = new Map(ALL_POOLS.map((p) => [p.address.toLowerCase(), p] as [string, Pool]));
@@ -108,14 +114,18 @@ export function applyPoolLists(live: unknown, retired: unknown): boolean {
   const nl = Lv.map(take).filter((p): p is Pool => !!p), nr = Rt.map(take).filter((p): p is Pool => !!p);
   const same = (a: Pool[], b: Pool[]) => a.length === b.length && a.every((p, i) => p === b[i]);
   if (same(POOLS, nl) && same(RETIRED, nr)) return false;
-  POOLS.splice(0, POOLS.length, ...nl); RETIRED.splice(0, RETIRED.length, ...nr); ALL_POOLS.splice(0, ALL_POOLS.length, ...nl, ...nr);
+  POOLS.splice(0, POOLS.length, ...nl); RETIRED.splice(0, RETIRED.length, ...nr); ALL_POOLS.splice(0, ALL_POOLS.length, ...nl, ...nr, ...DEMO_POOLS);
   return true;
 }
-/** "NVDA", or "NVDA (old pool)" for a retired one. */
-export const poolLabel = (p: Pool) => (p.retired ? pt("pool.old", { sym: p.symbol }) : p.symbol);
+/** "NVDA", "NVDA (old pool)" for a retired one, the demo pool's name ("NVDA replay (demo)") for a demo one. */
+export const poolLabel = (p: Pool) => (p.demo ? p.demo.name : p.retired ? pt("pool.old", { sym: p.symbol }) : p.symbol);
 const NAMES: Record<string, string> = { NVDA: "NVIDIA", TSLA: "Tesla", META: "Meta" };
-/** The company's name ("Tesla"); the symbol for a stock not listed here. */
-export const poolName = (p: Pool) => NAMES[p.symbol] ?? p.symbol;
+/** "5 min" / "30 s" / "24 h": a duration as the demo pool's texts (and the dispute window) give it. */
+export const durText = (secs: number) => (secs % 3600 === 0 ? pt("demo.hrs", { n: secs / 3600 }) : secs % 60 ? pt("demo.secs", { n: secs }) : pt("demo.mins", { n: secs / 60 }));
+/** How long after its first request a demo day closes. */
+export const demoDay = (d: { daySecs: number }) => durText(d.daySecs);
+/** The company's name ("Tesla"); the symbol for a stock not listed here; a demo pool's "NVDA replay · closes 5 min after a request". */
+export const poolName = (p: Pool) => (p.demo ? pt("demo.tabSub", { stock: p.demo.stock, len: demoDay(p.demo) }) : NAMES[p.symbol] ?? p.symbol);
 const PICK_KEY = "sharepot.perp.pool";
 /** The pool a page shows: ?pool=<address> (any pool, a retired one too: links from My activity), else ?s=<SYMBOL>, else
  *  the one this browser looked at last, else the first. */
@@ -124,7 +134,7 @@ export function pickedPool(): Pool | null {
   if (addr) { const p = ALL_POOLS.find((x) => x.address.toLowerCase() === addr); if (p) return p; }
   let want = (q.get("s") ?? "").toUpperCase();
   if (!want) try { want = localStorage.getItem(PICK_KEY) ?? ""; } catch {}
-  return POOLS.find((p) => p.symbol === want) ?? POOLS[0] ?? null;
+  return tabPools().find((p) => p.symbol === want) ?? POOLS[0] ?? tabPools()[0] ?? null;
 }
 /** Remembers `p` for the next page and puts it in the address bar (?s=), so a copied link opens the same stock. */
 export function setPickedPool(p: Pool) {
@@ -138,11 +148,12 @@ const listOf = (items: string[], type: "conjunction" | "disjunction") => { try {
 export const symbolList = (type: "conjunction" | "disjunction" = "conjunction") => listOf(POOLS.map((p) => p.symbol), type);
 /** "NVDAc, TSLAc and METAc" in the page's language. */
 export const tokenList = (type: "conjunction" | "disjunction" = "conjunction") => listOf(POOLS.map((p) => p.tokenSymbol), type);
-/** A tab row of the pools (perp.css .pstocks); `extra(p)` adds a line under each symbol (HTML, the caller's to escape). */
-export const poolTabs = (cur: Pool, extra: (p: Pool) => string = () => "") => `<div class="pstocks" role="tablist">${POOLS.map((p) =>
-  `<button role="tab" aria-selected="${p === cur}" class="pstock${p === cur ? " on" : ""}" data-pool="${esc(p.symbol)}"><b>${esc(p.symbol)}</b><small>${esc(poolName(p))}</small>${extra(p)}</button>`).join("")}</div>`;
+/** A tab row of the pools (perp.css .pstocks); `extra(p)` adds a line under each symbol (HTML, the caller's to escape).
+ *  A demo pool's tab says "Demo" and its day length, never a price (`extra` is the live pools' last close). */
+export const poolTabs = (cur: Pool, extra: (p: Pool) => string = () => "") => `<div class="pstocks" role="tablist">${tabPools().map((p) =>
+  `<button role="tab" aria-selected="${p === cur}" class="pstock${p === cur ? " on" : ""}${p.demo ? " pdemotab" : ""}" data-pool="${esc(p.symbol)}"><b>${esc(p.demo ? pt("demo.tab") : p.symbol)}</b><small>${esc(poolName(p))}</small>${p.demo ? "" : extra(p)}</button>`).join("")}</div>`;
 /** Wires the buttons of poolTabs: `go` gets the pool clicked. */
-export const bindPoolTabs = (go: (p: Pool) => void) => document.querySelectorAll<HTMLButtonElement>("button[data-pool]").forEach((b) => (b.onclick = () => { const p = POOLS.find((x) => x.symbol === b.dataset.pool); if (p) { setPickedPool(p); go(p); } }));
+export const bindPoolTabs = (go: (p: Pool) => void) => document.querySelectorAll<HTMLButtonElement>("button[data-pool]").forEach((b) => (b.onclick = () => { const p = tabPools().find((x) => x.symbol === b.dataset.pool); if (p) { setPickedPool(p); go(p); } }));
 
 // ---------------------------------------------------------------- chain
 export const abi = perpAbiJson as any;
@@ -220,7 +231,7 @@ export function waitWhy(ep: Ep, dir: "in" | "out", now: number, dispute: number)
   if (ep.state === SCHEDULED) return pt("wait.noPrice");
   if (ep.state !== PROPOSED) return "";
   const end = ep.proposedAt + dispute;
-  return now < end ? pt(`wait.dispute.${dir}`, { px: usd(Number(ep.value) / 1e8), h: Math.round(dispute / 3600), time: fmtTime(end) }) : pt(`wait.settling.${dir}`);
+  return now < end ? pt(`wait.dispute.${dir}`, { px: usd(Number(ep.value) / 1e8), h: durText(dispute), time: fmtTime(end) }) : pt(`wait.settling.${dir}`);
 }
 
 export const epoch = async (pool: Pool, day: number): Promise<Ep> => { const e = await read(pool, "epochs", [BigInt(day)]); return { day, cutoff: Number(e[0]), state: Number(e[1]), proposedAt: Number(e[2]), value: e[3] as bigint, rolledTo: Number(e[5]) }; };
@@ -271,7 +282,10 @@ export async function loadState(pool: Pool): Promise<St> {
   const h = tiers[Number(hedge)];
   const treasuryTok = h && h.shares > 0n ? ((tSh as bigint) * h.held) / h.shares : 0n;   // = sharesToTokens, from the tier's own books
   let last = settled; for (let d = ls; last && last.state !== SETTLED && d > 1; ) last = await epoch(pool, --d);   // only after a skipped day
-  return { pool, now, problem, lastScheduled: sched, lastSettled: ls, lastValue, dispute: Number(dispute), feeBps: Number(feeBps), fundingBps: Number(fundingBps), paused, tiers, hedge: Number(hedge), treasuryTok, waiting,
+  // a demo replay pool moves by a stock's recorded closes: the page's sentences name that stock ("if NVDA falls 10 %"),
+  // while its links and requests keep the pool's own symbol and address (the Pool object itself is unchanged)
+  const shown = pool.demo ? { ...pool, symbol: pool.demo.stock } : pool;
+  return { pool: shown, now, problem, lastScheduled: sched, lastSettled: ls, lastValue, dispute: Number(dispute), feeBps: Number(feeBps), fundingBps: Number(fundingBps), paused, tiers, hedge: Number(hedge), treasuryTok, waiting,
     open: eps.find((e) => e.cutoff > now) ?? null, next: eps.find((e) => e.day === ls + 1) ?? null, settled: last && last.state === SETTLED ? last : null,
     userLead: Number(lead), vaults: (vaults as string[]).filter((a) => hex(a, 40)), treasury: String(treasury), queue, readAt };
 }

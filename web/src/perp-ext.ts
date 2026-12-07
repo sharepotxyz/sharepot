@@ -10,9 +10,13 @@
 //     moves from /api/vault-plan while they are not placed yet (a plan written after the deadline, at most 5 min old).
 //     The numbers come from the chain; the plan only adds the vaults' moves and says how old it is;
 //   - the vaults' positions named in the pool's composition (were the stable vault a pool's treasury, its chip would
-//     replace the treasury's), and a wallet's vault money and requests on /me.
+//     replace the treasury's), and a wallet's vault money and requests on /me;
+//   - a demo replay pool (pool.demo: minutes-long days replaying a stock's recorded moves, server/evm/replay.mjs), as on
+//     Solana: a banner on the pool and history pages (poolNote), a chip, its own rule 1, its own lock (a margin before
+//     each close), "on demand" in place of an idle day's countdown, the recorded session in place of the second-source
+//     row, and the replayed date on the last close's tile. It has no user lead and no vaults.
 import type { Address } from "viem";
-import { LOCALE, PL, POOLS, esc, fmtTime, geo, pc, pct, pt, read, spct, tierKey, tok, usd, type St, type Tier } from "./perp-core";
+import { LOCALE, PL, POOLS, demoDay, durText, esc, fmtTime, geo, pc, pct, pt, read, spct, tierKey, tok, usd, type Pool, type St, type Tier } from "./perp-core";
 import { health, onHealth, vaultKind } from "./perp-shell";
 import { balanceChart } from "./perp-viz";
 import { closeOfKey, fetchPlan, forecastOf, loadAllVaults, loadMember, payout, planOfPool, sharesNum, stockAbi, unitOf, usdNum, usdOf, firstClose, type Plan, type PlanVault, type PoolPlan } from "./bvault-chain";
@@ -38,9 +42,10 @@ const changed = () => listeners.forEach((f) => { try { f(); } catch (e) { consol
 onHealth(() => changed());
 /** Pages without a pool's state (history, my activity) read a live pool's lead once from the pool itself. */
 const asked = new Set<string>();
-const leadOf = (pool?: { address: string; retired?: boolean }): number | null => {
+type PoolRef = { address: string; retired?: boolean; demo?: Pool["demo"] };
+const leadOf = (pool?: PoolRef): number | null => {
   if (!pool) return health.userLeadSecs;
-  if (pool.retired) return 0;
+  if (pool.retired || pool.demo) return 0;   // a version 1 pool and a demo pool have no user lead
   const k = pool.address.toLowerCase(), l = leads.get(k);
   if (l != null) return l;
   const p = POOLS.find((x) => x.address.toLowerCase() === k);
@@ -56,14 +61,20 @@ export const deadlineText = (ts: number) => {
   return pt("vx.when", { ny, here });
 };
 /** The latest moment a request for the close at `cutoff` is taken in `pool` (its user deadline). */
-export const requestEnd = (cutoff: number, pool?: { address: string; retired?: boolean }) => cutoff - (leadOf(pool) ?? 0);
+export const requestEnd = (cutoff: number, pool?: PoolRef) => cutoff - (leadOf(pool) ?? 0);
 /** After a close time shown for a close still ahead: until when requests for it are taken ("" = until the bell).
  *  (`_now` is the caller's clock; the deadline is checked on the chain's, see `offset`.) */
-/** The close an entry or exit fills at, when it is not simply the open day's time (sperp-ext: an idle demo day). */
-export const closeTime = (_st: St): string | null => null;
+/** A demo day still at its idle cutoff (nobody has asked anything of it): the replay job moves its close to about
+ *  daySecs after the first request (server/evm/replay.mjs, onDemandPlan). */
+const demoIdle = (d: { daySecs: number }, cutoff: number) => cutoff - chainNow() > d.daySecs + 60;
+/** The close an entry or exit fills at, in the order card and the sent messages: on an idle demo day, "this demo day
+ *  (about 5 min after its first request)" rather than the idle cutoff it will not reach. Null: the open day's time. */
+export const closeTime = (st: St): string | null => (st.pool.demo && st.open && demoIdle(st.pool.demo, st.open.cutoff) ? pt("demo.closeAt", { len: demoDay(st.pool.demo) }) : null);
 /** The tier the order card starts on (a tierKey), null: the first. */
 export const defaultTier: string | null = null;
-export const deadlineNote = (cutoff: number, _now: number, pool?: { address: string; retired?: boolean }) => {
+export const deadlineNote = (cutoff: number, _now: number, pool?: PoolRef) => {
+  // a demo day nobody has used yet: its close comes about daySecs after the first request, not at this cutoff
+  if (pool?.demo) return demoIdle(pool.demo, cutoff) ? pt("demo.idleNote", { len: demoDay(pool.demo), time: fmtTime(cutoff) }) : "";
   const lead = leadOf(pool);
   if (!lead) return "";
   const end = cutoff - lead;
@@ -71,9 +82,17 @@ export const deadlineNote = (cutoff: number, _now: number, pool?: { address: str
 };
 
 // ---------------------------------------------------------------- the lock
-/** On the browser's clock (perp.ts compares it with Date.now()): the chain's deadline less the margin. */
-export const lockFrom = (st: St) => { seen(st); return st.userLead > 0 && st.open ? st.open.cutoff - st.userLead - MARGIN - offset : null; };
+/** On the browser's clock (perp.ts compares it with Date.now()): the chain's deadline less the margin. A demo pool's
+ *  days are minutes long: the site stops sending a margin before each close (at most a quarter of a day), not the
+ *  shared 5 minutes. */
+const demoMargin = (st: St) => Math.min(MARGIN, Math.floor((st.pool.demo?.daySecs ?? 0) / 4));
+export const lockFrom = (st: St) => {
+  seen(st);
+  if (st.pool.demo && st.open) return st.open.cutoff - st.userLead - demoMargin(st) - offset;
+  return st.userLead > 0 && st.open ? st.open.cutoff - st.userLead - MARGIN - offset : null;
+};
 export const lockTexts = (st: St) => {
+  if (st.pool.demo && st.open) return { btn: pt("demo.lockBtn"), note: pt("demo.lockNote", { time: fmtTime(st.open.cutoff), s: demoMargin(st) }), pos: pt("demo.lockPos", { s: demoMargin(st) }) };
   if (!(st.userLead > 0 && st.open)) return null;
   const v = { when: deadlineText(st.open.cutoff - st.userLead), time: fmtTime(st.open.cutoff) };
   return { btn: pt("vx.lockBtn"), note: pt("vx.lockNote", v), pos: pt("vx.lockPos", v) };
@@ -87,6 +106,7 @@ const stockTier = new Map<string, number>();
 let finalAt = 0, finalTimer = 0;
 export async function loadExtra(st: St) {
   seen(st);
+  if (st.pool.demo) { await loadDemoClose(st); return; }   // a demo pool has no vaults
   if (!st.vaults.length) return;
   const toTok = (tier: number, sh: bigint) => { const t = st.tiers[tier]; return t && t.shares > 0n ? (sh * t.held) / t.shares : 0n; };
   const one = async (a: string) => {
@@ -176,11 +196,35 @@ export function previewAlt(st: St, t: Tier, net: bigint): string {
 }
 
 const price = (st: St) => Number(st.lastValue) / 1e8;
-/** The last settled close's tile: Base keeps its own words. */
-export const lastCloseTile = (_st: St): { label: string; sub: string; sub2: string } | null => null;
+/** A demo pool's last settled day: the recorded session it replayed (its date and close) and its move, from the site's
+ *  days (the evidence summary); read again only when another day has settled. */
+let demoClose: { pool: string; day: number; date: string | null; close: number | null; move: number | null; dividend: number } | null = null;
+async function loadDemoClose(st: St) {
+  const d = st.settled?.day;
+  if (!d || (demoClose && demoClose.pool === st.pool.address && demoClose.day === d)) return;
+  try {
+    const r = await fetch(`/api/days?pool=${encodeURIComponent(st.pool.address)}`, { headers: { accept: "application/json" } });
+    const j = r.ok ? await r.json() : null;
+    if (!Array.isArray(j?.days)) return;
+    const row = j.days.find((x: any) => x?.day === d), ev = row?.evidence, s = ev?.sessions?.[ev.sessions.length - 1];
+    const v = Number(row?.value), pv = Number(row?.prevValue), div = Number(s?.dividend);
+    demoClose = { pool: st.pool.address, day: d, date: typeof s?.date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(s.date) ? s.date : null, close: typeof ev?.close === "number" && ev.close > 0 ? ev.close : null,
+      move: v > 0 && pv > 0 ? v / pv - 1 : null, dividend: div > 0 ? div : 0 };
+  } catch { /* the tile then shows the time only */ }
+}
+/** The last settled close's tile: Base keeps its own words on a live pool; a demo day replays a past session, so its
+ *  tile names that session's date and close (not today's) and the move it made. */
+export const lastCloseTile = (st: St): { label: string; sub: string; sub2: string } | null => {
+  if (!st.pool.demo || !st.settled) return null;
+  const c = demoClose && demoClose.pool === st.pool.address && demoClose.day === st.settled.day ? demoClose : null;
+  const d = "$" + (c?.dividend ?? 0).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 4 });
+  return { label: pt("demo.lastValue", { tok: st.pool.tokenSymbol }), sub: c?.close != null && c.date ? pt("demo.lastClose", { date: ymdText(c.date), sym: st.pool.demo.stock, px: usd(c.close) }) : fmtTime(st.settled.cutoff),
+    sub2: c?.move != null ? pt(c.dividend > 0 ? "demo.lastTrDiv" : "demo.lastTr", { pct: spct(c.move, 2), sym: st.pool.demo.stock, d }) : "" };
+};
 /** The vaults' positions in the pool, named as theirs (the stable vault's includes the fee shares when it is the
- *  pool's treasury: then it replaces the treasury's chip). */
+ *  pool's treasury: then it replaces the treasury's chip). A demo pool: its chip instead. */
 export const poolChips = (st: St) => {
+  if (st.pool.demo) return `<span class="pchip pdemochip">${esc(pt("demo.chip", { len: demoDay(st.pool.demo), sym: st.pool.demo.stock }))}</span>`;
   const v = inPool.get(st.pool.address.toLowerCase()); if (!v) return "";
   const chip = (k: "stable" | "stock") => {
     const x = v[k]; if (!x || x.tok <= 0n) return "";
@@ -240,8 +284,13 @@ export function forecastCard(st: St, draft: OrderDraft) {
   return `<section class="card pfc">${head}${sub}${chart}${alt}${yours}${moves}${how}</section>`;
 }
 
-/** The rules list's first item on a pool with a user lead (the words of the lead and the vaults' gap). */
-export const rule = (st: St, i: number) => (i === 1 && st.userLead > 0 ? pt("vx.rule1", { sym: esc(st.pool.symbol), m: Math.round(st.userLead / 60) }) : null);
+/** The rules list's first item on a pool with a user lead (the words of the lead and the vaults' gap); on a demo pool
+ *  its own (on demand, the recorded file, the dispute window in seconds, the margin). */
+export const rule = (st: St, i: number) => {
+  const d = st.pool.demo;
+  if (d && i === 1) return pt("demo.rule1", { sym: esc(d.stock), len: esc(demoDay(d)), from: esc(ymdText(d.from)), to: esc(ymdText(d.to)), n: d.sessions ?? "?", s: esc(durText(st.dispute)), m: demoMargin(st), idle: esc(durText(d.idleSecs)) });
+  return i === 1 && st.userLead > 0 ? pt("vx.rule1", { sym: esc(st.pool.symbol), m: Math.round(st.userLead / 60) }) : null;
+};
 
 // ---------------------------------------------------------------- /me: the wallet's vaults
 /** A row of /me's history. `pool` names the pool it belongs to, or "*" for one that belongs to every pool (the stable
@@ -303,10 +352,18 @@ export async function meExtra(who: string): Promise<{ card: string; rows: MeRow[
   return { card, rows };
 }
 
-// ---------------------------------------------------------------- Solana's demo replay pool (sperp-ext.ts); none on Base
-/** Under the pool tabs: what a demo pool is. Base has none. */
-export const poolNote = (_pool: unknown) => "";
-/** The history page's second-source row, replaced on a demo pool. Base: never. */
-export const sourceRow = (_pool: unknown, _s: { date: string; close: number }): { label: string; html: string } | null => null;
-/** The pool card's next-close tile, replaced on an idle demo day ("On demand"). Base: never. */
-export const nextCloseTile = (_st: unknown, _now: number): { value: string; sub: string; sub2: string } | null => null;
+// ---------------------------------------------------------------- a demo replay pool, said plainly wherever it shows
+/** "18 Sep 2026" (a recorded session's New York date). */
+const ymdText = (d: string | null) => (d ? new Date(`${d}T12:00:00Z`).toLocaleDateString(LOCALE, { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" }) : "?");
+/** Under the pool tabs of the pool and history pages: what a demo pool is (nothing for a live pool). */
+export const poolNote = (pool: Pool | null) => {
+  const d = pool?.demo; if (!d) return "";
+  const file = `<a href="/api/replay-file?pool=${encodeURIComponent(pool!.address)}" target="_blank" rel="noopener">${esc(d.file || pt("demo.file"))}</a>`;
+  return `<div class="card pdemo"><p><b>${esc(pt("demo.bannerHead", { name: d.name }))}</b> ${esc(pt("demo.banner", { sym: d.stock, tok: pool!.tokenSymbol, len: demoDay(d), from: ymdText(d.from), to: ymdText(d.to), n: d.sessions ?? "?", idle: durText(d.idleSecs) }))}</p><p class="note">${pt("demo.bannerSrc", { sym: esc(d.stock), file })}</p></div>`;
+};
+/** The history page's "second source" row: on a demo pool the recorded session it replayed, instead. */
+export const sourceRow = (pool: Pool | null, s: { date: string; close: number }): { label: string; html: string } | null =>
+  pool?.demo ? { label: pt("demo.srcLabel"), html: esc(pt("demo.src", { sym: pool.demo.stock, date: ymdText(s.date), px: usd(s.close) })) } : null;
+/** The pool card's next-close tile: on an idle demo day, "On demand" instead of a countdown to the idle cutoff. */
+export const nextCloseTile = (st: St, _now: number): { value: string; sub: string; sub2: string } | null =>
+  st.pool.demo && st.open && demoIdle(st.pool.demo, st.open.cutoff) ? { value: pt("demo.idle"), sub: pt("demo.idleSub", { len: demoDay(st.pool.demo) }), sub2: "" } : null;

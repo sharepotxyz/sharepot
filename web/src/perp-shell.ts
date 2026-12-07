@@ -3,7 +3,7 @@
 // source verification, links) and the feedback button. Pages call mountShell(<their name>) and listen with onSession.
 import { connectWallet, devWallet, listWallets, type Session } from "./wallet-evm";
 import { setLang } from "./i18n";
-import { PLANGS, POOLS, PL, TESTNET, addrLink, applyPoolLists, erc20, errText, esc, geo, hex, noSend, pc, pt, tok, txLink } from "./perp-core";
+import { DEMO_POOLS, PLANGS, POOLS, PL, TESTNET, addrLink, applyPoolLists, erc20, errText, esc, geo, hex, noSend, pc, poolLabel, pt, tok, txLink } from "./perp-core";
 import { ICON_GLOBE, PERP_SITES, siteSwitch } from "./perp-icons";
 
 const LOGO = `<svg viewBox="0 0 64 64" aria-hidden="true"><rect width="64" height="64" rx="16" fill="#5b4bdb"/><g fill="none" stroke="#fff" stroke-width="4.5" stroke-linecap="round"><path d="M24 23c-4-4 4-7 0-11"/><path d="M40 23c-4-4 4-7 0-11"/></g><rect x="6" y="30" width="52" height="8" rx="4" fill="#fff"/><path d="M12 30h40v8a16 16 0 0 1-16 16h-8a16 16 0 0 1-16-16z" fill="#fff"/><path d="M17 36h13v13.5a11 11 0 0 1-13-11z" fill="#ffd166"/><path d="M47 36H34v13.5a11 11 0 0 0 13-11z" fill="#f2545b"/></svg>`;
@@ -183,6 +183,7 @@ function renderFoot() {
     <p>${pt("foot.issuer")}</p>
     <p>${esc(pt("foot.affil"))}</p>
     <details class="pdecay pfootd"${wasOpen ? " open" : ""}><summary>${esc(pt("foot.contracts"))}</summary>${POOLS.map((p) => `<p class="pfootc"><b>${esc(p.symbol)}</b> ${esc(pt("foot.pool"))} ${addrLink(p.address)} · ${esc(pt("foot.token", { tok: p.tokenSymbol }))} ${addrLink(p.token)}${sv(p.symbol) ? ` · ${esc(pt("foot.stockVault"))} ${addrLink(sv(p.symbol)!)}` : ""}${src(p.address)}</p>`).join("")}
+    ${DEMO_POOLS.map((p) => `<p class="pfootc"><b>${esc(poolLabel(p))}</b> ${esc(pt("foot.pool"))} ${addrLink(p.address)}${src(p.address)}</p>`).join("")}
     ${V.stable ? `<p class="pfootc"><b>${esc(pt("va.name.stable"))}</b> ${addrLink(V.stable)}${health.usdc ? ` · ${esc(pt("foot.usdc"))} ${addrLink(health.usdc)}` : ""}${src(V.stable)}</p>` : ""}</details>
     <p class="social"><a href="https://x.com/sharepotxyz" target="_blank" rel="noopener">X @sharepotxyz</a> · <a href="https://github.com/sharepotxyz/sharepot/tree/base-perp" target="_blank" rel="noopener">GitHub</a> · <a href="mailto:hello@sharepot.xyz">hello@sharepot.xyz</a> · <a href="#" id="pfootfb">${esc(pt("fb.button"))}</a></p>`;
   const ffb = document.getElementById("pfootfb"); if (ffb) ffb.onclick = (e) => { e.preventDefault(); openFeedback(); };

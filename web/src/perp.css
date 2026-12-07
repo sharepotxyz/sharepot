@@ -212,3 +212,8 @@ code.mono{font-size:12.5px;background:var(--surface2);padding:1px 5px;border-rad
 .pfaucetcta{display:inline-flex;align-items:center;margin-top:12px;font-weight:600;border-color:var(--accent);color:var(--accent);background:var(--accent-bg)}
 /* a read that failed: said in words, with a retry (audit 11-22 F031–F033) */
 .perr{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}.perr p{margin:0;flex:1 1 260px}
+
+/* a demo replay pool (server/evm/replay.mjs): its banner, its tab and its chip are marked, so it is never taken for a live pool */
+.card.pdemo{border-left:4px solid var(--warn-fg);background:var(--warn-bg);margin-bottom:16px}.card.pdemo p{margin:0}.card.pdemo p+p{margin-top:8px}
+.pstock.pdemotab b{color:var(--warn-fg)}
+.pchip.pdemochip{background:var(--warn-bg);color:var(--warn-fg)}

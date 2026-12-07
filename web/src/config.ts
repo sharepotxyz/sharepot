@@ -24,8 +24,12 @@ export const EVM = {
   faucet: (import.meta.env.VITE_EVM_FAUCET as string | undefined) ?? "https://faucet.testnet.chain.robinhood.com",
 };
 
-/** One SharePot Perp pool: the stock whose closes settle it, its stock token and the pool contract. */
-export type PerpPool = { symbol: string; tokenSymbol: string; address: string; token: string; /** an older pool of the stock: its holders can exit, nobody enters */ retired: boolean };
+/** A demo replay pool (server/evm/replay.mjs): its name on every page, the stock whose recorded moves it replays, its
+ *  day length (`daySecs`: how long after a day's first request it closes; `idleSecs`: when a day nobody uses closes),
+ *  and the recorded sessions (`from` … `to`, `sessions` of them, in `file`). */
+export type Demo = { name: string; stock: string; daySecs: number; idleSecs: number; from: string | null; to: string | null; sessions: number | null; file: string };
+/** One SharePot Perp pool: the stock whose closes settle it, its stock token and the pool contract; `demo` on a replay pool. */
+export type PerpPool = { symbol: string; tokenSymbol: string; address: string; token: string; /** an older pool of the stock: its holders can exit, nobody enters */ retired: boolean; demo?: Demo };
 const isHexAddr = (a: unknown): a is string => typeof a === "string" && /^0x[0-9a-fA-F]{40}$/.test(a);
 /** VITE_PERPS (scripts/base-env.mjs, from chains.json): the pools as JSON, in the order the site shows them. */
 function perpPools(): PerpPool[] {
@@ -35,10 +39,23 @@ function perpPools(): PerpPool[] {
       .map((p: any) => ({ symbol: p.symbol, tokenSymbol: p.tokenSymbol, address: p.pool, token: p.token, retired: p.retired === true }));
   } catch { return []; }
 }
+const ymd = (s: unknown) => (typeof s === "string" && /^\d{4}-\d{2}-\d{2}$/.test(s) ? s : null);
+/** VITE_PERP_REPLAYS (scripts/base-env.mjs, from chains.json `replayPools`): the demo replay pools, never a live pool. */
+function perpReplays(live: PerpPool[]): PerpPool[] {
+  try {
+    const raw = JSON.parse((import.meta.env.VITE_PERP_REPLAYS as string | undefined) ?? "[]");
+    return (Array.isArray(raw) ? raw : []).filter((p: any) => p && isHexAddr(p.pool) && isHexAddr(p.token) && /^[A-Z]{1,6}$/.test(p.symbol ?? "") && /^[A-Za-z]{1,8}$/.test(p.tokenSymbol ?? "") && /^[A-Z]{1,6}$/.test(p.stock ?? "")
+        && Number.isSafeInteger(p.daySecs) && p.daySecs >= 10 && !live.some((q) => q.symbol === p.symbol || q.address.toLowerCase() === p.pool.toLowerCase()))
+      .map((p: any) => ({ symbol: p.symbol, tokenSymbol: p.tokenSymbol, address: p.pool, token: p.token, retired: false,
+        demo: { name: String(p.name ?? `${p.stock} replay (demo)`).slice(0, 40), stock: p.stock, daySecs: p.daySecs, idleSecs: Number.isSafeInteger(p.idleSecs) ? p.idleSecs : 86_400, from: ymd(p.from), to: ymd(p.to), sessions: Number.isSafeInteger(p.sessions) ? p.sessions : null, file: String(p.file ?? "") } }));
+  } catch { return []; }
+}
+const POOL_LIST = perpPools();
 /** SharePot Perp (the Base site, perp.html): one live pool per stock (NVDA, TSLA, META …), then any retired ones.
- *  Empty = not deployed. */
+ *  Empty = not deployed. `replays`: the demo replay pools (a tab of their own, never among `pools`). */
 export const PERP = {
-  pools: perpPools(),
+  pools: POOL_LIST,
+  replays: perpReplays(POOL_LIST),
   /** Where test ETH for gas comes from on this network (the site has none of its own). */
   gasFaucet: (import.meta.env.VITE_PERP_GAS_FAUCET as string | undefined) ?? "https://docs.base.org/base-chain/tools/network-faucets",
 };
