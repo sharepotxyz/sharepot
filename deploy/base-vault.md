@@ -158,7 +158,7 @@ vault has priced it (its next run). Like the first seed, its shares are the plat
 
 The retired pools are settled while anyone but their old treasury holds more than dust (`PERP_RETIRED_DUST_RAW`); the
 treasury (the deployer, `0x147F…B735`) holds their fee shares, and every user's exit fee adds to them, so it leaves
-LAST: once the job's log says so ("only the old treasury's fee shares are left"; log only, no Telegram), and while days
+LAST: once the job's log says so ("only the old treasury's fee shares are left"; log only, once a day at the 00:00 UTC run, no Telegram), and while days
 are still scheduled there (~2 weeks after the last user):
 
 ```bash

@@ -41,7 +41,7 @@
 // any tier, or an entry waiting for a close (holdsAnything) — so whoever is in it can always exit; once it is empty no
 // new days are scheduled, the ones already scheduled are still proposed and settled (about two weeks: an entry sent
 // straight to the contract is never stranded), and then the job leaves it; it schedules again if someone deposits.
-// What is left below the dust threshold, and the old treasury's fee shares, are noted in the log on every tick (with the
+// What is left below the dust threshold, and the old treasury's fee shares, are noted in the log once a day (with the
 // holders' addresses; fix review K6/K9; not Telegram, 2026-12-08): while days are scheduled they exit as anyone does; after the last one,
 // PERP_SCHEDULE_RETIRED=<label>[,<label>…] on one run schedules ONE more day in that retired pool for them
 // (deploy/base-vault.md §6c), and the next runs settle it as usual.
@@ -589,18 +589,22 @@ async function runPool(pool, wallet, dataDir) {
   const daysLeft = st.lastScheduled - st.lastSettled;
   if (empty) {
     log(pool, `retired and empty (nothing but dust and the treasury's own fee shares; no entry waiting): no new days scheduled${daysLeft > 0 ? `; days ${st.lastSettled + 1}–${st.lastScheduled} are still settled` : ""}`);
-    const how = daysLeft > 0
-      ? `while days are scheduled (${daysLeft} left; the last cutoff ${new Date(Number((await readEpoch(pool, st.lastScheduled)).cutoff) * 1000).toISOString()}). After that nothing more is settled there unless one more day is scheduled for them: on the job's host, one run with PERP_SCHEDULE_RETIRED=${pool.label} (deploy/base-vault.md §6c)`
-      : `but no day is scheduled any more: the operator must schedule one for them — on the job's host, one run of the daily job with PERP_SCHEDULE_RETIRED=${pool.label} (deploy/base-vault.md §6c); it is then settled as usual`;
     // The two notes below are the operator's chores (deploy/base-vault.md §6b/§6c), not incidents: they go to this log
-    // only, never to Telegram (2026-12-08: four retired pools sent six of them at once, the treasury's four once a day).
-    // the treasury's fee shares are the last thing in it: it should exit them while days are scheduled
-    if (h.treasuryOnly) log(pool, `only the old treasury's fee shares are left: its treasury (${h.treasury}) exits them ${how}; then scripts/base-vault-init.mjs retire-treasury --treasury-key <its key> (deploy/base-vault.md §6b)`);
-    // holders below the dust threshold, with how they get out (they no longer keep the pool scheduled)
-    if (h.others > 0n) {
-      const list = await retiredHolders(pool, process.env.PERP_INDEX_DATA_DIR || dataDir, h.treasury).catch(() => null);
-      const names = list == null ? "(no event index on this host to name them)" : list.length ? list.slice(0, 5).map((x) => `${x.user} tier ${x.tier}: ${tok(x.tokens)}`).join("; ") + (list.length > 5 ? `; … and ${list.length - 5} more` : "") : "(none found in the index)";
-      log(pool, `holders below the dust threshold are left: ${tok(h.others)} tokens in all, under PERP_RETIRED_DUST_RAW (${tok(RETIRED_DUST_RAW)}): ${names}. They exit (the site's exit button on the retired pool, or requestRedeem) ${how}`);
+    // only, never to Telegram (2026-12-08: four retired pools sent six of them at once, the treasury's four once a day),
+    // and only on the first tick after 00:00 UTC (the host's clock; cron runs at :00): a few hundred bytes each on every
+    // 10-minute tick of a pool that stays retired grew the log without bound, and the holders' list reads the chain.
+    if (Math.floor(Date.now() / 1000) % 86400 < 600) {
+      const how = daysLeft > 0
+        ? `while days are scheduled (${daysLeft} left; the last cutoff ${new Date(Number((await readEpoch(pool, st.lastScheduled)).cutoff) * 1000).toISOString()}). After that nothing more is settled there unless one more day is scheduled for them: on the job's host, one run with PERP_SCHEDULE_RETIRED=${pool.label} (deploy/base-vault.md §6c)`
+        : `but no day is scheduled any more: the operator must schedule one for them — on the job's host, one run of the daily job with PERP_SCHEDULE_RETIRED=${pool.label} (deploy/base-vault.md §6c); it is then settled as usual`;
+      // the treasury's fee shares are the last thing in it: it should exit them while days are scheduled
+      if (h.treasuryOnly) log(pool, `only the old treasury's fee shares are left: its treasury (${h.treasury}) exits them ${how}; then scripts/base-vault-init.mjs retire-treasury --treasury-key <its key> (deploy/base-vault.md §6b)`);
+      // holders below the dust threshold, with how they get out (they no longer keep the pool scheduled)
+      if (h.others > 0n) {
+        const list = await retiredHolders(pool, process.env.PERP_INDEX_DATA_DIR || dataDir, h.treasury).catch(() => null);
+        const names = list == null ? "(no event index on this host to name them)" : list.length ? list.slice(0, 5).map((x) => `${x.user} tier ${x.tier}: ${tok(x.tokens)}`).join("; ") + (list.length > 5 ? `; … and ${list.length - 5} more` : "") : "(none found in the index)";
+        log(pool, `holders below the dust threshold are left: ${tok(h.others)} tokens in all, under PERP_RETIRED_DUST_RAW (${tok(RETIRED_DUST_RAW)}): ${names}. They exit (the site's exit button on the retired pool, or requestRedeem) ${how}`);
+      }
     }
     if (daysLeft <= 0 && SCHEDULE_RETIRED.has(pool.label)) {
       const n = await scheduleAhead(pool, wallet, st, now, { max: 1 });
