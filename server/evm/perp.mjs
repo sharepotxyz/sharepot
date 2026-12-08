@@ -41,8 +41,8 @@
 // any tier, or an entry waiting for a close (holdsAnything) — so whoever is in it can always exit; once it is empty no
 // new days are scheduled, the ones already scheduled are still proposed and settled (about two weeks: an entry sent
 // straight to the contract is never stranded), and then the job leaves it; it schedules again if someone deposits.
-// What is left below the dust threshold, and the old treasury's fee shares, are alerted (once, with the holders'
-// addresses; fix review K6/K9): while days are scheduled they exit as anyone does; after the last one,
+// What is left below the dust threshold, and the old treasury's fee shares, are noted in the log on every tick (with the
+// holders' addresses; fix review K6/K9; not Telegram, 2026-12-08): while days are scheduled they exit as anyone does; after the last one,
 // PERP_SCHEDULE_RETIRED=<label>[,<label>…] on one run schedules ONE more day in that retired pool for them
 // (deploy/base-vault.md §6c), and the next runs settle it as usual.
 import fs from "node:fs";
@@ -592,13 +592,15 @@ async function runPool(pool, wallet, dataDir) {
     const how = daysLeft > 0
       ? `while days are scheduled (${daysLeft} left; the last cutoff ${new Date(Number((await readEpoch(pool, st.lastScheduled)).cutoff) * 1000).toISOString()}). After that nothing more is settled there unless one more day is scheduled for them: on the job's host, one run with PERP_SCHEDULE_RETIRED=${pool.label} (deploy/base-vault.md §6c)`
       : `but no day is scheduled any more: the operator must schedule one for them — on the job's host, one run of the daily job with PERP_SCHEDULE_RETIRED=${pool.label} (deploy/base-vault.md §6c); it is then settled as usual`;
+    // The two notes below are the operator's chores (deploy/base-vault.md §6b/§6c), not incidents: they go to this log
+    // only, never to Telegram (2026-12-08: four retired pools sent six of them at once, the treasury's four once a day).
     // the treasury's fee shares are the last thing in it: it should exit them while days are scheduled
-    if (h.treasuryOnly) notify(`${title(pool)}: only the old treasury's fee shares are left in this retired pool`, `Everyone else has left ${pool.address}. Its treasury (${h.treasury}) still holds its fee shares: exit them ${how}; then scripts/base-vault-init.mjs retire-treasury --treasury-key <its key> (deploy/base-vault.md §6b).`, `perp-retired-treasury-${pool.label}${daysLeft > 0 ? "" : "-noday"}`, daysLeft > 0 ? 1440 : 7 * 1440);
-    // holders below the dust threshold: named once, with how they get out (they no longer keep the pool scheduled)
+    if (h.treasuryOnly) log(pool, `only the old treasury's fee shares are left: its treasury (${h.treasury}) exits them ${how}; then scripts/base-vault-init.mjs retire-treasury --treasury-key <its key> (deploy/base-vault.md §6b)`);
+    // holders below the dust threshold, with how they get out (they no longer keep the pool scheduled)
     if (h.others > 0n) {
       const list = await retiredHolders(pool, process.env.PERP_INDEX_DATA_DIR || dataDir, h.treasury).catch(() => null);
-      const names = list == null ? "(no event index on this host to name them)" : list.length ? list.slice(0, 25).map((x) => `${x.user} tier ${x.tier}: ${tok(x.tokens)} tokens`).join("\n") + (list.length > 25 ? `\n… and ${list.length - 25} more` : "") : "(none found in the index)";
-      notify(`${title(pool)}: holders below the dust threshold are left in this retired pool`, `${tok(h.others)} tokens in all, under PERP_RETIRED_DUST_RAW (${tok(RETIRED_DUST_RAW)}), so they no longer keep the pool scheduled:\n${names}\nThey exit (the site's exit button on the retired pool, or requestRedeem) ${how}.`, `perp-retired-dust-${pool.label}`, 60 * 24 * 30);
+      const names = list == null ? "(no event index on this host to name them)" : list.length ? list.slice(0, 5).map((x) => `${x.user} tier ${x.tier}: ${tok(x.tokens)}`).join("; ") + (list.length > 5 ? `; … and ${list.length - 5} more` : "") : "(none found in the index)";
+      log(pool, `holders below the dust threshold are left: ${tok(h.others)} tokens in all, under PERP_RETIRED_DUST_RAW (${tok(RETIRED_DUST_RAW)}): ${names}. They exit (the site's exit button on the retired pool, or requestRedeem) ${how}`);
     }
     if (daysLeft <= 0 && SCHEDULE_RETIRED.has(pool.label)) {
       const n = await scheduleAhead(pool, wallet, st, now, { max: 1 });

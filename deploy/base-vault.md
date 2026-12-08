@@ -158,7 +158,7 @@ vault has priced it (its next run). Like the first seed, its shares are the plat
 
 The retired pools are settled while anyone but their old treasury holds more than dust (`PERP_RETIRED_DUST_RAW`); the
 treasury (the deployer, `0x147F…B735`) holds their fee shares, and every user's exit fee adds to them, so it leaves
-LAST: once the job's log (or its one Telegram: "only the old treasury's fee shares are left") says so, and while days
+LAST: once the job's log says so ("only the old treasury's fee shares are left"; log only, no Telegram), and while days
 are still scheduled there (~2 weeks after the last user):
 
 ```bash
@@ -171,16 +171,16 @@ EVM_CHAIN=base-sepolia node scripts/base-vault-init.mjs retire-treasury --treasu
 ## 6c. Whoever is left in a retired pool after its last day
 
 Holders below the dust threshold (under 0.01 token, `PERP_RETIRED_DUST_RAW`) no longer keep a retired pool scheduled.
-The job's one Telegram "holders below the dust threshold are left in this retired pool" names their addresses (from
+The job's log line "holders below the dust threshold are left" (log only, no Telegram) names their addresses (from
 the site's event index on the VPS) and how many days are still scheduled: until the last one they exit as anyone does
 (the site's exit button on the retired pool, or `requestRedeem`, then `claim` after the close). After the last day — or
-when the old treasury's fee shares are the last thing in a pool with no day left (its Telegram says "the operator must
+when the old treasury's fee shares are the last thing in a pool with no day left (its log line says "the operator must
 schedule one") — one run of the job on the VPS schedules ONE more day in that pool (the next session), and the next
 runs propose and settle it as usual:
 
 ```bash
-# on the VPS, as sharepot, the cron line's environment plus PERP_SCHEDULE_RETIRED (the pool's label: the log's and
-# the Telegram's "NVDA-old-8344"; comma-separated for several)
+# on the VPS, as sharepot, the cron line's environment plus PERP_SCHEDULE_RETIRED (the pool's label, as in
+# the log: "NVDA-old-8344"; comma-separated for several)
 cd $S/apps/sharepot && PERP_SCHEDULE_RETIRED=NVDA-old-8344 ALPACA_ENV_FILE=$S/secrets/alpaca-data.env SECOND_SOURCE_GRACE_SECS=1800 \
   EVM_CHAIN=base-sepolia DATA_DIR=$S/data EVM_PROPOSER_KEY_FILE=$S/secrets/evm/perp-operator.key \
   flock -n $S/locks/perp-base-sepolia.lock node server/evm/perp.mjs
