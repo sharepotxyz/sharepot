@@ -293,7 +293,8 @@ function evidenceSummary(S, day) {
 const DAYS_SHOWN = 120;   // the newest days; older ones stay on-chain and in the evidence files
 // One reading at a time per pool: concurrent requests on a cold cache share it instead of each reading every epoch.
 async function days(S) {
-  if (S.daysCache && Date.now() - S.daysAt < 20_000) return S.daysCache;
+  // a retired pool (exits only) changes once a day at most: 10 minutes; the others 20 s
+  if (S.daysCache && Date.now() - S.daysAt < (S.pool.retired ? 600_000 : 20_000)) return S.daysCache;
   if (!S.daysInFlight) S.daysInFlight = readDays(S).finally(() => { S.daysInFlight = null; });
   return S.daysInFlight;
 }
