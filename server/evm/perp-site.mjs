@@ -51,7 +51,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createPublicClient, http as viemHttp } from "viem";
 import { CHAIN_KEY, chainCfg, publicClient, walletFor } from "./chain.mjs";
-import { perpAbi, readEpoch, readState, POOLS, PLACEHOLDERS, REPLAY_POOLS, assertReplayConfig, poolDir, CAL } from "./perp.mjs";
+import { perpAbi, readEpoch, readState, POOLS, PLACEHOLDERS, REPLAY_POOLS, assertReplayConfig, poolDir, CAL, State } from "./perp.mjs";
 import { loadFixture } from "../solana-perp/replay.mjs";
 import { STABLE_VAULT, USDC, VAULTS_ON, VAULTS_DEPLOY_BLOCK, vaultList, stableVaultAbi, stockVaultAbi } from "../evm-vault/vchain.mjs";
 import { notify } from "../notify.mjs";
@@ -301,7 +301,16 @@ async function readDays(S) {
   const { pool, events } = S;
   const st = await readState(pool), now = Date.now() / 1000;
   const first = Math.max(1, st.lastScheduled - DAYS_SHOWN + 1);
-  const eps = await Promise.all([...Array(Math.max(0, st.lastScheduled - first + 1)).keys()].map((i) => readEpoch(pool, first + i)));
+  // a settled or skipped day never changes: read once, kept for the life of the process (2026-12-09: re-reading every
+  // day of nine pools on each page load took /me to 21 s and drew the public node's rate limit)
+  S.finalEpochs ??= new Map();
+  const eps = await Promise.all([...Array(Math.max(0, st.lastScheduled - first + 1)).keys()].map(async (i) => {
+    const day = first + i, kept = S.finalEpochs.get(day);
+    if (kept) return kept;
+    const e = await readEpoch(pool, day);
+    if (e.state === State.Settled || e.state === State.Skipped) S.finalEpochs.set(day, e);
+    return e;
+  }));
   const byDay = (name) => { const m = new Map(); for (const r of events) if (r.ev === name) m.set(Number(r.a.day), r); return m; };
   const proposed = byDay("Proposed"), settled = byDay("Settled"), skipped = byDay("Skipped");
   const rejected = new Map(); for (const r of events) if (r.ev === "Rejected") rejected.set(Number(r.a.day), (rejected.get(Number(r.a.day)) ?? 0) + 1);
