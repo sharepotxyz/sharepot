@@ -226,8 +226,7 @@ bash scripts/base-replay-local.sh   # the demo replay pool's whole cycle on anvi
 ```
 
 On a fresh clone (2026-12-10) the ledger run and the demo pool's run (28 checks) pass in under two minutes each. The
-vault run takes about 7 minutes and passes 79 of its 80 checks: the one that fails still expects an alert about the
-dust left in a retired pool, which the job has written to its log instead since 12-08 (`698b62b`).
+vault run takes about 8 minutes and passes all 80 of its checks.
 
 `scripts/perp-e2e.sh` replays the real NVDA and TSLA closes of 2–5 November 2026, read live; it needs a source that
 still confirms those days to the cent (an Alpaca paper data key in `ALPACA_ENV_FILE`), and without one it stops at once
