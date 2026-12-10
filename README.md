@@ -19,7 +19,7 @@ page and enter a tier. To see a whole cycle without waiting for the close, use t
 [demo pool](#a-whole-cycle-in-about-ten-minutes-the-demo-replay-pool) (about ten minutes from entry to withdrawal), or
 open the [daily closes](https://base.sharepot.xyz/history), where *Check* re-hashes each day's price evidence in your
 browser. NVDA's −14 % close of 20 November is in the first NVDA pool:
-<https://base.sharepot.xyz/history?pool=0x834412789E5D585f4835670909f64Aaf6dacAC5F#day-3>.
+<https://base.sharepot.xyz/history?pool=0x834412789E5D585f4835670909f64Aaf6dacAC5F#day-3-0x83441278>.
 
 ## Who is on the other side
 
@@ -58,6 +58,11 @@ that lends against NVDAc but does not lock its value, and the loan is liquidated
 In SharePot the position stays in NVDAc, moves only at the official close, and its worst case is known up front: a
 tier can reach zero, never below, and nobody owes anything. Long 2x reaches zero only on a −50 % day; NVDA's worst day
 since its 1999 listing was −35.2 % (6 August 2004). Leverage resets at each close, like a 2x ETF.
+
+The closest design is Tracer's (later Mycelium's) Perpetual Pools on Arbitrum: long and short pools that pass value to
+each other at each rebalance, with queued entries and no liquidation. Those pools hold USDC and track crypto prices,
+rebalancing every hour; here the pool holds the stock token itself and moves once a day at the official close, each
+value posted with its evidence hash and open to a reject-only verifier, and a Hedge tier locks the token's dollar value.
 
 ## Why on Base
 
@@ -183,7 +188,9 @@ across just holds the token; the site says so for every position.
    minutes only the pool's listed vaults act, on the day's final queue.
 2. **About 30 minutes after the bell** the operator proposes the day's value with the sha256 of its price evidence:
    the last value moved by the stock's total return, i.e. the close plus any dividend going ex that day. Yahoo's close
-   must equal Alpaca's consolidated-tape (SIP) daily close to the cent, with Nasdaq's official close as a third check;
+   must equal Alpaca's consolidated-tape (SIP) daily close to the cent (since 3 December; before that Yahoo's close was
+   checked against Chainlink and, when published, Nasdaq's), and Nasdaq's official close too once it has published (at
+   proposal time it usually has not);
    every dividend, "none" included, needs a second source. Chainlink on Base mainnet must be within 1 % (above). The
    operator can never propose a move over 50 % in a day.
 3. **For 6 hours** the value can be disputed: a verifier on a second host recomputes it from the same public sources
@@ -215,7 +222,8 @@ Foundry and Node 22. The scripts read our own servers' paths from an env file ou
 `SHAREPOT_OPS_DIR` to any folder, as below. Every key the local runs use is anvil's public test mnemonic.
 
 ```bash
-(cd evm && forge install foundry-rs/forge-std --no-git && forge test)   # 191 tests
+(cd evm && forge install foundry-rs/forge-std --no-git && FOUNDRY_PROFILE=dev forge test)   # 191 tests, ~2 min (the default
+#   profile, the optimised build that was deployed, runs the same tests in ~12 min)
 (cd server && npm ci) && (cd web && npm ci)
 (cd server && node --test evm/*.test.mjs evm-vault/*.test.mjs prices.test.mjs official-close.test.mjs \
   evidence-route.test.mjs vault-index.test.mjs verify-policy.test.mjs)   # job, site, keeper, prices (122 tests)
