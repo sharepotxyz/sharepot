@@ -215,6 +215,9 @@
       "0x533018509c8A840D68828EBEaB9Ed6574254Ba26",
       "0xb6c65A729B7a2fBe50a7bd52A03FA2148da70ab6"
     ],
+    "perpTestWallets": [
+      "0x79116b78626fBa7E88a452df87CA9a9483F266D0"
+    ],
     "perpLogsRpcs": [
       {
         "url": "https://base-sepolia.gateway.tenderly.co",
