@@ -3,7 +3,7 @@
 **Daily-settled perpetual pools for Coinbase's tokenized stocks on Base · Base Stocks Maxxing Season, Programmable Stock
 Markets track · live on Base Sepolia: <https://base.sharepot.xyz>**
 
-**Demo video:** <VIDEO>
+**Demo video (2:29, on X):** <https://x.com/OpjJames/status/2130917223720186176>
 
 Say you hold 10 NVDAc, Coinbase's NVDA token on Base, and NVDA reports earnings soon. You don't want to sell it and buy
 it back later.
