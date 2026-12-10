@@ -235,7 +235,9 @@ async function main() {
   const d3 = await settleDay(3);
   check("the job schedules no new day in the retired pool once it is empty (the days already scheduled are still settled)", /NVDA-old-[^\n]*retired and empty[^\n]*no new days scheduled/.test(d3.a.text) && /NVDA-old-[^\n]*day 3 \(2030-01-04\) settled/.test(d3.b.text), (d3.a.text + d3.b.text).slice(-500));
   const dust = jobAlerts().filter((a) => /holders below the dust threshold/.test(a.title));
-  check("the job names who is left below the dust threshold in the retired pool, once, with how they get out (fix review K9)", dust.length === 1 && dust[0].body.toLowerCase().includes(A.erin.address.toLowerCase()) && /PERP_SCHEDULE_RETIRED=NVDA-old-/.test(dust[0].body),
+  // since 698b62b (2026-12-08) who is left below the dust threshold is an operator's chore noted in the job's log (in the
+  // first 10 minutes of each UTC day, with the holders and how they get out: fix review K9), never a Telegram alert
+  check("the job sends no Telegram alert for holders left below the dust threshold in the retired pool (an operator's chore, in its log)", dust.length === 0,
     JSON.stringify(jobAlerts().map((a) => a.title)).slice(0, 500));
   k = keeper();
   plan = JSON.parse(fs.readFileSync(path.join(keeperData, "perp/anvil", low(STABLE), "vault-plan.json"), "utf8"));
